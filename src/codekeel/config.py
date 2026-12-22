@@ -1,0 +1,440 @@
+"""Configuration loader for codekeel.yaml (codekeel.v2) and auto-partition fallback."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+SCHEMA_V2 = "codekeel.v2"
+
+VALID_ROLES: frozenset[str] = frozenset(
+    {
+        "契约",
+        "端口",
+        "领域",
+        "用例",
+        "适配",
+        "存储",
+        "查询",
+        "接口",
+        "组合根",
+        "工具",
+    }
+)
+
+IGNORED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".codekeel",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "node_modules",
+        "build",
+        "dist",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+
+
+class ConfigError(ValueError):
+    """Raised when codekeel.yaml is malformed or violates schema constraints."""
+
+
+def normalize_rel_path(path: str) -> str:
+    """Normalize a repository-relative path to POSIX format without leading './' or trailing '/'."""
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class LayerConfig:
+    number: int
+    name: str
+    forbid: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ObjectConfig:
+    name: str
+    kind: str
+    owner: str
+    aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SubsystemConfig:
+    id: str
+    zone: str
+    layer: int
+    role: str
+    paths: tuple[str, ...]
+    claim: str = ""
+    home: tuple[str, ...] = ()
+    may_use: tuple[str, ...] | None = None
+    planned: bool = False
+    implements: tuple[str, ...] = ()
+    wired_by: str | None = None
+    planned_uses: tuple[str, ...] = ()
+    planned_symbols: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FlowConfig:
+    id: str
+    title: str
+    steps: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CodeKeelConfig:
+    schema: str = SCHEMA_V2
+    thesis: str = ""
+    library_groups: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    layers: dict[int, LayerConfig] = field(default_factory=dict)
+    objects: dict[str, ObjectConfig] = field(default_factory=dict)
+    subsystems: dict[str, SubsystemConfig] = field(default_factory=dict)
+    flows: dict[str, FlowConfig] = field(default_factory=dict)
+    auto_partitioned: bool = False
+    config_sha: str = ""
+    config_path: str | None = None
+
+    def zones(self) -> tuple[str, ...]:
+        """Return sorted unique zone names across all subsystems."""
+        return tuple(sorted({sub.zone for sub in self.subsystems.values()}))
+
+    def path_to_subsystem(self, rel_path: str) -> str | None:
+        """Map a repo-relative file path to its subsystem via longest matching path prefix."""
+        norm = normalize_rel_path(rel_path)
+        best_match: tuple[int, str] | None = None
+        for sub_id, sub in self.subsystems.items():
+            for prefix in sub.paths:
+                if not prefix:
+                    continue
+                if norm == prefix or norm.startswith(prefix + "/"):
+                    candidate = (len(prefix), sub_id)
+                    if best_match is None or (
+                        candidate[0] > best_match[0]
+                        or (candidate[0] == best_match[0] and candidate[1] < best_match[1])
+                    ):
+                        best_match = candidate
+        return best_match[1] if best_match is not None else None
+
+
+def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ConfigError(f"Field '{field_name}' must be a list of strings")
+    return tuple(raw)
+
+
+def _zone_from_subsystem_id(sub_id: str) -> str:
+    return sub_id.split(".", 1)[0] if "." in sub_id else sub_id
+
+
+def parse_config_dict(
+    data: dict[str, Any],
+    *,
+    config_sha: str = "",
+    config_path: str | None = None,
+) -> CodeKeelConfig:
+    """Validate and construct a CodeKeelConfig from a parsed YAML mapping."""
+    if not isinstance(data, dict):
+        raise ConfigError("codekeel.yaml root must be a YAML mapping")
+
+    schema = data.get("schema")
+    if schema != SCHEMA_V2:
+        raise ConfigError(f"Unsupported or missing schema: {schema!r}; expected {SCHEMA_V2!r}")
+
+    thesis = str(data.get("thesis") or "")
+
+    raw_groups = data.get("library_groups") or {}
+    if not isinstance(raw_groups, dict):
+        raise ConfigError("'library_groups' must be a mapping")
+    library_groups: dict[str, tuple[str, ...]] = {
+        str(group): _as_str_tuple(libs, f"library_groups.{group}")
+        for group, libs in raw_groups.items()
+    }
+
+    raw_layers = data.get("layers") or {}
+    if not isinstance(raw_layers, dict):
+        raise ConfigError("'layers' must be a mapping")
+    layers: dict[int, LayerConfig] = {}
+    for raw_num, spec in raw_layers.items():
+        try:
+            num = int(raw_num)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"Layer key {raw_num!r} must be an integer") from exc
+        if not isinstance(spec, dict) or not spec.get("name"):
+            raise ConfigError(f"Layer {num} must define a 'name'")
+        layers[num] = LayerConfig(
+            number=num,
+            name=str(spec["name"]),
+            forbid=_as_str_tuple(spec.get("forbid"), f"layers.{num}.forbid"),
+        )
+
+    raw_objects = data.get("objects") or {}
+    if not isinstance(raw_objects, dict):
+        raise ConfigError("'objects' must be a mapping")
+    objects: dict[str, ObjectConfig] = {}
+    for obj_name, spec in raw_objects.items():
+        if not isinstance(spec, dict):
+            raise ConfigError(f"Object '{obj_name}' must be a mapping")
+        kind = spec.get("kind")
+        owner = spec.get("owner")
+        if not isinstance(kind, str) or not kind:
+            raise ConfigError(f"Object '{obj_name}' must define 'kind'")
+        if not isinstance(owner, str) or not owner:
+            raise ConfigError(f"Object '{obj_name}' must define 'owner'")
+        objects[str(obj_name)] = ObjectConfig(
+            name=str(obj_name),
+            kind=kind,
+            owner=owner,
+            aliases=_as_str_tuple(spec.get("aliases"), f"objects.{obj_name}.aliases"),
+        )
+
+    raw_subsystems = data.get("subsystems") or {}
+    if not isinstance(raw_subsystems, dict):
+        raise ConfigError("'subsystems' must be a mapping")
+    subsystems: dict[str, SubsystemConfig] = {}
+    for sub_id, spec in raw_subsystems.items():
+        if not isinstance(spec, dict):
+            raise ConfigError(f"Subsystem '{sub_id}' must be a mapping")
+        sid = str(sub_id)
+        if "layer" not in spec:
+            raise ConfigError(f"Subsystem '{sid}' must define 'layer'")
+        try:
+            layer_num = int(spec["layer"])
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"Subsystem '{sid}' layer must be an integer") from exc
+        if layers and layer_num not in layers:
+            raise ConfigError(f"Subsystem '{sid}' references undefined layer {layer_num}")
+
+        role = spec.get("role")
+        if not isinstance(role, str) or role not in VALID_ROLES:
+            raise ConfigError(
+                f"Subsystem '{sid}' has invalid role {role!r}; expected one of {sorted(VALID_ROLES)}"
+            )
+
+        raw_paths = _as_str_tuple(spec.get("paths"), f"subsystems.{sid}.paths")
+        norm_paths = tuple(normalize_rel_path(p) for p in raw_paths if normalize_rel_path(p))
+
+        may_use = (
+            _as_str_tuple(spec.get("may_use"), f"subsystems.{sid}.may_use")
+            if "may_use" in spec and spec["may_use"] is not None
+            else None
+        )
+        wired_by_raw = spec.get("wired_by")
+        wired_by = str(wired_by_raw) if wired_by_raw is not None else None
+
+        subsystems[sid] = SubsystemConfig(
+            id=sid,
+            zone=_zone_from_subsystem_id(sid),
+            layer=layer_num,
+            role=role,
+            paths=norm_paths,
+            claim=str(spec.get("claim") or ""),
+            home=_as_str_tuple(spec.get("home"), f"subsystems.{sid}.home"),
+            may_use=may_use,
+            planned=bool(spec.get("planned", False)),
+            implements=_as_str_tuple(spec.get("implements"), f"subsystems.{sid}.implements"),
+            wired_by=wired_by,
+            planned_uses=_as_str_tuple(spec.get("planned_uses"), f"subsystems.{sid}.planned_uses"),
+            planned_symbols=_as_str_tuple(
+                spec.get("planned_symbols"), f"subsystems.{sid}.planned_symbols"
+            ),
+        )
+
+    raw_flows = data.get("flows") or {}
+    if not isinstance(raw_flows, dict):
+        raise ConfigError("'flows' must be a mapping")
+    flows: dict[str, FlowConfig] = {}
+    for flow_id, spec in raw_flows.items():
+        if not isinstance(spec, dict):
+            raise ConfigError(f"Flow '{flow_id}' must be a mapping")
+        fid = str(flow_id)
+        title = str(spec.get("title") or "")
+        steps = _as_str_tuple(spec.get("steps"), f"flows.{fid}.steps")
+        flows[fid] = FlowConfig(id=fid, title=title, steps=steps)
+
+    return CodeKeelConfig(
+        schema=SCHEMA_V2,
+        thesis=thesis,
+        library_groups=library_groups,
+        layers=layers,
+        objects=objects,
+        subsystems=subsystems,
+        flows=flows,
+        auto_partitioned=False,
+        config_sha=config_sha,
+        config_path=config_path,
+    )
+
+
+def discover_python_files(repo_root: Path) -> list[str]:
+    """Return sorted repo-relative POSIX paths for all non-ignored .py files."""
+    root = repo_root.resolve()
+    results: list[str] = []
+
+    def _walk(current: Path) -> None:
+        for entry in sorted(current.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if entry.is_symlink():
+                try:
+                    resolved = entry.resolve()
+                except OSError:
+                    continue
+                if root not in resolved.parents and resolved != root:
+                    continue
+            if entry.is_dir():
+                if name in IGNORED_DIRS or name.endswith(".egg-info"):
+                    continue
+                _walk(entry)
+            elif entry.is_file() and name.endswith(".py"):
+                results.append(entry.relative_to(root).as_posix())
+
+    _walk(root)
+    return results
+
+
+def auto_partition_config(
+    repo_root: Path,
+    rel_paths: Sequence[str] | None = None,
+) -> CodeKeelConfig:
+    """Derive L0 zones and L1 subsystems from the directory tree when codekeel.yaml is absent."""
+    paths = [normalize_rel_path(p) for p in (rel_paths if rel_paths is not None else discover_python_files(repo_root))]
+    paths = sorted(p for p in paths if p)
+
+    # Detect single root package under `src/<pkg>/...` that itself has subdirectories.
+    src_pkgs: set[str] = set()
+    src_pkg_has_subdir: dict[str, bool] = {}
+    for rel in paths:
+        parts = rel.split("/")
+        if len(parts) >= 3 and parts[0] == "src":
+            pkg = parts[1]
+            src_pkgs.add(pkg)
+            if len(parts) >= 4:
+                src_pkg_has_subdir[pkg] = True
+
+    single_src_pkg = next(iter(src_pkgs)) if len(src_pkgs) == 1 and src_pkg_has_subdir.get(next(iter(src_pkgs)), False) else None
+
+    # Map subsystem_id -> (zone, set of matching paths)
+    sub_buckets: dict[str, tuple[str, set[str]]] = {}
+
+    for rel in paths:
+        parts = rel.split("/")
+        dir_parts = parts[:-1]
+
+        if not dir_parts:
+            zone = "root"
+            sub_id = "root"
+            match_path = rel
+        elif dir_parts[0] == "src" and len(dir_parts) >= 2:
+            if single_src_pkg is not None and dir_parts[1] == single_src_pkg:
+                rest = dir_parts[2:]
+                if not rest:
+                    zone = single_src_pkg
+                    sub_id = single_src_pkg
+                    match_path = rel
+                elif len(rest) == 1:
+                    zone = rest[0]
+                    sub_id = rest[0]
+                    match_path = "/".join(dir_parts[:3])
+                else:
+                    zone = rest[0]
+                    sub_id = f"{rest[0]}.{rest[1]}"
+                    match_path = "/".join(dir_parts[:4])
+            else:
+                rest = dir_parts[1:]
+                if len(rest) == 1:
+                    zone = rest[0]
+                    sub_id = rest[0]
+                    match_path = "/".join(dir_parts[:2])
+                else:
+                    zone = rest[0]
+                    sub_id = f"{rest[0]}.{rest[1]}"
+                    match_path = "/".join(dir_parts[:3])
+        else:
+            if len(dir_parts) == 1:
+                zone = dir_parts[0]
+                sub_id = dir_parts[0]
+                match_path = dir_parts[0]
+            else:
+                zone = dir_parts[0]
+                sub_id = f"{dir_parts[0]}.{dir_parts[1]}"
+                match_path = "/".join(dir_parts[:2])
+
+        if sub_id not in sub_buckets:
+            sub_buckets[sub_id] = (zone, set())
+        sub_buckets[sub_id][1].add(match_path)
+
+    subsystems: dict[str, SubsystemConfig] = {}
+    for sub_id in sorted(sub_buckets):
+        zone, match_paths = sub_buckets[sub_id]
+        role = "工具" if zone in {"tests", "test", "scripts", "tools"} else "领域"
+        subsystems[sub_id] = SubsystemConfig(
+            id=sub_id,
+            zone=zone,
+            layer=0,
+            role=role,
+            paths=tuple(sorted(match_paths)),
+            claim="自动划分",
+        )
+
+    return CodeKeelConfig(
+        schema=SCHEMA_V2,
+        thesis="",
+        library_groups={},
+        layers={},
+        objects={},
+        subsystems=subsystems,
+        flows={},
+        auto_partitioned=True,
+        config_sha="",
+        config_path=None,
+    )
+
+
+def load_config(
+    repo_root: str | Path,
+    config_path: str | Path | None = None,
+    *,
+    discovered_files: Sequence[str] | None = None,
+) -> CodeKeelConfig:
+    """Load codekeel.yaml if present, or fall back to directory auto-partitioning."""
+    root = Path(repo_root).resolve()
+    explicit = config_path is not None
+    target = Path(config_path) if config_path is not None else root / "codekeel.yaml"
+    if not target.is_absolute():
+        target = root / target
+
+    if not target.exists():
+        if explicit:
+            raise FileNotFoundError(f"Config file not found: {target}")
+        return auto_partition_config(root, discovered_files)
+
+    raw_bytes = target.read_bytes()
+    config_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"Failed to parse {target}: {exc}") from exc
+
+    rel_cfg = (
+        target.resolve().relative_to(root).as_posix()
+        if root in target.resolve().parents
+        else str(target)
+    )
+    return parse_config_dict(parsed, config_sha=config_sha, config_path=rel_cfg)
