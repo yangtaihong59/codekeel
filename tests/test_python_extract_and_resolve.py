@@ -562,3 +562,45 @@ def _pick_ambiguous(flag: bool):
     finally:
         conn.close()
 
+
+def test_monorepo_nested_src_roots_resolve_imports_and_calls(tmp_path: Path) -> None:
+    files = {
+        "backend/src/demo/__init__.py": "",
+        "backend/src/demo/storage/__init__.py": "",
+        "backend/src/demo/storage/records.py": "def read_record(rid: str) -> dict:\n    return {'id': rid}\n",
+        "backend/src/demo/http/__init__.py": "",
+        "backend/src/demo/http/api.py": (
+            "from demo.storage.records import read_record\n\n"
+            "def handle_get(rid: str) -> dict:\n"
+            "    return read_record(rid)\n"
+        ),
+        "mcp/src/demo/mcp_server.py": (
+            "from demo.storage.records import read_record\n\n"
+            "def mcp_get(rid: str) -> dict:\n"
+            "    return read_record(rid)\n"
+        ),
+    }
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    builder = IndexBuilder(tmp_path)
+    builder.build()
+    conn = sqlite3.connect(str(builder.db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        edges = _query_edges(
+            conn,
+            dst="backend/src/demo/storage/records.py::read_record",
+            kind="call",
+        )
+        srcs = {e["src"] for e in edges}
+        assert srcs == {
+            "backend/src/demo/http/api.py::handle_get",
+            "mcp/src/demo/mcp_server.py::mcp_get",
+        }
+        assert all(e["confidence"] == "确定" for e in edges)
+    finally:
+        conn.close()
+

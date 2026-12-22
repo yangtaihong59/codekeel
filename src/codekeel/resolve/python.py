@@ -300,13 +300,31 @@ class _PythonRepoResolver:
         )
 
     def _build_module_map(self) -> None:
-        source_roots: list[str] = [""]
-        has_src = any(p.startswith("src/") for p in self.facts_by_path)
+        nested_src_roots: set[str] = set()
+        nested_lib_roots: set[str] = set()
+        has_src = False
+        has_lib = False
+        for rel_path in self.facts_by_path:
+            parts = rel_path.split("/")
+            if len(parts) >= 2 and parts[0] == "src":
+                has_src = True
+            elif len(parts) >= 2 and parts[0] == "lib":
+                has_lib = True
+            # Detect monorepo / multi-package `<container>/src/...` or `<a/b>/src/...` roots
+            for idx in range(1, min(len(parts) - 1, 3)):
+                if parts[idx] == "src":
+                    nested_src_roots.add("/".join(parts[: idx + 1]))
+                elif parts[idx] == "lib":
+                    nested_lib_roots.add("/".join(parts[: idx + 1]))
+
+        source_roots: list[str] = []
         if has_src:
-            source_roots.insert(0, "src")
-        has_lib = any(p.startswith("lib/") for p in self.facts_by_path)
+            source_roots.append("src")
+        source_roots.extend(sorted(nested_src_roots))
         if has_lib:
             source_roots.append("lib")
+        source_roots.extend(sorted(nested_lib_roots))
+        source_roots.append("")
 
         for rel_path in self.facts_by_path:
             posix = PurePosixPath(rel_path)

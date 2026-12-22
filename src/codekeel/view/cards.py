@@ -993,6 +993,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
 
     intra_calls: list[dict[str, Any]] = []
     incoming_calls: list[dict[str, Any]] = []
+    incoming_imports: list[dict[str, Any]] = []
     outgoing_calls: list[dict[str, Any]] = []
 
     call_kinds = {"call", "implement", "inherit", "register", "provide", "consume"}
@@ -1024,6 +1025,18 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
                         "via": e["via"],
                     }
                 )
+            elif e["kind"] in ("import", "reexport"):
+                incoming_imports.append(
+                    {
+                        "src": e["src"],
+                        "dst": e["dst"],
+                        "kind": e["kind"],
+                        "confidence": e["confidence"],
+                        "path": e["path"],
+                        "line": int(e["line"]),
+                        "via": e["via"],
+                    }
+                )
         elif src_in and not dst_in and e["kind"] in (call_kinds | {"read", "write"}):
             dst_node = nodes.get(e["dst"])
             outgoing_calls.append(
@@ -1038,6 +1051,16 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
                     "via": e["via"],
                 }
             )
+
+    # Append import/reexport edges from files not already represented in incoming_calls
+    # (essential for data-only modules or callback-only imports).
+    called_from_paths = {c["path"] for c in incoming_calls}
+    for imp in incoming_imports:
+        if imp["path"] not in called_from_paths:
+            incoming_calls.append(imp)
+            called_from_paths.add(imp["path"])
+
+    file_impact = compute_impact(conn, config, file_node)
 
     intra_lines = [
         f"  {_short_symbol_label(c['src'])}:{c['line']} -> {_short_symbol_label(c['dst'])}   ({c['kind']}, {c['confidence']})"
@@ -1071,12 +1094,24 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
         }
         for r in unres_rows
     ]
-    unres_lines = [
-        f"  L{u['line']}  {u['called_name']}   ({u['reason']})"
-        for u in unresolved_items
-    ]
+    non_common_unres = [u for u in unresolved_items if u["reason"] != "常见名"]
+    common_unres = [u for u in unresolved_items if u["reason"] == "常见名"]
+    unres_lines: list[str] = []
     if parse_error:
-        unres_lines.insert(0, f"  解析失败：{sanitize_source_text(parse_error)}")
+        unres_lines.append(f"  解析失败：{sanitize_source_text(parse_error)}")
+    for u in non_common_unres[:12]:
+        unres_lines.append(f"  L{u['line']}  {u['called_name']}   ({u['reason']})")
+    if len(non_common_unres) > 12:
+        unres_lines.append(f"  ...（另有 {len(non_common_unres) - 12} 处动态/候选调用）")
+    if common_unres:
+        common_counts: dict[str, int] = {}
+        for u in common_unres:
+            short = u["called_name"].rsplit(".", 1)[-1]
+            common_counts[short] = common_counts.get(short, 0) + 1
+        top_common = ", ".join(
+            f"{k}×{v}" for k, v in sorted(common_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        )
+        unres_lines.append(f"  另有 {len(common_unres)} 处常见名调用（{top_common}）")
 
     header_lines = [
         f"{file_path}   [{sub_id}，{role}，第 {layer} 层]   {file_node.line_end} 行",
@@ -1085,7 +1120,12 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
     ]
 
     first_sym = file_symbols[0].id if file_symbols else file_path
-    suffix_lines = [f"下一步  codekeel orient {first_sym}"]
+    suffix_lines: list[str] = []
+    if file_impact.related_test_files:
+        shown_tests = ", ".join(file_impact.related_test_files[:4])
+        extra_t = f" 等 {len(file_impact.related_test_files)} 个" if len(file_impact.related_test_files) > 4 else ""
+        suffix_lines.append(f"相关测试  {shown_tests}{extra_t}")
+    suffix_lines.append(f"下一步  codekeel orient {first_sym}")
 
     sections = [
         TruncatableSection(
@@ -1227,25 +1267,36 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     ).fetchall()
 
     callers_raw: list[dict[str, Any]] = []
+    import_only_raw: list[dict[str, Any]] = []
     for r in in_rows:
-        if r["src"] == node.id or r["kind"] not in caller_kinds:
+        if r["src"] == node.id:
             continue
         src_node = nodes.get(r["src"])
         src_sub = ancestor_at_level(r["src"], 1, parents, levels) if r["src"] in levels else "unassigned"
         is_cross_sub = src_sub != sub_id
-        callers_raw.append(
-            {
-                "src": r["src"],
-                "src_name": _short_symbol_label(r["src"]),
-                "src_subsystem": src_sub,
-                "cross_subsystem": is_cross_sub,
-                "kind": r["kind"],
-                "confidence": r["confidence"],
-                "path": r["path"] or (src_node.path if src_node else ""),
-                "line": int(r["line"]),
-                "via": r["via"],
-            }
-        )
+        entry = {
+            "src": r["src"],
+            "src_name": _short_symbol_label(r["src"]),
+            "src_subsystem": src_sub,
+            "cross_subsystem": is_cross_sub,
+            "kind": r["kind"],
+            "confidence": r["confidence"],
+            "path": r["path"] or (src_node.path if src_node else ""),
+            "line": int(r["line"]),
+            "via": r["via"],
+        }
+        if r["kind"] in caller_kinds:
+            callers_raw.append(entry)
+        elif r["kind"] in ("import", "reexport"):
+            import_only_raw.append(entry)
+
+    # Include import/reexport references from files that have no direct call edge
+    # (e.g., callback passing or package re-exports) so callers are never invisible.
+    caller_paths = {c["path"] for c in callers_raw}
+    for imp in import_only_raw:
+        if imp["path"] and imp["path"] != node.path and imp["path"] not in caller_paths:
+            callers_raw.append(imp)
+            caller_paths.add(imp["path"])
 
     callers_raw.sort(
         key=lambda c: (
@@ -1261,8 +1312,9 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     caller_lines: list[str] = []
     for c in callers_raw:
         via_suffix = f" [via {c['via']}]" if c["via"] else ""
+        kind_suffix = f" ({c['kind']})" if c["kind"] in ("import", "reexport") else ""
         caller_lines.append(
-            f"  {c['path']}:{c['line']}  {c['src_name']}  {c['confidence']}{via_suffix}"
+            f"  {c['path']}:{c['line']}  {c['src_name']}  {c['confidence']}{kind_suffix}{via_suffix}"
         )
 
     # Outgoing calls, reads/writes, and class implements/inherits
@@ -1374,9 +1426,15 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         header_lines.append(f"端口/基类  {bases_str}")
 
     # Impact lines
+    test_names = (
+        f"（{', '.join(impact.related_test_files[:4])}"
+        f"{'…' if len(impact.related_test_files) > 4 else ''}）"
+        if impact.related_test_files
+        else ""
+    )
     internal_line = (
         f"  只改内部  {len(impact.internal_files)} 个文件；"
-        f"相关测试 {len(impact.related_test_files)} 个文件"
+        f"相关测试 {len(impact.related_test_files)} 个文件{test_names}"
     )
     unres_clause = (
         f"；另有 {impact.unresolved_count} 处同名调用无法判定"
@@ -1390,6 +1448,11 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     )
     severity_line = f"  评级      {impact.severity}（{impact.advice}）"
     impact_lines = ["影响面", internal_line, sig_impact_line, severity_line]
+    ext_sig_files = [f for f in impact.signature_files if f != node.path]
+    if ext_sig_files:
+        shown_sig = ", ".join(ext_sig_files[:4])
+        extra_sig = f" 等 {len(ext_sig_files)} 个" if len(ext_sig_files) > 4 else ""
+        impact_lines.append(f"  受影响文件  {shown_sig}{extra_sig}")
     if impact.has_invariant:
         impact_lines.append(f"  注意      {impact.invariant_caveat}")
 

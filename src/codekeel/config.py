@@ -330,6 +330,13 @@ def auto_partition_config(
 
     single_src_pkg = next(iter(src_pkgs)) if len(src_pkgs) == 1 and src_pkg_has_subdir.get(next(iter(src_pkgs)), False) else None
 
+    # Detect nested `<container>/src/<pkg>/...` packages that have subdirectories (monorepo layouts).
+    nested_src_has_subdir: dict[tuple[str, str], bool] = {}
+    for rel in paths:
+        parts = rel.split("/")
+        if len(parts) >= 5 and parts[1] == "src":
+            nested_src_has_subdir[(parts[0], parts[2])] = True
+
     # Map subsystem_id -> (zone, set of matching paths)
     sub_buckets: dict[str, tuple[str, set[str]]] = {}
 
@@ -366,6 +373,29 @@ def auto_partition_config(
                     zone = rest[0]
                     sub_id = f"{rest[0]}.{rest[1]}"
                     match_path = "/".join(dir_parts[:3])
+        elif len(dir_parts) >= 3 and dir_parts[1] == "src" and nested_src_has_subdir.get((dir_parts[0], dir_parts[2]), False):
+            pkg = dir_parts[2]
+            rest = dir_parts[3:]
+            if not rest:
+                zone = pkg
+                sub_id = pkg
+                match_path = rel
+            elif len(rest) == 1:
+                zone = rest[0]
+                sub_id = rest[0]
+                match_path = "/".join(dir_parts[:4])
+            else:
+                zone = rest[0]
+                sub_id = f"{rest[0]}.{rest[1]}"
+                match_path = "/".join(dir_parts[:5])
+        elif len(dir_parts) >= 2 and dir_parts[1] in {"tests", "test"}:
+            zone = dir_parts[1]
+            if len(dir_parts) == 2:
+                sub_id = zone
+                match_path = "/".join(dir_parts[:2])
+            else:
+                sub_id = f"{zone}.{dir_parts[2]}"
+                match_path = "/".join(dir_parts[:3])
         else:
             if len(dir_parts) == 1:
                 zone = dir_parts[0]

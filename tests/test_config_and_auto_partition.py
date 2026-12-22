@@ -196,3 +196,22 @@ def test_auto_partition_flat_and_top_level_packages(tmp_path: Path) -> None:
     assert cfg.path_to_subsystem("alpha/top.py") == "alpha"
     assert cfg.path_to_subsystem("beta/b.py") == "beta"
     assert cfg.path_to_subsystem("script.py") == "root"
+
+
+def test_auto_partition_monorepo_nested_src_and_tests(tmp_path: Path) -> None:
+    cfg = auto_partition_config(
+        tmp_path,
+        [
+            "backend/src/demo/core/contracts/ui.py",
+            "backend/src/demo/application/app/flow.py",
+            "mcp/src/demo/interfaces/mcp/server.py",
+            "backend/tests/unit/test_ui.py",
+        ],
+    )
+    assert cfg.auto_partitioned is True
+    assert cfg.path_to_subsystem("backend/src/demo/core/contracts/ui.py") == "core.contracts"
+    assert cfg.path_to_subsystem("backend/src/demo/application/app/flow.py") == "application.app"
+    assert cfg.path_to_subsystem("mcp/src/demo/interfaces/mcp/server.py") == "interfaces.mcp"
+    assert cfg.path_to_subsystem("backend/tests/unit/test_ui.py") == "tests.unit"
+    assert cfg.subsystems["tests.unit"].role == "工具"
+    assert set(cfg.zones()) == {"application", "core", "interfaces", "tests"}

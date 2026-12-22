@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from codekeel.config import CodeKeelConfig, normalize_rel_path
@@ -26,10 +28,24 @@ from codekeel.view.cards import (
     render_l3,
     render_l4,
 )
+from codekeel.view.impact import is_test_file
 
 MAX_CANDIDATES = 8
 
 _PATH_LINE_RE = re.compile(r"^(.+):(\d+)$")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_TERM_SPLIT_RE = re.compile(r"[\s/\\:;,()\[\]{}'\"`<>|+=*!?]+")
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "the", "of", "in", "for", "to", "with", "and", "or", "is", "are",
+        "was", "were", "be", "been", "from", "by", "on", "as", "at", "that", "this",
+        "it", "its", "when", "not", "no", "all", "any", "only", "into", "if", "else",
+        "then", "than", "also", "must", "should", "can", "will", "has", "have", "had",
+        "do", "does", "did", "but", "so", "per", "via", "new", "old", "same", "other",
+        "both", "each", "every", "some", "still", "more", "most", "such", "use", "used",
+    }
+)
 
 _KIND_LABEL: dict[str, str] = {
     "zone": "L1 大区",
@@ -59,6 +75,7 @@ class MatchResult:
     query: str
     tier: int  # 1..5, or 0 if not found
     matches: tuple[NodeRecord, ...]
+    partial_fallback: bool = False
 
 
 def _qualname(node: NodeRecord) -> str:
@@ -77,6 +94,8 @@ def _incoming_use_counts(conn: sqlite3.Connection) -> dict[str, int]:
 def _rank_matches(
     conn: sqlite3.Connection,
     matches: list[NodeRecord],
+    *,
+    prefer_non_test: bool = False,
 ) -> tuple[NodeRecord, ...]:
     use_counts = _incoming_use_counts(conn)
     dedup: dict[str, NodeRecord] = {}
@@ -85,6 +104,7 @@ def _rank_matches(
     ordered = sorted(
         dedup.values(),
         key=lambda n: (
+            1 if (prefer_non_test and is_test_file(n.path)) else 0,
             -n.is_public,
             -use_counts.get(n.id, 0),
             _KIND_SORT_RANK.get(n.kind, 9),
@@ -92,6 +112,207 @@ def _rank_matches(
         ),
     )
     return tuple(ordered)
+
+
+def _singularize(tok: str) -> str:
+    """Light ASCII plural stemmer (e.g. packs -> pack, entries -> entry, routes -> route)."""
+    if not tok.isascii() or len(tok) < 5:
+        return tok
+    if tok.endswith("ies") and len(tok) >= 5:
+        return tok[:-3] + "y"
+    if tok.endswith(("sses", "shes", "ches", "xes", "zes")) and len(tok) >= 6:
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def _extract_query_concepts(query: str) -> list[tuple[str, ...]]:
+    """Extract normalized concept groups from `query` for fallback keyword search.
+
+    Each concept is a tuple of equivalent surface forms (e.g. `("packs", "pack")`).
+    Hyphenated/underscored identifiers also emit their constituent non-stopword pieces.
+    """
+    raw_chunks = [c for c in _TERM_SPLIT_RE.split(query.strip()) if c]
+    seen: set[str] = set()
+    concepts: list[tuple[str, ...]] = []
+
+    def _add(term: str) -> None:
+        t = term.lower().strip("-_.")
+        if not t or t in _STOPWORDS:
+            return
+        if t.isascii() and len(t) <= 1:
+            return
+        stem = _singularize(t)
+        key = stem
+        if key in seen:
+            return
+        seen.add(key)
+        forms = tuple(dict.fromkeys((t, stem)))
+        concepts.append(forms)
+
+    for chunk in raw_chunks:
+        low = chunk.lower().strip("-_.")
+        if not low:
+            continue
+        if "-" in low or "_" in low or _CAMEL_BOUNDARY_RE.search(chunk):
+            # Split compound identifier into parts; also keep full snake_case if useful
+            parts = re.split(r"[-_.]+", _CAMEL_BOUNDARY_RE.sub(" ", chunk))
+            sub_parts = [p.strip().lower() for part in parts for p in part.split() if p.strip()]
+            meaningful = [p for p in sub_parts if p not in _STOPWORDS and (not p.isascii() or len(p) > 1)]
+            if len(meaningful) >= 2:
+                for p in meaningful:
+                    _add(p)
+            else:
+                _add(low)
+        else:
+            _add(low)
+
+    return concepts
+
+
+def _file_child_symbol_names(nodes: dict[str, NodeRecord]) -> dict[str, str]:
+    by_file: dict[str, list[str]] = {}
+    for n in nodes.values():
+        if n.kind in ("function", "class", "method") and n.path:
+            by_file.setdefault(n.path, []).append(n.name)
+    return {p: " ".join(names) for p, names in by_file.items()}
+
+
+def _node_search_fields(
+    n: NodeRecord,
+    config: CodeKeelConfig,
+    file_syms: dict[str, str],
+) -> tuple[str, str, str]:
+    """Return `(primary_name_text, path_text, detail_text)` all lowercased for search."""
+    if n.kind in ("function", "method", "class"):
+        primary = f"{n.name} {_qualname(n)}".lower()
+        path_txt = n.path.lower()
+        detail = f"{n.signature} {n.summary}".lower()
+        return primary, path_txt, detail
+    if n.kind == "file":
+        stem = PurePosixPath(n.path).stem.lower()
+        primary = f"{stem} {PurePosixPath(n.path).name.lower()}"
+        path_txt = n.path.lower()
+        detail = f"{n.summary} {file_syms.get(n.path, '')}".lower()
+        return primary, path_txt, detail
+    if n.kind == "subsystem":
+        sub_cfg = config.subsystems.get(n.id)
+        claim = sub_cfg.claim if sub_cfg else n.summary
+        homes = " ".join(sub_cfg.home) if sub_cfg else ""
+        primary = f"{n.id} {n.name} {homes}".lower()
+        path_txt = " ".join(sub_cfg.paths).lower() if sub_cfg else ""
+        detail = claim.lower()
+        return primary, path_txt, detail
+    return "", "", ""
+
+
+def _partial_keyword_fallback(
+    conn: sqlite3.Connection,
+    config: CodeKeelConfig,
+    nodes: dict[str, NodeRecord],
+    query: str,
+    file_syms: dict[str, str],
+) -> tuple[NodeRecord, ...]:
+    """IDF-weighted partial-keyword fallback when strict Tier-5 AND yields 0 matches.
+
+    Requires >= 2 distinct query concepts to match every returned candidate so single-word
+    noise or 2-word queries with one non-existent term still return `not_found`.
+    """
+    concepts = _extract_query_concepts(query)
+    if len(concepts) < 2:
+        return ()
+
+    query_mentions_test = any(
+        any("test" in form for form in forms) for forms in concepts
+    )
+    searchable = [
+        n for n in nodes.values() if n.kind in ("file", "subsystem", "class", "function", "method")
+    ]
+    if not searchable:
+        return ()
+
+    fields_by_id: dict[str, tuple[str, str, str]] = {}
+    doc_freq = [0] * len(concepts)
+    for n in searchable:
+        primary, path_txt, detail = _node_search_fields(n, config, file_syms)
+        fields_by_id[n.id] = (primary, path_txt, detail)
+        combined = f"{primary} {path_txt} {detail}"
+        for idx, forms in enumerate(concepts):
+            if any(f in combined for f in forms):
+                doc_freq[idx] += 1
+
+    total_docs = len(searchable) + 1
+    idf = [
+        math.log(total_docs / (1 + df)) + 0.5 if df > 0 else 0.0
+        for df in doc_freq
+    ]
+
+    min_hits = max(2, math.ceil(len(concepts) * 0.35))
+    # Cap min_hits at 3 for very long natural-language prompts so relevant files still surface.
+    min_hits = min(min_hits, 3, len(concepts))
+
+    use_counts = _incoming_use_counts(conn)
+    scored: list[tuple[float, int, int, int, int, str, NodeRecord]] = []
+    for n in searchable:
+        primary, path_txt, detail = fields_by_id[n.id]
+        hits = 0
+        score = 0.0
+        primary_hits = 0
+        for idx, forms in enumerate(concepts):
+            if idf[idx] <= 0.0:
+                continue
+            in_primary = any(f in primary for f in forms)
+            in_path = any(f in path_txt for f in forms)
+            in_detail = any(f in detail for f in forms)
+            if in_primary or in_path or in_detail:
+                hits += 1
+                w = idf[idx]
+                if in_primary:
+                    score += 3.0 * w
+                    primary_hits += 1
+                elif in_path:
+                    score += 2.0 * w
+                else:
+                    score += 1.2 * w
+        if hits < min_hits:
+            continue
+        is_test = is_test_file(n.path)
+        if is_test and not query_mentions_test:
+            score *= 0.45
+        if n.kind == "file":
+            score *= 1.05  # mild boost for file-level entrypoints in broad topic queries
+        scored.append(
+            (
+                -score,
+                -hits,
+                -primary_hits,
+                1 if (is_test and not query_mentions_test) else 0,
+                -use_counts.get(n.id, 0),
+                n.id,
+                n,
+            )
+        )
+
+    if not scored:
+        return ()
+
+    scored.sort()
+    # Keep diversity: at most 2 entries per file path so top-8 spans distinct candidate files.
+    per_path: dict[str, int] = {}
+    selected: list[NodeRecord] = []
+    overflow: list[NodeRecord] = []
+    for item in scored:
+        node = item[-1]
+        key = node.path or node.id
+        cnt = per_path.get(key, 0)
+        if cnt < 2:
+            per_path[key] = cnt + 1
+            selected.append(node)
+        else:
+            overflow.append(node)
+    selected.extend(overflow)
+    return tuple(selected)
 
 
 def resolve_target(
@@ -206,28 +427,36 @@ def resolve_target(
         return MatchResult(query=q, tier=4, matches=_rank_matches(conn, tier4))
 
     # ------------------------------------------------------------------
-    # Tier 5: Multi-keyword substring match across symbol name, first-line summary,
-    #         and subsystem claim (every whitespace-separated keyword must match;
-    #         direct substring for Chinese).
+    # Tier 5a: Strict multi-keyword AND across symbol name/path/signature/summary,
+    #          file path/summary/symbol names, and subsystem id/claim/home
+    #          (every whitespace-separated keyword must match; direct substring for Chinese).
     # ------------------------------------------------------------------
     tokens = [tok.lower() for tok in q.split() if tok]
+    file_syms = _file_child_symbol_names(nodes)
+    prefer_non_test = "test" not in q_lower
     tier5: list[NodeRecord] = []
     if tokens:
         for n in nodes.values():
-            if n.kind in ("function", "method", "class"):
-                haystack = f"{n.name} {_qualname(n)} {n.summary}".lower()
-                if all(tok in haystack for tok in tokens):
-                    tier5.append(n)
-            elif n.kind == "subsystem":
-                sub_cfg = config.subsystems.get(n.id)
-                claim = sub_cfg.claim if sub_cfg else n.summary
-                homes = " ".join(sub_cfg.home) if sub_cfg else ""
-                haystack = f"{n.id} {n.name} {claim} {homes}".lower()
-                if all(tok in haystack for tok in tokens):
+            if n.kind in ("function", "method", "class", "file", "subsystem"):
+                primary, path_txt, detail = _node_search_fields(n, config, file_syms)
+                haystack = f"{primary} {path_txt} {detail}"
+                if all(tok in haystack or _singularize(tok) in haystack for tok in tokens):
                     tier5.append(n)
 
     if tier5:
-        return MatchResult(query=q, tier=5, matches=_rank_matches(conn, tier5))
+        return MatchResult(
+            query=q,
+            tier=5,
+            matches=_rank_matches(conn, tier5, prefer_non_test=prefer_non_test),
+        )
+
+    # ------------------------------------------------------------------
+    # Tier 5b: Ranked partial-keyword fallback for multi-term natural queries (>= 2
+    #          distinct concepts matched). Always returns candidates (never guesses).
+    # ------------------------------------------------------------------
+    partial = _partial_keyword_fallback(conn, config, nodes, q, file_syms)
+    if partial:
+        return MatchResult(query=q, tier=5, matches=partial, partial_fallback=True)
 
     return MatchResult(query=q, tier=0, matches=())
 
@@ -286,7 +515,13 @@ def render_candidates(
         kind_label = _KIND_LABEL.get(n.kind, n.kind)
         summary = format_summary(n.summary, max_bytes=120)
         sub_part = f"[{sub_id}] " if sub_id and n.kind != "subsystem" else ""
-        cand_lines.append(f"  {n.id}   ({kind_label})   {sub_part}{summary}")
+        if n.kind in ("function", "method", "class") and n.line_start > 0:
+            loc_part = f" L{n.line_start}-{n.line_end}"
+        elif n.kind == "file" and n.line_end > 0:
+            loc_part = f" ({n.line_end}行)"
+        else:
+            loc_part = ""
+        cand_lines.append(f"  {n.id}{loc_part}   ({kind_label})   {sub_part}{summary}")
         cand_data.append(
             {
                 "id": n.id,
@@ -296,6 +531,7 @@ def render_candidates(
                 "subsystem": sub_id,
                 "path": n.path,
                 "line_start": n.line_start,
+                "line_end": n.line_end,
                 "summary": summary,
             }
         )
@@ -304,8 +540,9 @@ def render_candidates(
     if ctx.stale_warning:
         prefix_lines.append(ctx.stale_warning)
     prefix_lines.append(SOURCE_DATA_NOTICE)
+    partial_note = "，部分关键词匹配" if match_result.partial_fallback else ""
     prefix_lines.append(
-        f"目标「{match_result.query}」存在多个候选（共 {total} 个，匹配层级 T{match_result.tier}），请指定精确目标："
+        f"目标「{match_result.query}」存在多个候选（共 {total} 个，匹配层级 T{match_result.tier}{partial_note}），请指定精确目标："
     )
 
     first_id = shown[0].id if shown else "<id>"
@@ -340,6 +577,7 @@ def render_candidates(
         "status": "ambiguous",
         "query": match_result.query,
         "matched_tier": match_result.tier,
+        "partial_fallback": match_result.partial_fallback,
         "total_matches": total,
         "omitted_count": total_omitted,
         "candidates": cand_data,
@@ -380,7 +618,7 @@ def orient_query(ctx: IndexContext, query: str) -> QueryResult:
     match_result = resolve_target(ctx.conn, ctx.config, query)
     if not match_result.matches:
         return render_not_found(ctx, query)
-    if len(match_result.matches) > 1:
+    if len(match_result.matches) > 1 or match_result.partial_fallback:
         return render_candidates(ctx, match_result, command_hint="codekeel orient")
 
     node = match_result.matches[0]

@@ -444,3 +444,59 @@ def test_impact_use_type_and_http_endpoint_and_severity_tiers(tmp_path: Path) ->
     assert len(http_impact.signature_sites) == 1
     assert http_impact.signature_sites[0].kind == "consume"
     assert http_impact.signature_sites[0].path == "src/app/cli/import_cmd.py"
+
+
+def test_orient_file_search_partial_fallback_and_import_only_caller(tmp_path: Path) -> None:
+    # Data-only module (no functions/classes) + callback passed as argument (import-only caller)
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/catalog_support.py": '"""Built-in support vehicle catalog profiles."""\nPROFILES = {"VAN": 1}\n',
+        "pkg/completer.py": '''"""Draft completion helpers."""
+
+
+def complete_draft(data: dict) -> dict:
+    """Return a completed copy of draft."""
+    return dict(data)
+''',
+        "pkg/preflight.py": '''"""Preflight runner."""
+from pkg.catalog_support import PROFILES
+from pkg.completer import complete_draft
+
+
+def run_preflight(runner, data: dict) -> dict:
+    _ = PROFILES
+    return runner(data, complete_fn=complete_draft)
+''',
+        "tests/test_completer.py": '''from pkg.completer import complete_draft
+
+
+def test_ok() -> None:
+    assert complete_draft({}) == {}
+''',
+    }
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    svc = CodeKeelQueryService(tmp_path)
+
+    # Multi-word natural query with extra words hits Tier 5 partial fallback -> candidates (never guesses)
+    res_data = svc.orient("support vehicle catalog profiles nonexistentword")
+    assert res_data.status == "ambiguous"
+    assert res_data.data["partial_fallback"] is True
+    assert any(c["id"] == "pkg/catalog_support.py" for c in res_data.data["candidates"])
+
+    # L3 card of data-only module surfaces its importer
+    l3_data = svc.orient("pkg/catalog_support.py")
+    assert l3_data.status == "ok"
+    assert l3_data.level == "L3"
+    assert "pkg/preflight.py" in l3_data.text
+
+    # L4 card of callback target surfaces import-only caller AND inline related test file
+    l4_comp = svc.orient("complete_draft")
+    assert l4_comp.status == "ok"
+    assert l4_comp.level == "L4"
+    assert "pkg/preflight.py" in l4_comp.text
+    assert "(import)" in l4_comp.text
+    assert "tests/test_completer.py" in l4_comp.text
