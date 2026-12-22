@@ -85,6 +85,8 @@ _BUILTIN_TYPE_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_BUILTIN_CONTAINER_ABCS: frozenset[str] = frozenset({"Sequence", "Mapping", "Iterable", "Iterator"})
+
 # Standard Python builtin container/string/path/dict/list/set/IO method names (Section 3.4).
 BUILTIN_COMMON_METHOD_NAMES: frozenset[str] = frozenset(
     {
@@ -948,17 +950,39 @@ class _PythonRepoResolver:
                 self.class_bases[cls_id] = resolved_bases
                 self.class_has_unknown_base_prefix[cls_id] = unknown_prefix_map
 
-        # Compute deterministic DFS repo MRO with cycle protection
+        # Compute the C3 linearization (Python's real MRO) over repo classes, with cycle protection.
+        # A plain DFS is wrong for diamonds: `class M(File, PyCollector)` must reach
+        # PyCollector.collect before the shared base Collector.collect.
+        def _dfs_mro(cid: str, visiting: frozenset[str]) -> list[str]:
+            order = [cid]
+            for base_id in self.class_bases.get(cid, ()):
+                if base_id in visiting:
+                    continue
+                for anc in _dfs_mro(base_id, visiting | {cid}):
+                    if anc not in order:
+                        order.append(anc)
+            return order
+
         def _compute_mro(cid: str, visiting: frozenset[str]) -> list[str]:
             if cid in self.class_mro:
                 return self.class_mro[cid]
             if cid in visiting:
                 return [cid]
+            bases = [b for b in self.class_bases.get(cid, ()) if b not in visiting and b != cid]
+            seqs = [list(_compute_mro(b, visiting | {cid})) for b in bases] + [list(bases)]
             order = [cid]
-            for base_id in self.class_bases.get(cid, ()):
-                for anc in _compute_mro(base_id, visiting | {cid}):
-                    if anc not in order:
-                        order.append(anc)
+            while True:
+                seqs = [s for s in seqs if s]
+                if not seqs:
+                    break
+                head = next((s[0] for s in seqs if not any(s[0] in t[1:] for t in seqs)), None)
+                if head is None:  # inconsistent hierarchy: fall back to DFS order
+                    order = _dfs_mro(cid, visiting)
+                    break
+                order.append(head)
+                for s in seqs:
+                    if s[0] == head:
+                        del s[0]
             self.class_mro[cid] = order
             return order
 
@@ -1016,7 +1040,7 @@ class _PythonRepoResolver:
                 )
 
     @staticmethod
-    def _merge_class_attr(attr_types: dict[str, str | None], attr_name: str, class_id: str) -> None:
+    def _merge_class_attr(attr_types: dict[str, str | None], attr_name: str, class_id: str | None) -> None:
         if attr_name not in attr_types:
             attr_types[attr_name] = class_id
         elif attr_types[attr_name] != class_id:
@@ -1041,30 +1065,56 @@ class _PythonRepoResolver:
                     continue
                 cls_id = f"{rel_path}::{sym.qualname}"
                 attr_types: dict[str, str | None] = {}
+                declared: dict[str, set[str | None]] = {}
                 callable_set = self.class_callable_attrs.setdefault(cls_id, set())
 
                 for ab in sym.attr_bindings:
                     if ab.kind == "callable":
                         callable_set.add(ab.attr_name)
                         self.repo_callable_attrs.add(ab.attr_name)
-                    elif ab.kind == "annotation":
+                        continue
+                    # Flow-insensitive: any assignment of unknown type makes the field unknown (None),
+                    # unless the field has an explicit annotation, which is authoritative.
+                    attr_cls: str | None = None
+                    if ab.kind in ("annotation", "param_annotation"):
                         tid, _ = self._resolve_expr_to_symbol(rel_path, ab.expr, allow_type_only=True)
                         if tid and tid in self.node_symbol and self.node_symbol[tid].kind == "class":
-                            self._merge_class_attr(attr_types, ab.attr_name, tid)
+                            attr_cls = tid
+                        if ab.kind == "annotation":
+                            declared.setdefault(ab.attr_name, set()).add(attr_cls)
+                            continue
                     elif ab.kind == "call_result":
                         tid, _ = self._resolve_expr_to_symbol(rel_path, ab.expr, allow_type_only=False)
                         if tid and tid in self.node_symbol:
                             if self.node_symbol[tid].kind == "class":
-                                self._merge_class_attr(attr_types, ab.attr_name, tid)
-                            elif tid in self.func_return_class:
-                                self._merge_class_attr(attr_types, ab.attr_name, self.func_return_class[tid])
+                                attr_cls = tid
+                            else:
+                                attr_cls = self.func_return_class.get(tid)
                     elif ab.kind == "name_ref":
                         tid, _ = self._resolve_expr_to_symbol(rel_path, ab.expr, allow_type_only=False)
                         if tid and tid in self.node_symbol and self.node_symbol[tid].kind in ("function", "method"):
                             callable_set.add(ab.attr_name)
                             self.repo_callable_attrs.add(ab.attr_name)
+                            continue
+                    self._merge_class_attr(attr_types, ab.attr_name, attr_cls)
 
+                for attr_name, classes in declared.items():
+                    attr_types[attr_name] = next(iter(classes)) if len(classes) == 1 else None
                 self.class_attr_class[cls_id] = attr_types
+
+    def _enter_result_class(self, class_id: str) -> str | None:
+        """Type bound by `with C(...) as x`: what C.__enter__/__aenter__ returns (Self -> C), else unknown."""
+        for dunder in ("__enter__", "__aenter__"):
+            method_id, ambiguous = self._lookup_method_on_class(class_id, dunder)
+            if method_id is None:
+                continue
+            if ambiguous:
+                return None
+            if method_id in self.func_return_class:
+                return self.func_return_class[method_id]
+            ret = (self.node_symbol[method_id].return_annotation or "").strip("'\"")
+            return class_id if ret.rsplit(".", 1)[-1] == "Self" else None
+        return None
 
     def _lookup_class_attr_type(self, class_id: str, attr_name: str) -> str | None:
         for cid in self.class_mro.get(class_id, [class_id]):
@@ -1133,11 +1183,21 @@ class _PythonRepoResolver:
                         else _Binding("external", extra, "", False)
                     )
 
-        def _set_var_class(vname: str, cid: str) -> None:
-            if vname not in var_class:
+        def _set_var_class(vname: str, cid: str | None) -> None:
+            if cid is None:
+                unknown.add(vname)
+            elif vname not in var_class:
                 var_class[vname] = cid
             elif var_class[vname] != cid:
                 var_class[vname] = None  # Conflicting types -> ambiguous
+
+        # Flow-insensitive typing: an explicit annotation (param or `x: T`) is authoritative; otherwise
+        # a local gets a 推断 type only if EVERY visible binding agrees, and any binding of unknown type
+        # (unannotated param, loop target, uninferable call...) voids it.
+        unknown: set[str] = set()
+        declared: dict[str, set[str | None]] = {}
+        local_names = {p.name for p in sym.params} | {vb.var_name for vb in sym.var_bindings}
+        deferred = []
 
         # Parameters
         for p in sym.params:
@@ -1145,69 +1205,108 @@ class _PythonRepoResolver:
                 continue
             if p.is_callable_type:
                 callable_vars.add(p.name)
+                unknown.add(p.name)
                 continue
+            tid = None
             if p.primary_type:
                 tid, _ = self._resolve_expr_to_symbol(
                     rel_path, p.primary_type, allow_type_only=True, local_bindings=local_bindings, local_dotted=local_dotted
                 )
-                if tid and tid in self.node_symbol and self.node_symbol[tid].kind == "class":
-                    _set_var_class(p.name, tid)
-                else:
-                    short = p.primary_type.rsplit(".", 1)[-1]
-                    if short in _BUILTIN_TYPE_NAMES or self._is_external_expr(rel_path, p.primary_type, local_bindings):
-                        external_vars.add(p.name)
+            is_cls = bool(tid and tid in self.node_symbol and self.node_symbol[tid].kind == "class")
+            if p.annotation is not None:
+                declared.setdefault(p.name, set()).add(tid if is_cls else None)
+            if is_cls:
+                continue
+            unknown.add(p.name)
+            if p.primary_type:
+                short = p.primary_type.rsplit(".", 1)[-1]
+                if short in _BUILTIN_TYPE_NAMES or self._is_external_expr(rel_path, p.primary_type, local_bindings):
+                    external_vars.add(p.name)
             elif p.annotation is not None:
                 # Annotated as a container like `list[Writer]` or `dict[str, Any]` -> external/builtin container
                 top_tok = p.annotation.split("[", 1)[0].strip().rsplit(".", 1)[-1]
-                if top_tok in _BUILTIN_TYPE_NAMES or top_tok in {"Sequence", "Mapping", "Iterable", "Iterator"}:
+                if top_tok in _BUILTIN_TYPE_NAMES or top_tok in _BUILTIN_CONTAINER_ABCS:
                     external_vars.add(p.name)
 
-        # Local variable bindings (annotations, constructor/factory calls, aliases, builtins)
+        # Local variable bindings, phase 1: bindings that do not depend on another local's type
         for vb in sym.var_bindings:
-            if vb.kind == "callable":
+            head = vb.expr.split(".", 1)[0]
+            if vb.kind in ("call_result", "with_call", "alias") and head in local_names and head not in ("self", "cls"):
+                deferred.append(vb)
+            elif vb.kind == "callable":
                 callable_vars.add(vb.var_name)
+                unknown.add(vb.var_name)
             elif vb.kind == "builtin":
                 external_vars.add(vb.var_name)
+                unknown.add(vb.var_name)
             elif vb.kind == "annotation":
-                tid, _ = self._resolve_expr_to_symbol(
-                    rel_path, vb.expr, allow_type_only=True, local_bindings=local_bindings, local_dotted=local_dotted
-                )
-                if tid and tid in self.node_symbol and self.node_symbol[tid].kind == "class":
-                    _set_var_class(vb.var_name, tid)
-                else:
-                    short = vb.expr.rsplit(".", 1)[-1]
-                    if short in _BUILTIN_TYPE_NAMES:
-                        external_vars.add(vb.var_name)
-            elif vb.kind == "call_result":
+                tid = None
+                if all(part.isidentifier() for part in vb.expr.split(".")):
+                    tid, _ = self._resolve_expr_to_symbol(
+                        rel_path, vb.expr, allow_type_only=True, local_bindings=local_bindings, local_dotted=local_dotted
+                    )
+                is_cls = bool(tid and tid in self.node_symbol and self.node_symbol[tid].kind == "class")
+                declared.setdefault(vb.var_name, set()).add(tid if is_cls else None)
+                top_tok = vb.expr.split("[", 1)[0].strip().rsplit(".", 1)[-1]
+                if not is_cls and (top_tok in _BUILTIN_TYPE_NAMES or top_tok in _BUILTIN_CONTAINER_ABCS):
+                    external_vars.add(vb.var_name)
+            elif vb.kind in ("call_result", "with_call"):
                 inferred = self._infer_call_expr_return_class(
                     rel_path,
                     vb.expr,
                     enclosing_class_id=enclosing_class_id,
                     local_bindings=local_bindings,
                     local_dotted=local_dotted,
-                    var_class=var_class,
+                    var_class={},
                 )
-                if inferred is not None:
-                    _set_var_class(vb.var_name, inferred)
-            elif vb.kind == "alias":
-                if vb.expr in var_class and var_class[vb.expr] is not None:
-                    _set_var_class(vb.var_name, var_class[vb.expr])  # type: ignore[arg-type]
-                elif vb.expr.startswith("self.") and enclosing_class_id is not None:
-                    attr = vb.expr[5:]
-                    if "." not in attr:
-                        cid = self._lookup_class_attr_type(enclosing_class_id, attr)
-                        if cid is not None:
-                            _set_var_class(vb.var_name, cid)
-                        elif self._is_class_callable_attr(enclosing_class_id, attr):
-                            callable_vars.add(vb.var_name)
-                elif vb.expr in callable_vars:
+                if vb.kind == "with_call" and inferred is not None:
+                    inferred = self._enter_result_class(inferred)
+                _set_var_class(vb.var_name, inferred)
+            elif vb.kind == "alias" and vb.expr.startswith("self.") and enclosing_class_id is not None:
+                attr = vb.expr[5:]
+                cid = None if "." in attr else self._lookup_class_attr_type(enclosing_class_id, attr)
+                if cid is None and "." not in attr and self._is_class_callable_attr(enclosing_class_id, attr):
                     callable_vars.add(vb.var_name)
-                else:
-                    tid, _ = self._resolve_expr_to_symbol(
-                        rel_path, vb.expr, allow_type_only=False, local_bindings=local_bindings, local_dotted=local_dotted
-                    )
-                    if tid and tid in self.node_symbol and self.node_symbol[tid].kind in ("function", "method"):
-                        callable_vars.add(vb.var_name)
+                _set_var_class(vb.var_name, cid)
+            elif vb.kind == "alias":
+                tid, _ = self._resolve_expr_to_symbol(
+                    rel_path, vb.expr, allow_type_only=False, local_bindings=local_bindings, local_dotted=local_dotted
+                )
+                if tid and tid in self.node_symbol and self.node_symbol[tid].kind in ("function", "method"):
+                    callable_vars.add(vb.var_name)
+                unknown.add(vb.var_name)
+            else:
+                unknown.add(vb.var_name)
+
+        # Phase 2: bindings derived from other locals (`w2 = w`, `r = w.build()`), using settled types
+        def _void_unknown() -> None:
+            for name in unknown:
+                if name in var_class:
+                    var_class[name] = None
+            for name, classes in declared.items():
+                if len(classes) == 1 and None not in classes:
+                    var_class[name] = next(iter(classes))  # type: ignore[assignment]
+                elif name in var_class:
+                    var_class[name] = None
+
+        _void_unknown()
+        for vb in deferred:
+            head, _, rest = vb.expr.partition(".")
+            head_cls = var_class.get(head)
+            cid = None
+            if vb.kind == "alias":
+                if head in callable_vars and not rest:
+                    callable_vars.add(vb.var_name)
+                if head_cls is not None:
+                    cid = head_cls if not rest else (None if "." in rest else self._lookup_class_attr_type(head_cls, rest))
+            elif head_cls is not None and rest and "." not in rest:
+                method_id, ambiguous = self._lookup_method_on_class(head_cls, rest)
+                if method_id is not None and not ambiguous:
+                    cid = self.func_return_class.get(method_id)
+                if vb.kind == "with_call" and cid is not None:
+                    cid = self._enter_result_class(cid)
+            _set_var_class(vb.var_name, cid)
+        _void_unknown()
 
         return local_bindings, local_dotted, var_class, callable_vars, external_vars, enclosing_class_id
 
@@ -1237,16 +1336,16 @@ class _PythonRepoResolver:
         if callee_expr.startswith("self.") and enclosing_class_id is not None:
             rest = callee_expr[5:]
             if "." not in rest:
-                method_id, _ = self._lookup_method_on_class(enclosing_class_id, rest)
-                if method_id and method_id in self.func_return_class:
+                method_id, ambiguous = self._lookup_method_on_class(enclosing_class_id, rest)
+                if method_id and not ambiguous and method_id in self.func_return_class:
                     return self.func_return_class[method_id]
             else:
                 attr, meth = rest.split(".", 1)
                 if "." not in meth:
                     attr_cls = self._lookup_class_attr_type(enclosing_class_id, attr)
                     if attr_cls:
-                        method_id, _ = self._lookup_method_on_class(attr_cls, meth)
-                        if method_id and method_id in self.func_return_class:
+                        method_id, ambiguous = self._lookup_method_on_class(attr_cls, meth)
+                        if method_id and not ambiguous and method_id in self.func_return_class:
                             return self.func_return_class[method_id]
             return None
 
@@ -1254,8 +1353,8 @@ class _PythonRepoResolver:
         if "." in callee_expr:
             head, meth = callee_expr.split(".", 1)
             if "." not in meth and head in var_class and var_class[head] is not None:
-                method_id, _ = self._lookup_method_on_class(var_class[head], meth)  # type: ignore[arg-type]
-                if method_id and method_id in self.func_return_class:
+                method_id, ambiguous = self._lookup_method_on_class(var_class[head], meth)  # type: ignore[arg-type]
+                if method_id and not ambiguous and method_id in self.func_return_class:
                     return self.func_return_class[method_id]
 
         # 3. Direct function or class constructor (`Writer` or `mod.make_writer`)
@@ -1360,12 +1459,21 @@ class _PythonRepoResolver:
     ) -> bool:
         if scope_qualname is None:
             return False
-        sym = self.symbol_facts[rel_path].get(scope_qualname)
-        if sym is None:
-            return False
-        if any(p.name == name for p in sym.params):
-            return True
-        return any(vb.var_name == name for vb in sym.var_bindings)
+        # Own scope plus enclosing function scopes (closures); class bodies are not enclosing scopes.
+        sym_map = self.symbol_facts[rel_path]
+        cur: str | None = scope_qualname
+        while cur is not None:
+            sym = sym_map.get(cur)
+            if sym is None or sym.kind == "class":
+                return False
+            if (
+                name in sym.local_names
+                or any(p.name == name for p in sym.params)
+                or any(vb.var_name == name for vb in sym.var_bindings)
+            ):
+                return True
+            cur = sym.parent_qualname
+        return False
 
     def _emit_unresolved_attr_fallback(
         self,
@@ -1374,7 +1482,23 @@ class _PythonRepoResolver:
         call: CallFact,
         attr: str,
     ) -> None:
-        # 1. Callable-stored field anywhere in repo -> 动态
+        # 1. Candidate methods/functions in repo (候选 / 常见名), per Section 3.4
+        candidates = self.all_methods_by_name.get(attr) or self.all_top_callables_by_name.get(attr) or []
+        if candidates:
+            reason = REASON_COMMON_NAME if attr in BUILTIN_COMMON_METHOD_NAMES else REASON_CANDIDATE
+            self.unresolved.append(
+                UnresolvedRecord(
+                    src=src_id,
+                    called_name=call.target,
+                    path=rel_path,
+                    line=call.line,
+                    reason=reason,
+                    candidates=json.dumps(candidates[:20], ensure_ascii=False),
+                )
+            )
+            return
+
+        # 2. No repo method of that name: external, unless it is a callable-stored field -> 动态
         if attr in self.repo_callable_attrs:
             self.unresolved.append(
                 UnresolvedRecord(
@@ -1386,24 +1510,46 @@ class _PythonRepoResolver:
                     candidates="[]",
                 )
             )
-            return
 
-        # 2. Candidate methods/functions in repo
-        candidates = self.all_methods_by_name.get(attr) or self.all_top_callables_by_name.get(attr) or []
-        if not candidates:
-            return  # External call: 0 edges, 0 unresolved
-
-        reason = REASON_COMMON_NAME if attr in BUILTIN_COMMON_METHOD_NAMES else REASON_CANDIDATE
-        self.unresolved.append(
-            UnresolvedRecord(
-                src=src_id,
-                called_name=call.target,
-                path=rel_path,
-                line=call.line,
-                reason=reason,
-                candidates=json.dumps(candidates[:20], ensure_ascii=False),
+    def _emit_method_call(
+        self,
+        src_id: str,
+        rel_path: str,
+        call: CallFact,
+        class_id: str,
+        attr: str,
+        confidence: str,
+        via: str = "",
+    ) -> bool:
+        """Emit `call` to `attr` found on `class_id`'s MRO; an unknown external base that precedes
+        the defining repo class makes it a 候选 instead. Returns False if no repo method matched."""
+        method_id, ambiguous = self._lookup_method_on_class(class_id, attr)
+        if method_id is None:
+            return False
+        if ambiguous:
+            self.unresolved.append(
+                UnresolvedRecord(
+                    src=src_id,
+                    called_name=call.target,
+                    path=rel_path,
+                    line=call.line,
+                    reason=REASON_CANDIDATE,
+                    candidates=json.dumps([method_id], ensure_ascii=False),
+                )
             )
-        )
+        else:
+            self.edges.append(
+                EdgeRecord(
+                    src=src_id,
+                    dst=method_id,
+                    kind="call",
+                    confidence=confidence,
+                    path=rel_path,
+                    line=call.line,
+                    via=via,
+                )
+            )
+        return True
 
     def _resolve_single_call(
         self,
@@ -1625,19 +1771,7 @@ class _PythonRepoResolver:
                         )
                     )
                     return
-                method_id, _ = self._lookup_method_on_class(ret_cls, call.attr)
-                if method_id is not None:
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=method_id,
-                            kind="call",
-                            confidence=CONFIDENCE_INFERRED,
-                            path=rel_path,
-                            line=call.line,
-                            via="",
-                        )
-                    )
+                if self._emit_method_call(src_id, rel_path, call, ret_cls, call.attr, CONFIDENCE_INFERRED, ""):
                     return
             self._emit_unresolved_attr_fallback(src_id, rel_path, call, call.attr)
             return
@@ -1727,19 +1861,7 @@ class _PythonRepoResolver:
                             )
                         )
                         return
-                    method_id, _ = self._lookup_method_on_class(cur_cls, attr)
-                    if method_id is not None:
-                        self.edges.append(
-                            EdgeRecord(
-                                src=src_id,
-                                dst=method_id,
-                                kind="call",
-                                confidence=CONFIDENCE_INFERRED,
-                                path=rel_path,
-                                line=call.line,
-                                via="",
-                            )
-                        )
+                    if self._emit_method_call(src_id, rel_path, call, cur_cls, attr, CONFIDENCE_INFERRED, ""):
                         return
                 self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
                 return
@@ -1784,19 +1906,7 @@ class _PythonRepoResolver:
                                 )
                             )
                             return
-                        method_id, _ = self._lookup_method_on_class(cls_id, attr)
-                        if method_id is not None:
-                            self.edges.append(
-                                EdgeRecord(
-                                    src=src_id,
-                                    dst=method_id,
-                                    kind="call",
-                                    confidence=CONFIDENCE_INFERRED,
-                                    path=rel_path,
-                                    line=call.line,
-                                    via="",
-                                )
-                            )
+                        if self._emit_method_call(src_id, rel_path, call, cls_id, attr, CONFIDENCE_INFERRED, ""):
                             return
                     self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
                     return
@@ -1813,21 +1923,12 @@ class _PythonRepoResolver:
                 # Same-file class (`MyClass.create()`) -> 确定
                 if receiver in self.file_defs.get(rel_path, {}):
                     target_id = self.file_defs[rel_path][receiver]
-                    if target_id in self.node_symbol and self.node_symbol[target_id].kind == "class":
-                        method_id, _ = self._lookup_method_on_class(target_id, attr)
-                        if method_id is not None:
-                            self.edges.append(
-                                EdgeRecord(
-                                    src=src_id,
-                                    dst=method_id,
-                                    kind="call",
-                                    confidence=CONFIDENCE_CERTAIN,
-                                    path=rel_path,
-                                    line=call.line,
-                                    via="",
-                                )
-                            )
-                            return
+                    if (
+                        target_id in self.node_symbol
+                        and self.node_symbol[target_id].kind == "class"
+                        and self._emit_method_call(src_id, rel_path, call, target_id, attr, CONFIDENCE_CERTAIN, "")
+                    ):
+                        return
 
                 # Explicitly imported module or class (local or module-level)
                 binding = local_bindings.get(receiver) or self.file_bindings_runtime[rel_path].get(receiver)
@@ -1853,21 +1954,11 @@ class _PythonRepoResolver:
                         binding.kind == "symbol"
                         and binding.target_id in self.node_symbol
                         and self.node_symbol[binding.target_id].kind == "class"
+                        and self._emit_method_call(
+                            src_id, rel_path, call, binding.target_id, attr, CONFIDENCE_CERTAIN, binding.via
+                        )
                     ):
-                        method_id, _ = self._lookup_method_on_class(binding.target_id, attr)
-                        if method_id is not None:
-                            self.edges.append(
-                                EdgeRecord(
-                                    src=src_id,
-                                    dst=method_id,
-                                    kind="call",
-                                    confidence=CONFIDENCE_CERTAIN,
-                                    path=rel_path,
-                                    line=call.line,
-                                    via=binding.via,
-                                )
-                            )
-                            return
+                        return
 
                 # Unknown receiver -> unresolved / external fallback
                 self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
@@ -1882,21 +1973,16 @@ class _PythonRepoResolver:
                     if cur_cls is None:
                         break
                     cur_cls = self._lookup_class_attr_type(cur_cls, part)
-                if cur_cls is not None:
-                    method_id, _ = self._lookup_method_on_class(cur_cls, attr)
-                    if method_id is not None:
-                        self.edges.append(
-                            EdgeRecord(
-                                src=src_id,
-                                dst=method_id,
-                                kind="call",
-                                confidence=CONFIDENCE_INFERRED,
-                                path=rel_path,
-                                line=call.line,
-                                via="",
-                            )
-                        )
-                        return
+                if cur_cls is not None and self._emit_method_call(
+                    src_id, rel_path, call, cur_cls, attr, CONFIDENCE_INFERRED, ""
+                ):
+                    return
+
+            # A local/param named like an imported module shadows it: never resolve through the import.
+            if head not in local_bindings and self._is_param_or_local_var(rel_path, call.scope_qualname, head):
+                if head not in external_vars:
+                    self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
+                return
 
             head_binding = local_bindings.get(head) or self.file_bindings_runtime[rel_path].get(head)
             if head_binding is not None:

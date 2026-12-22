@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,8 @@ _CALL_REGISTRATION_METHODS: frozenset[str] = frozenset(
 )
 _WRITE_SQL_RE = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.IGNORECASE)
 _READ_SQL_RE = re.compile(r"\bSELECT\b", re.IGNORECASE)
+# Bump whenever FileFacts content changes so cached per-file facts are re-extracted.
+FACTS_VERSION = "2"
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,7 @@ class ParamFact:
 @dataclass(frozen=True)
 class VarBindingFact:
     var_name: str
-    kind: str  # annotation | call_result | alias | callable | builtin
+    kind: str  # annotation | call_result | alias | callable | builtin | with_call | unknown
     expr: str
     line: int
 
@@ -66,7 +68,7 @@ class VarBindingFact:
 @dataclass(frozen=True)
 class AttrBindingFact:
     attr_name: str
-    kind: str  # annotation | call_result | param_unannotated | name_ref | callable
+    kind: str  # annotation (declared) | param_annotation | call_result | param_unannotated | name_ref | callable | unknown
     expr: str
     line: int
 
@@ -94,6 +96,7 @@ class SymbolFact:
     attr_bindings: tuple[AttrBindingFact, ...] = ()
     callable_attrs: tuple[str, ...] = ()
     var_bindings: tuple[VarBindingFact, ...] = ()
+    local_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,6 +195,7 @@ class FileFacts:
                 attr_bindings=tuple(AttrBindingFact(**ab) for ab in s["attr_bindings"]),
                 callable_attrs=tuple(s["callable_attrs"]),
                 var_bindings=tuple(VarBindingFact(**vb) for vb in s["var_bindings"]),
+                local_names=tuple(s.get("local_names", ())),
             )
             for s in data.get("symbols", ())
         )
@@ -310,7 +314,9 @@ def _extract_primary_type(node: ast.expr | None) -> str | None:
             if len(non_none) == 1:
                 return _extract_primary_type(non_none[0])
             return None
-        return None
+        # `Registry[int]` is still a Registry instance; `list[T]`/`Iterator[T]` yield `list`/`Iterator`,
+        # which the resolver treats as builtin/external, never as `T`.
+        return base if short not in _UNION_NAMES else None
     return _dotted_name(expr)
 
 
@@ -463,6 +469,51 @@ def _builtin_literal_kind(node: ast.expr) -> str | None:
         if isinstance(node.value, (int, float, bool)):
             return type(node.value).__name__
     return None
+
+
+def _scan_local_bindings(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[set[str], list[VarBindingFact]]:
+    """Return (names bound in this function scope, binding sites whose type is never inferred).
+
+    Plain `x = ...`, `x: T = ...` and `with ... as x` are typed elsewhere; every other binding
+    (for/comprehension targets, unpacking, walrus, except/match captures, lambda args) is an
+    "unknown" site so flow-insensitive typing never trusts a rebound name.
+    """
+    names: set[str] = set()
+    declared_outer: set[str] = set()
+    unknown: list[VarBindingFact] = []
+    simple: set[int] = set()
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, (ast.Global, ast.Nonlocal)):
+            declared_outer.update(cur.names)
+        elif isinstance(cur, ast.Assign):
+            simple.update(id(t) for t in cur.targets if isinstance(t, ast.Name))
+        elif isinstance(cur, (ast.AnnAssign, ast.AugAssign)) and isinstance(cur.target, ast.Name):
+            simple.add(id(cur.target))
+        elif isinstance(cur, (ast.With, ast.AsyncWith)):
+            simple.update(id(i.optional_vars) for i in cur.items if isinstance(i.optional_vars, ast.Name))
+        elif isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            names.add(cur.id)
+            if id(cur) not in simple:
+                unknown.append(VarBindingFact(cur.id, "unknown", "", cur.lineno))
+        elif isinstance(cur, ast.Lambda):
+            for arg in (*cur.args.posonlyargs, *cur.args.args, *cur.args.kwonlyargs, cur.args.vararg, cur.args.kwarg):
+                if arg is not None:
+                    names.add(arg.arg)
+                    unknown.append(VarBindingFact(arg.arg, "unknown", "", cur.lineno))
+        else:
+            captured = getattr(cur, "name", None) if isinstance(cur, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) else None
+            if isinstance(cur, ast.MatchMapping):
+                captured = cur.rest
+            if captured:
+                names.add(captured)
+                unknown.append(VarBindingFact(captured, "unknown", "", getattr(cur, "lineno", node.lineno)))
+        stack.extend(ast.iter_child_nodes(cur))
+    names -= declared_outer
+    return names, [u for u in unknown if u.var_name not in declared_outer]
 
 
 class _ModuleExtractor:
@@ -730,8 +781,12 @@ class _ModuleExtractor:
                     scope_has_write=scope_has_write,
                 )
                 if var_bindings is not None and isinstance(item.optional_vars, ast.Name):
-                    self._record_var_from_expr(
-                        item.optional_vars.id, item.context_expr, stmt.lineno, var_bindings
+                    ctx = item.context_expr
+                    ctx = ctx.value if isinstance(ctx, ast.Await) else ctx
+                    callee = _dotted_name(ctx.func) if isinstance(ctx, ast.Call) else None
+                    # `as` binds __enter__()'s result, not the context manager itself.
+                    var_bindings.append(
+                        VarBindingFact(item.optional_vars.id, "with_call" if callee else "unknown", callee or "", stmt.lineno)
                     )
             for child in stmt.body:
                 self._visit_stmt(
@@ -780,7 +835,7 @@ class _ModuleExtractor:
                 )
             return
 
-        if isinstance(stmt, ast.Try):
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
             for child in (*stmt.body, *stmt.orelse, *stmt.finalbody):
                 self._visit_stmt(
                     child,
@@ -931,9 +986,9 @@ class _ModuleExtractor:
                     primary = _extract_primary_type(child.annotation)
                     if primary:
                         class_attr_types[attr] = primary
-                        attr_bindings.append(
-                            AttrBindingFact(attr_name=attr, kind="annotation", expr=primary, line=child.lineno)
-                        )
+                    attr_bindings.append(
+                        AttrBindingFact(attr_name=attr, kind="annotation", expr=primary or "", line=child.lineno)
+                    )
 
         # Insert placeholder slot so parent class appears before its methods in self.symbols
         slot_index = len(self.symbols)
@@ -1126,6 +1181,7 @@ class _ModuleExtractor:
             self_assigned_attrs=self_assigned_attrs if is_method else None,
         )
 
+        local_names, unknown_sites = _scan_local_bindings(node)
         self.symbols[slot_index] = SymbolFact(
             qualname=qualname,
             parent_qualname=scope_qualname,
@@ -1142,7 +1198,8 @@ class _ModuleExtractor:
             return_primary_type=ret_primary,
             doc_raw=doc_raw,
             doc_line=doc_line,
-            var_bindings=tuple(var_bindings),
+            var_bindings=tuple(var_bindings) + tuple(unknown_sites),
+            local_names=tuple(sorted(local_names)),
         )
 
     def _extract_decorators(
@@ -1206,11 +1263,11 @@ class _ModuleExtractor:
                     VarBindingFact(stmt.target.id, "callable", _compact_unparse(stmt.annotation), stmt.lineno)
                 )
             else:
+                # The declared type is authoritative even when it is a union/generic we cannot narrow;
+                # then `expr` keeps the raw annotation (e.g. `dict[str, Any]`) for builtin detection.
                 primary = _extract_primary_type(stmt.annotation)
-                if primary:
-                    var_bindings.append(VarBindingFact(stmt.target.id, "annotation", primary, stmt.lineno))
-                elif stmt.value is not None:
-                    self._record_var_from_expr(stmt.target.id, stmt.value, stmt.lineno, var_bindings)
+                expr = primary or _compact_unparse(stmt.annotation)
+                var_bindings.append(VarBindingFact(stmt.target.id, "annotation", expr, stmt.lineno))
         elif (
             isinstance(stmt.target, ast.Attribute)
             and isinstance(stmt.target.value, ast.Name)
@@ -1224,8 +1281,8 @@ class _ModuleExtractor:
                     callable_attrs.add(attr)
             else:
                 primary = _extract_primary_type(stmt.annotation)
-                if primary and attr_bindings is not None:
-                    attr_bindings.append(AttrBindingFact(attr, "annotation", primary, stmt.lineno))
+                if attr_bindings is not None:
+                    attr_bindings.append(AttrBindingFact(attr, "annotation", primary or "", stmt.lineno))
 
     def _handle_assign(
         self,
@@ -1256,6 +1313,14 @@ class _ModuleExtractor:
                     callable_attrs=callable_attrs,
                     init_params=init_params,
                 )
+            elif isinstance(target, (ast.Tuple, ast.List)) and attr_bindings is not None:
+                for elt in ast.walk(target):
+                    if (
+                        isinstance(elt, ast.Attribute)
+                        and isinstance(elt.value, ast.Name)
+                        and elt.value.id == "self"
+                    ):
+                        attr_bindings.append(AttrBindingFact(elt.attr, "unknown", "", stmt.lineno))
 
     def _record_var_from_expr(
         self,
@@ -1267,18 +1332,25 @@ class _ModuleExtractor:
         expr = value.value if isinstance(value, ast.Await) else value
         if isinstance(expr, ast.Lambda):
             var_bindings.append(VarBindingFact(var_name, "callable", "lambda", line))
-        elif isinstance(expr, ast.Call):
+            return
+        if isinstance(expr, ast.Call):
             callee = _dotted_name(expr.func)
             if callee:
                 var_bindings.append(VarBindingFact(var_name, "call_result", callee, line))
+                return
         elif isinstance(expr, (ast.Name, ast.Attribute)):
             dotted = _dotted_name(expr)
             if dotted:
                 var_bindings.append(VarBindingFact(var_name, "alias", dotted, line))
+                return
         else:
             bkind = _builtin_literal_kind(expr)
             if bkind:
                 var_bindings.append(VarBindingFact(var_name, "builtin", bkind, line))
+                return
+        if not _is_none_expr(expr):
+            # Subscript, IfExp, BoolOp, `f()()`...: a binding whose type is unknown.
+            var_bindings.append(VarBindingFact(var_name, "unknown", "", line))
 
     def _record_self_attr_from_expr(
         self,
@@ -1300,8 +1372,8 @@ class _ModuleExtractor:
 
         if isinstance(expr, ast.Call):
             callee = _dotted_name(expr.func)
-            if callee and attr_bindings is not None:
-                attr_bindings.append(AttrBindingFact(attr, "call_result", callee, line))
+            if attr_bindings is not None:
+                attr_bindings.append(AttrBindingFact(attr, "call_result" if callee else "unknown", callee or "", line))
             return
 
         if isinstance(expr, ast.Name):
@@ -1313,7 +1385,7 @@ class _ModuleExtractor:
                     if attr_bindings is not None:
                         attr_bindings.append(AttrBindingFact(attr, "callable", param.name, line))
                 elif param.primary_type and attr_bindings is not None:
-                    attr_bindings.append(AttrBindingFact(attr, "annotation", param.primary_type, line))
+                    attr_bindings.append(AttrBindingFact(attr, "param_annotation", param.primary_type, line))
                 elif attr_bindings is not None:
                     attr_bindings.append(AttrBindingFact(attr, "param_unannotated", param.name, line))
             elif attr_bindings is not None:
@@ -1324,6 +1396,10 @@ class _ModuleExtractor:
             dotted = _dotted_name(expr)
             if dotted and attr_bindings is not None:
                 attr_bindings.append(AttrBindingFact(attr, "name_ref", dotted, line))
+                return
+        if attr_bindings is not None and not _is_none_expr(expr):
+            # BoolOp, IfExp, Subscript, literals...: the field's type is unknown from here on.
+            attr_bindings.append(AttrBindingFact(attr, "unknown", "", line))
 
     def _extract_expr_facts(
         self,
@@ -1491,6 +1567,42 @@ class _ModuleExtractor:
         )
 
 
+def _merge_duplicate_symbols(symbols: list[SymbolFact]) -> tuple[SymbolFact, ...]:
+    """Fold re-definitions of one qualname (property setters, overloads, if/else defs) into one fact.
+
+    Node IDs are `path::qualname`, so each qualname must map to exactly one node. Params and
+    bindings are concatenated so conflicting types degrade to "unknown" instead of guessing.
+    """
+    merged: dict[str, SymbolFact] = {}
+    for sym in symbols:
+        prev = merged.get(sym.qualname)
+        if prev is None:
+            merged[sym.qualname] = sym
+            continue
+        returns = {t for t in (prev.return_primary_type, sym.return_primary_type) if t}
+        merged[sym.qualname] = replace(
+            prev,
+            line_start=min(prev.line_start, sym.line_start),
+            line_end=max(prev.line_end, sym.line_end),
+            is_public=max(prev.is_public, sym.is_public),
+            is_async=prev.is_async or sym.is_async,
+            decorators=prev.decorators + sym.decorators,
+            is_abstract_or_protocol=prev.is_abstract_or_protocol or sym.is_abstract_or_protocol,
+            bases=tuple(dict.fromkeys(prev.bases + sym.bases)),
+            params=prev.params + sym.params,
+            return_annotation=prev.return_annotation or sym.return_annotation,
+            return_primary_type=next(iter(returns)) if len(returns) == 1 else None,
+            doc_raw=prev.doc_raw or sym.doc_raw,
+            doc_line=prev.doc_line if prev.doc_raw else sym.doc_line,
+            class_attr_types={**sym.class_attr_types, **prev.class_attr_types},
+            attr_bindings=prev.attr_bindings + sym.attr_bindings,
+            callable_attrs=tuple(sorted(set(prev.callable_attrs) | set(sym.callable_attrs))),
+            var_bindings=prev.var_bindings + sym.var_bindings,
+            local_names=tuple(sorted(set(prev.local_names) | set(sym.local_names))),
+        )
+    return tuple(merged.values())
+
+
 def extract_python_source(source: str, rel_path: str, sha: str) -> FileFacts:
     """Parse Python source string with stdlib ast and return FileFacts.
 
@@ -1524,7 +1636,7 @@ def extract_python_source(source: str, rel_path: str, sha: str) -> FileFacts:
         module_doc_line=module_doc_line,
         has_all=has_all,
         all_names=all_names,
-        symbols=tuple(extractor.symbols),
+        symbols=_merge_duplicate_symbols(extractor.symbols),
         imports=tuple(extractor.imports),
         calls=tuple(extractor.calls),
         type_refs=tuple(extractor.type_refs),

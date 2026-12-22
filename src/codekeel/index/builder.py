@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from codekeel.config import CodeKeelConfig, discover_python_files, load_config
-from codekeel.extract.python import FileFacts, extract_python_file
+from codekeel.extract.python import FACTS_VERSION, FileFacts, extract_python_file
 from codekeel.index.schema import SCHEMA_VERSION, default_db_path, open_index_db
 from codekeel.resolve.python import resolve_python_repo
 
@@ -52,7 +52,11 @@ def _sha256_file(path: Path) -> str:
 
 
 class IndexBuilder:
-    """Builds and incrementally updates .codekeel/cache/index.db for a repository."""
+    """Builds and incrementally updates .codekeel/cache/index.db for a repository.
+
+    Pass `db_path` to keep the index outside the repository (read-only checkouts, site-packages,
+    or a host such as the Marglot plugin); the builder then only reads files under `repo_root`.
+    """
 
     def __init__(
         self,
@@ -127,6 +131,9 @@ class IndexBuilder:
         conn = open_index_db(self.db_path, create=True)
         try:
             cached_facts: dict[str, tuple[str, str]] = {}
+            version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
+            # Facts cached by an older extractor are stale even when the file SHA is unchanged.
+            force = force or version_row is None or version_row[0] != FACTS_VERSION
             if not force:
                 for row in conn.execute("SELECT path, sha, facts_json FROM file_facts").fetchall():
                     cached_facts[row["path"]] = (row["sha"], row["facts_json"])
@@ -224,6 +231,7 @@ class IndexBuilder:
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     [
                         ("schema_version", SCHEMA_VERSION),
+                        ("facts_version", FACTS_VERSION),
                         ("config_sha", cfg.config_sha),
                         ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
                     ],
