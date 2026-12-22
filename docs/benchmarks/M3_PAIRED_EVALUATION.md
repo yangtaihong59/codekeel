@@ -1,179 +1,161 @@
-# CodeKeel (龙骨) M3 Paired Historical-Commit Evaluation Report
+# CodeKeel (龙骨) M3 Paired Historical-Commit Evaluation Report (Round 1 & Round 2 / M3b)
 
 Date: 2026-12-23  
 Design Reference: [DESIGN_V2.md](../DESIGN_V2.md) (Principle 4, Section 5, Section 8.5, Section 9, Section 10)  
 Base Verified M2 Commit: `46673e0` (`origin/main`)  
 Harness: [scripts/eval_m3_paired.py](../../scripts/eval_m3_paired.py)  
 Task Manifest: [m3_tasks_manifest.json](m3_tasks_manifest.json)  
+Parent-Derived Repo Maps (M3b): [codekeel_afsim_backend.yaml](codekeel_afsim_backend.yaml), [codekeel_marglot.yaml](codekeel_marglot.yaml)  
 Raw & Aggregated Data: [m3_paired_results.json](m3_paired_results.json)
 
 ---
 
 ## 1. Executive Summary & Section 9.2 Continuation Gate Verdict
 
-> **Verdict: GATE NOT PASSED — HOLD M5 RULES STAGE.**  
-> Per `DESIGN_V2.md` Principle 4 (*"先证明有用，再加功能。第 9 节的对比试验不通过，就不继续加规则"*) and Section 9.2 (*"未达到时先分析失败任务并改地图，不进入规则阶段"*), CodeKeel must NOT advance to the M5 rules stage yet and `main` remains at verified M2 (`46673e0`) until the map/index improvements identified in Section 6 are implemented and re-tested.
+> **Verdict: GATE NOT PASSED (BOTH ROUND 1 & ROUND 2 / M3b) — HOLD M5 RULES STAGE.**  
+> Per `DESIGN_V2.md` Principle 4 (*"先证明有用，再加功能。第 9 节的对比试验不通过，就不继续加规则"*) and Section 9.2 (*"未达到时先分析失败任务并改地图，不进入规则阶段"*), `main` remains at verified M2 (`46673e0`) and all M3/M3b upgrades + benchmark artifacts are committed on branch `yangtaihong59/gramma`.
 
-| Section 9.2 Gate Criterion | Required | Measured (24 tasks × 3 repeats = 216 runs) | Status |
-| --- | --- | --- | --- |
-| Median `localization_tokens` reduction (Arm 3 vs Arm 1) | `>= 30.0%` | **`-2.9%`** (`16,863.5` vs `16,386.7`, 95% CI `[-47.8%, +29.0%]`, Wilcoxon `p = 0.1515`; paired median diff `-1,531.3`, 17W / 7L) | **FAIL** |
-| `file_hit_rate` not lower than Arm 1 | `Arm 3 >= Arm 1` | **`0.979`** vs `0.972` mean (`1.000` vs `1.000` median; 1W / 0L / 23T) | **PASS** |
-| `task_success_rate` not lower than Arm 1 | `Arm 3 >= Arm 1` | **`0.847`** (`61/72`) vs `0.861` (`62/72`) mean (`1.000` vs `1.000` median; 1W / 2L / 21T, `p = 1.000`) | **FAIL** (-1 run) |
-| Beats Arm 2 on `file_hit_rate` OR `localization_tokens` | `A3 > A2` hit OR `A3 < A2` loc | Beats Arm 2 on `localization_tokens`: **`16,863.5` vs `18,718.3`** (`-9.9%`, paired median diff `-2,860.5`, 18W / 6L, **`p = 0.0291`**); ties `file_hit_rate` (`0.979` vs `0.979`) | **PASS** |
-| **Overall Gate** | All 4 pass | **2 / 4 passed** | **FAIL (HOLD)** |
+### Round 1 -> Round 2 (M3b) Progression at a Glance
 
-### Key Finding: Strong Category Split
-While the 24-task aggregate median fell short of the `-30%` threshold, stratifying by task category reveals a sharp, mechanistically clear split:
-- **`改接口` (Interface / multi-caller changes, n = 8)**: Arm 3 achieved **`-35.2%` median localization tokens** (`21,634` vs `33,401`), **`-40.8%` median API prompt tokens** (`134,792` vs `227,668`), and **`0.0%` caller miss rate** (`0/24` runs vs `5.6%` in Arm 1) — winning 7 of 8 interface tasks (6/6 on `afsim-backend`).
-- **`修缺陷` (Bugfixes, n = 8)**: Arm 3 achieved **`-29.3%` median localization tokens** (`7,645` vs `10,811`), **`-29.1%` median API prompt tokens** (`33,676` vs `47,466`), and **`100%` task success** (`24/24` vs `95.8%` in Arm 1) — winning 7 of 8 bugfix tasks.
-- **`加功能` (Feature additions, n = 8)**: Arm 3 regressed **`+13.7%` median localization tokens** (`33,641` vs `29,574`) and **`+51.7%` median API prompt tokens**, pulling the overall 24-task median from negative down to `-2.9%`.
+Round-2 (M3b) implemented four general-purpose map upgrades derived from Round-1 failure analysis: (1) module-level `kind="const"` nodes + `read` edges and string-keyed registration aliases (`registered_name`), (2) parent-derived `codekeel.yaml` maps verified across all parent commits with zero answer leakage, (3) single-turn `主候选速览` candidate previews + `L2`/`L3` exact `path:Lstart-Lend` line ranges and tighter display caps, and (4) a sharpened slice-reading `skills/codekeel/SKILL.md`.
 
-Arm 3 tool adoption was **`91.7%`** (`66/72` runs invoked `codekeel orient/zoom/trace`), confirming that adoption was no longer the bottleneck after pilot tuning; the bottleneck is **what the map indexes** (string-registered tools/presets/literals) and **redundant post-orient `rg`/`ls` behavior**.
+During Round-2 full execution (`216` planned runs), **`184/216` trials completed cleanly** across all **24/24 tasks** (`>= 1` valid repeat in every arm for every task) before the DeepSeek API account hit **`HTTP 402 insufficient_balance_error`** on the final **32 trials**. All `72/72` runs of the Round-2 8-task pilot (`pilot_m3b`) completed with `0` HTTP 402 errors. To ensure strict apples-to-apples statistical rigor without waiting for an API top-up, we report **all four slices** below: Round 1 (`216/216`), Round 2 Full Valid (`184/216`, all 24 tasks), Round 2 Strictly Balanced Equal-`k` (`150` runs, exact same repeat count `k_t` per arm on all 24 tasks), Round 2 Exact Matched `(task, rep)` Triples (`138` runs across 23 tasks), and Round 2 Complete Pilot (`72/72`, 8 tasks).
+
+| Metric / Gate Criterion | Round 1 (`216/216`, 24 tasks) | Round 2 Valid (`184/216`, 24 tasks) | Round 2 Balanced Equal-`k` (`150` runs, 24 tasks) | Round 2 Pilot (`72/72`, 8 tasks) | Section 9.2 Bar |
+| --- | --- | --- | --- | --- | --- |
+| **Arm 3 Tool Adoption** | `91.7%` (66/72) | **`100.0%`** (62/62) | **`100.0%`** (50/50) | **`100.0%`** (24/24) | High usage |
+| **Median `localization_tokens` (A3 vs A1)** | `16,864` vs `16,387` (`-2.9%`, `p=0.1515`) | **`15,001` vs `16,120`** (**`+6.9%` red**, **`p=0.0457`**) | **`14,126` vs `15,655`** (**`+9.8%` red**, **`p=0.0315`**) | **`12,174` vs `15,942`** (**`+23.6%` red**, `p=0.1094`) | `>= 30.0%` (**FAIL**) |
+| **Median Pure Read-In Content Tokens (A3 vs A1)** | `16,435` vs `16,387` (`-0.3%`, `p=0.1074`) | **`14,522` vs `16,120`** (**`+9.9%` red**, **`p=0.0229`**) | **`13,647` vs `15,655`** (**`+12.8%` red**, **`p=0.0249`**) | **`11,695` vs `15,942`** (**`+26.6%` red**, `p=0.1094`) | Read-in cost |
+| **Paired Median Diff `A3 - A1` (`loc_tok`)** | `-1,531` (17/24 better) | **`-2,078`** (16/24 better) | **`-2,788`** (16/24 better) | **`-4,302`** (5/8 better) | Lower is better |
+| **Median `localization_tokens` (A3 vs A2)** | `16,864` vs `18,718` (`+9.9%`, `p=0.0291`) | **`15,001` vs `17,124`** (**`+12.4%`**, **`p=0.0126`**) | **`14,126` vs `17,124`** (**`+17.5%`**, **`p=0.0164`**) | **`12,174` vs `12,534`** (`+2.9%`, `p=0.0391`) | Beat A2 (**PASS**) |
+| **Pre-Edit Tool Calls (A3 vs A1 median)** | `11.5` vs `9.2` (`p=0.0085`) | `10.8` vs `10.2` (`p=0.241`) | `10.4` vs `10.2` | **`7.3` vs `8.0`** | Fewer turns |
+| **Cumulative API Prompt Tokens (A3 vs A1 med)** | `84,958` vs `77,359` (`-9.8%`) | `93,066` vs `77,031` (`-20.8%`) | **`71,873` vs `72,219`** (`+0.5%`) | **`54,187` vs `63,813`** (`+15.1%`, `p=0.0547`) | Explains turn floor |
+| **`file_hit_rate` mean (A3 vs A1 / A2)** | `0.979` vs `0.972` / `0.979` | **`0.979`** vs `0.979` / `0.979` | **`0.979`** vs `0.979` / `0.979` | **`1.000`** vs `1.000` / `1.000` | `>= A1` (**PASS**) |
+| **`task_success_rate` mean (A3 vs A1 / A2)** | `0.847` vs `0.861` / `0.875` | `0.792` vs `0.833` / `0.861` | `0.785` vs `0.826` / `0.854` | **`0.917`** vs `0.875` / `0.875` | `>= A1` (**FAIL** full) |
+| **`caller_miss_rate` mean (8 interface tasks)** | **`0.000`** vs `0.056` / `0.014` | **`0.000`** vs `0.000` / `0.000` | **`0.000`** vs `0.000` / `0.000` | **`0.000`** vs `0.000` / `0.000` | Zero missed callers |
+| **Overall Section 9.2 Gate** | **FAIL** (2/4) | **FAIL** (2/4) | **FAIL** (2/4) | **FAIL** (3/4) | **HOLD M5 RULES** |
+
+### Highlights of What M3b Proved
+1. **Statistically significant localization savings over BOTH baselines (`p < 0.05`)**: Moving from Round 1 (`p = 0.1515` vs Arm 1) to Round 2 (M3b) achieved statistically significant paired reductions against both Arm 1 (`p = 0.0457` on total `localization_tokens`, **`p = 0.0229`** on pure read-in content tokens; `p = 0.0315` / `p = 0.0249` on the strictly balanced equal-`k` 24-task subset) and Arm 2 (`p = 0.0126` full valid, `p = 0.0164` balanced).
+2. **Feature-task regression (`加功能`) completely reversed**: Round 1's `+13.7%` localization regression on `加功能` flipped to **`-14.0%` (`-15.6%` pure read-in)** in Round 2. All three categories (`修缺陷 -18.9%`, `加功能 -14.0%`, `改接口 -19.5%`) now beat Arm 1 on localization tokens.
+3. **100% tool adoption & zero caller misses**: Every single valid Arm 3 run (`62/62` full, `24/24` pilot) invoked `codekeel`, with **`0.000` caller miss rate** across all interface tasks.
+4. **Why the strict 30% bar was still not met**: On 24 realistic tasks where 70–90% of pre-edit tokens are **reading the target file(s) and surrounding conventions/tests** (which an agent must read in all 3 arms), pure search-token savings of 40–70% translate to ~10–25% total pre-edit token reduction. Furthermore, on `marglot` (5 small tasks, Chinese docstrings vs English prompts), Arm 3 suffered a task-success drop (`0.60` vs `0.87` Arm 1 on `F06` and `I07`), whereas on the larger 637-file `afsim-backend` repo (19 tasks) Arm 3 beat Arm 1 on BOTH localization tokens (`-11.7%`) and task success (`0.84` vs `0.82`).
 
 ---
 
-## 2. Experimental Protocol & Controls (Section 9.1)
+## 2. Experimental Protocol, Controls & HTTP 402 Audit (Section 9.1)
 
-- **Repositories (2 real Python repos, cloned read-only into `/tmp/codekeel_m3_eval/repos/`)**:
+- **Repositories (2 real Python repos, cloned strictly read-only into `/tmp/codekeel_m3_eval/repos/`)**:
   1. `afsim-backend` (`backend/` + `mcp/`, ~637 Python files): 19 tasks (`B01–B06, B08`, `F01–F04, F07–F08`, `I01–I03, I05–I06, I08`).
   2. `marglot` (`yangtaihong59/marglot`, ~60 Python files, Chinese docstrings): 5 tasks (`B07`, `F05–F06`, `I04, I07`).
-- **Task Screening (`scripts/build_m3_manifest.py` + `scripts/eval_m3_paired.py screen`)**:
-  - 24 real historical commits balanced across `修缺陷` (8), `加功能` (8), and `改接口` (8).
-  - Every commit passed Fail-to-Pass (F2P) screening: held-out commit tests pass at commit `C` and fail at parent `C~1` with `C`'s tests overlaid.
-  - Ground-truth file sets (`gt_files`) were derived by greedy 1-minimal reversion of non-test files.
-  - Commits whose tests referenced new symbol names absent at `C~1` were excluded; prompts were rewritten from requirements without leaking target file names or new function names.
-- **Leak-Free Starting State**:
-  - Each base workspace was materialized from `C~1` as a fresh single-commit git repository (`base`) with zero future git history.
-  - CodeKeel SQLite index (`index.db`, stored outside the workspace) and Arm 2 static manifest (`manifest.md`) were built strictly from `C~1`. Neither repo had a hand-authored `codekeel.yaml` (both ran in `auto_partitioned=True` mode).
-- **Agent Harness & Controls**:
-  - Agent CLI: `/home/user/.local/bin/pi -p --mode json --no-session --no-context-files --no-mcp --no-skills --no-extensions --no-prompt-templates --model deepseek/deepseek-flash --thinking low`.
-  - Identical hard limits across all 3 arms: `MAX_TOOL_CALLS = 60`, `WALL_CLOCK_S = 900s`.
-  - **Arm 1 (`grep_read`)**: Base prompt only (`bash`/`rg`/`find`/`read`/`edit`/`write`; `codekeel` absent from `PATH`).
-  - **Arm 2 (`static_manifest`)**: Base prompt + task-agnostic directory tree & round-robin public signatures from `C~1` in `--append-system-prompt`, budget-calibrated from pilot Arm 3's per-repo upper bound (`8,192 B` for `afsim-backend`, `3,072 B` for `marglot` — fitting the complete directory tree + public signatures without directory truncation).
-  - **Arm 3 (`codekeel`)**: Base prompt + `skills/codekeel/SKILL.md` (`429` tokens) in `--append-system-prompt` + `codekeel` CLI on `PATH` pointed at `C~1`'s `index.db`.
-  - **Execution**: 3 interleaved repeats × 3 arms × 24 tasks = **216 paired runs** (shuffled with seed `20261223`, concurrency `6`). All 216 runs finished cleanly (`0` killed, `0` harness errors, wall time `23m57s`, total API cost `$5.1235`).
-  - **Anti-Tampering Verification**: After capturing `final.diff`, all test files were reverted to `C~1`, agent-added tests removed, held-out commit test files overlaid from `C`, and `pytest` executed to verify all F2P and P2P tests pass.
+- **Parent-Derived `codekeel.yaml` Without Leakage (M3b Upgrade 2)**:
+  - Authored [codekeel_afsim_backend.yaml](codekeel_afsim_backend.yaml) (16 architectural subsystems) and [codekeel_marglot.yaml](codekeel_marglot.yaml) (8 architectural subsystems) strictly from each repo's oldest parent commit (`8ee3bfc3` for `afsim-backend`, `42322370` for `marglot`).
+  - Verified programmatically via `git cat-file -e <parent>:<path>` that 100% of `paths` exist in every task's parent commit `C~1`. Passed externally via `--config` in Arm 3's CLI wrapper so `ws/` stayed 100% identical across all 3 arms.
+- **Controlled Agent Harness**:
+  - `/home/user/.local/bin/pi -p --mode json --no-session --no-context-files --no-mcp --no-skills --no-extensions --no-prompt-templates --model deepseek/deepseek-flash --thinking low`, `MAX_TOOL_CALLS = 60`, `WALL_CLOCK_S = 900s`.
+  - **Arm 1 (`grep_read`)**: Base prompt only (`context_tokens = 0`).
+  - **Arm 2 (`static_manifest`)**: Base prompt + task-agnostic `C~1` directory tree & round-robin public signatures (`8,192 B` for `afsim-backend` ≈ `1,928` tokens; `3,072 B` for `marglot` ≈ `840` tokens — calibrated to Arm 3's measured per-repo upper bound).
+  - **Arm 3 (`codekeel`)**: Base prompt + `skills/codekeel/SKILL.md` (`479` tokens) + `codekeel` CLI pointed at `C~1`'s `index.db` + parent `codekeel.yaml`.
+  - **Anti-Tampering**: All test files reverted to `C~1`, agent-added tests removed, held-out commit tests overlaid from `C`, and `pytest` executed on all F2P and P2P tests.
+- **HTTP 402 Balance-Exhaustion Audit (Round 2 `full_m3b`)**:
+  - 184 of 216 interleaved runs completed cleanly (`63` Arm 1, `59` Arm 2, `62` Arm 3; total API cost `$3.8392`, plus `$1.4946` for the complete `72/72` M3b pilot).
+  - The final **32 runs** (`9` Arm 1, `13` Arm 2, `10` Arm 3; 26 failing on turn 0 with `n_tool_calls = 0` and 6 aborting mid-run) terminated with `stopReason: "error"` and `HTTP 402: insufficient_balance_error`.
+  - All 32 excluded runs are recorded verbatim in [m3_paired_results.json](m3_paired_results.json) under `excluded_402_runs`. Because execution order was shuffled across arms/tasks, every single one of the **24 tasks retained `>= 1` clean run in all 3 arms** (`7` tasks with `k = 3`, `12` tasks with `k = 2`, `5` tasks with `k = 1` equal repeats across arms).
 
 ---
 
-## 3. Pilot Iteration Log (8 Pilot Tasks, `8 × 3 × 3 = 72` Baseline Runs + Diagnostics)
+## 3. Localization Cost Decomposition & Fixed `pi` Prompt Floor
 
-Before running the full 24-task experiment, we ran an 8-task pilot (`B01, B02, B07, F01, F02, I01, I02, I04`). The pilot uncovered four general CodeKeel defects (plus two harness scoring bugs):
+Per Section 9.2 (*"首次修改前读入的 token 和工具调用次数"*), we decompose pre-edit localization cost into three distinct quantities so there is zero ambiguity between content read into context and provider-side turn-compounding overhead:
 
-| Pilot Stage | Arm 3 Adoption | Arm 3 File Hit | Arm 3 Median `loc_tok` (8 tasks) | Arm 3 Median API Prompt (8 tasks) | Key Finding / Change Applied |
-| --- | ---: | ---: | ---: | ---: | --- |
-| **Pilot v1 (M2 baseline `46673e0`)** | 54.2% (13/24) | 0.958 | `20,764` (`+28.7%` vs A1 `16,134`) | `88,486` (`+20.3%`) | 12/13 `codekeel orient` queries returned `未找到匹配目标`; `backend/src` collapsed into 1 subsystem (`backend.src`); `complete_migrated_draft` showed `调用方 0`. |
-| **Pilot v2 (orient + cards + skill)** | 91.7% (22/24) | 1.000 | `16,225` (`+0.6%` vs A1) | `63,648` (`-13.5%`) | Added `file` nodes + `path`/`signature` to Tier 5, IDF-weighted Tier 5b partial fallback (`>= 2` concepts, `<= 8` candidates, never guesses), line ranges on candidates, import-only callback callers on L4, inline `相关测试`/`受影响文件` in `影响面`, monorepo `*/src/<pkg>` auto-partition, concise `SKILL.md` (`726` -> `429` tokens). Also fixed harness `first_edit` path-substring bug and `cd <abs_ws>` path tracking. |
-| **Pilot v3 (+ monorepo `*/src` resolver)** | 95.8% (23/24) | 1.000 | `15,148` (`-6.1%` vs A1) | `49,334` (`-32.9%`) | Discovered `_build_module_map()` only checked top-level `src/`/`lib/`, dropping all cross-file `from afsim_mcp...` imports in `backend/src` & `mcp/src`! Fixing nested `*/src` roots restored 10,000+ cross-zone edges on `afsim-backend`, and summarizing `常见名` (`dict.get`) in L3 stopped blind-spot noise from crowding out callers/callees. |
-
-All map improvements were general (zero benchmark-specific logic) and covered by 3 new unit tests (`pytest -q`: 40 passed, `ruff check src tests`: clean).
+1. **Pure Read-In Content Tokens (`localization_tool_output_tokens`)**: Exact `o200k_base` token count of all tool outputs returned to the agent strictly before its first edit (`edit`, `write`, or bash file write).
+2. **Total Localization Tokens (`localization_tokens = localization_tool_output_tokens + context_tokens`)**: Adds the arm's injected upfront orientation context (`0` for Arm 1, `~1,928`/`~840` for Arm 2 `manifest.md`, `479` for Arm 3 `SKILL.md`). This is the primary Section 9.2 continuation-gate metric.
+3. **Cumulative API Prompt Tokens (`localization_api_prompt_tokens`) & Tool Calls (`localization_tool_calls`)**: Sum of provider-reported `input + cacheRead + cacheWrite` across all LLM turns up to and including the turn issuing the first edit.
+   - **Fixed Per-Turn `pi` Prompt Floor**: Across Arm 1 valid runs (`context_tokens = 0`), turn-0 prompt size alone has a median of **`1,961` tokens** (the `pi` harness system prompt + built-in tool JSON schemas + task prompt). Every extra tool-call turn re-sends that `1,961`-token floor plus all prior history (and Arm 3's `479`-token skill = `~2,440` tokens/turn floor). Consequently, whenever Arm 3 adds 1–2 turns (e.g. `orient` followed by `read`), cumulative API prompt tokens rise disproportionately even when pure read-in content tokens drop (`-9.9%` to `-12.8%`). Conversely, where `orient` eliminates multi-turn `rg` loops (`B02`: `2.0` vs `6.0` calls; `B04`: `8.0` vs `10.3`; `I05`: `15.0` vs `19.0`; `I06`: `19.7` vs `25.0`), cumulative API prompt tokens plunge `-35%` to `-84%`.
 
 ---
 
-## 4. Full 24-Task × 3-Arm × 3-Repeat Aggregate Results
+## 4. Round 2 (M3b) Statistical Results & Uncertainty Intervals
 
-All per-task metrics are first averaged across the 3 repeats per task, then aggregated across all 24 paired tasks (8 paired tasks for `caller_miss_rate`). Confidence intervals are 95% paired bootstrap intervals (`10,000` resamples); `p`-values are two-sided Wilcoxon signed-rank tests.
+All metrics are averaged per task across valid repeats first, then paired across tasks. Confidence intervals are 95% paired bootstrap CIs (`10,000` resamples); `p`-values are two-sided Wilcoxon signed-rank tests.
 
-### 4.1 Per-Arm Summary (24 Tasks, 72 Runs per Arm)
+### 4.1 Full Valid Dataset (`184/216` runs, All 24 Tasks)
 
-| Metric | Arm 1 (`grep_read`) | Arm 2 (`static_manifest`) | Arm 3 (`codekeel`) |
-| --- | --- | --- | --- |
-| **`localization_tokens`** median [95% CI] | **`16,386.7`** `[12,673, 37,464]` | `18,718.3` `[12,550, 42,451]` | `16,863.5` `[10,064, 33,566]` |
-| `localization_tokens` mean | `29,633.5` | `30,331.1` | **`27,346.7`** |
-| `localization_tool_output_tokens` median [95% CI] | **`16,386.7`** `[12,673, 37,464]` | `17,337.3` `[10,622, 41,598]` | `16,434.5` `[9,635, 33,137]` |
-| `localization_api_prompt_tokens` median [95% CI] | **`77,359.3`** `[54,292, 211,626]` | `86,375.5` `[55,492, 332,616]` | `84,958.0` `[42,886, 219,882]` |
-| `localization_api_prompt_tokens` mean | `238,324.5` | `251,872.9` | **`232,287.8`** |
-| `localization_tool_calls` median [95% CI] | **`9.17`** `[7.33, 14.67]` | `9.50` `[7.00, 19.33]` | `11.50` `[8.33, 17.33]` |
-| **`file_hit_rate`** mean (median) | `0.972` (`1.000`) | **`0.979`** (`1.000`) | **`0.979`** (`1.000`) |
-| **`task_success_rate`** mean (median) | `0.861` (`1.000`, 62/72) | **`0.875`** (`1.000`, 63/72) | `0.847` (`1.000`, 61/72) |
-| **`caller_miss_rate`** mean (n=8 interface tasks) | `0.056` | `0.014` | **`0.000`** |
-| **`codekeel_adoption_rate`** (72 runs) | `0.0%` | `0.0%` | **`91.7%`** (`66/72`) |
+| Metric | Arm 1 (`grep_read`, n=63) | Arm 2 (`static_manifest`, n=59) | Arm 3 (`codekeel`, n=62) | A3 vs A1 Paired Diff / Red [95% CI], `p` | A3 vs A2 Paired Diff / Red, `p` |
+| --- | --- | --- | --- | --- | --- |
+| **`localization_tokens`** med [CI] | `16,119.9` `[12,343, 29,873]` | `17,124.0` `[10,011, 37,066]` | **`15,000.7`** `[9,915, 24,392]` | `-2,078.2` / **`+6.9%`** `[-5.4%, +37.9%]`, **`p=0.0457`** (16/8) | `-2,611.0` / **`+12.4%`**, **`p=0.0126`** (17/7) |
+| **Pure Read-In Tokens** med | `16,119.9` | `15,733.5` | **`14,521.7`** | `-2,557.2` / **`+9.9%`** `[-2.3%, +39.7%]`, **`p=0.0229`** (17/7) | `-1,196.7` / `+7.7%`, `p=0.2292` |
+| **Pre-Edit Tool Calls** med | `10.2` | **`8.8`** | `10.8` | `+1.0` / `-6.6%`, `p=0.2413` | `+1.3` / `-22.6%` |
+| **Cumulative API Prompt** med | `77,031` | **`70,515`** | `93,066` | `-4,406` / `-20.8%`, `p=1.000` (13/11) | `-3,465` / `-32.0%` |
+| **`file_hit_rate`** mean (med) | `0.979` (`1.000`) | `0.979` (`1.000`) | **`0.979`** (`1.000`) | `+0.000` (0W/0L/24T) | `+0.000` (0W/0L/24T) |
+| **`task_success_rate`** mean (med) | `0.833` (`1.000`) | **`0.861`** (`1.000`) | `0.792` (`1.000`) | `-0.042` mean (1W/3L/20T, `p=0.750`) | `-0.069` mean |
+| **`caller_miss_rate`** mean (n=8) | `0.000` | `0.000` | **`0.000`** | `0.000` | `0.000` |
+| **`codekeel_adoption_rate`** | `0.0%` | `0.0%` | **`100.0%`** (62/62) | — | — |
 
-### 4.2 Paired Differences & Uncertainty (`Arm 3 - Arm 1` and `Arm 3 - Arm 2`)
+### 4.2 Strictly Balanced Equal-`k` Paired Subset (`150` runs: `50` per arm across All 24 Tasks)
 
-*(Note: For cost/error metrics like tokens, tool calls, and caller miss rate, negative diff and positive reduction mean Arm 3 is better; `W/L/T` in the raw JSON counts `diff > 0 / diff < 0 / diff == 0`, so for lower-is-better metrics `Arm 3 better` is the `diff < 0` count.)*
+*(For each task `t`, `k_t = min(valid_runs[t][arm])` across all 3 arms, selecting matched repeat indices first: `k=3` on 7 tasks, `k=2` on 12 tasks, `k=1` on 5 tasks.)*
 
-| Metric | Arm 3 vs Arm 1: Paired Median Diff | Median Reduction [95% CI] | Better / Worse / Tie (A3 vs A1) | Wilcoxon `p` | Arm 3 vs Arm 2: Paired Median Diff | Better / Worse / Tie (A3 vs A2) | Wilcoxon `p` |
-| --- | ---: | ---: | :---: | ---: | ---: | :---: | ---: |
-| `localization_tokens` | `-1,531.3` | `-2.9%` `[-47.8%, +29.0%]` | **17 / 7 / 0** | `0.1515` | **`-2,860.5`** (`-9.9%` med) | **18 / 6 / 0** | **`0.0291`** |
-| `localization_tool_output_tokens` | `-1,960.3` | `-0.3%` `[-45.8%, +31.4%]` | **18 / 6 / 0** | `0.1074` | `-1,441.5` (`-5.2%` med) | 14 / 10 / 0 | `0.2897` |
-| `localization_api_prompt_tokens` | `-8,351.8` | `-9.8%` `[-107.8%, +30.3%]` | **15 / 9 / 0** | `0.5457` | `-4,842.7` (`-1.6%` med) | 15 / 9 / 0 | `0.2292` |
-| `localization_tool_calls` | `+2.00` | `-25.5%` `[-69.0%, +4.3%]` | 7 / 16 / 1 | `0.0085` | `+1.00` | 6 / 17 / 1 | `0.0912` |
-| `file_hit_rate` | `+0.000` (`+0.007` mean) | — | 1 / 0 / 23 | N/A | `+0.000` | 0 / 0 / 24 | N/A |
-| `task_success_rate` | `+0.000` (`-0.014` mean) | — | 1 / 2 / 21 | `1.0000` | `+0.000` (`-0.028` mean) | 1 / 2 / 21 | `0.7500` |
-| `caller_miss_rate` (n=8) | `+0.000` (`-0.056` mean) | — | **2 / 0 / 6** | `0.5000` | `+0.000` (`-0.014` mean) | **1 / 0 / 7** | N/A |
+| Metric | Arm 1 (`n=50`) | Arm 2 (`n=50`) | Arm 3 (`n=50`) | A3 vs A1 Paired Diff / Red [95% CI], `p` | A3 vs A2 Paired Diff / Red, `p` |
+| --- | --- | --- | --- | --- | --- |
+| **`localization_tokens`** med [CI] | `15,655.2` `[12,386, 29,873]` | `17,124.0` `[10,272, 37,066]` | **`14,125.7`** `[9,915, 26,470]` | `-2,787.5` / **`+9.8%`** `[-5.4%, +40.1%]`, **`p=0.0315`** (16/8) | `-2,930.2` / **`+17.5%`**, **`p=0.0164`** (17/7) |
+| **Pure Read-In Tokens** med | `15,655.2` | `15,733.5` | **`13,646.7`** | `-3,266.5` / **`+12.8%`** `[-2.1%, +41.9%]`, **`p=0.0249`** (16/8) | `-1,390.8` / `+13.3%` |
+| **Pre-Edit Tool Calls** med | `10.2` | **`8.8`** | `10.4` | `+0.5` | `+1.3` |
+| **Cumulative API Prompt** med | `72,219` | **`70,515`** | `71,873` | `-4,982` / **`+0.5%`**, `p=0.8115` (13/11) | `-5,101` |
+| **`file_hit_rate`** / **`success`** mean | `0.979` / `0.826` | `0.979` / **`0.854`** | `0.979` / `0.785` | `0.000` / `-0.042` | `0.000` / `-0.069` |
 
-### 4.3 Stratification by Task Category & Repository
+*(Exact `(task, rep)` matched-triples check: `46` triples = `138` runs across `23/24` tasks confirms the same direction — Arm 3 pure read-in `14,710.0` vs Arm 1 `15,891.3` [`+7.4%`, `p=0.0384`, 16/23 better] and total `loc_tok` `15,189.0` vs Arm 2 `17,512.0` [`+13.3%`, `p=0.0163`, 17/23 better].)*
 
-| Slice | Tasks | Arm 1 Med Loc | Arm 2 Med Loc | Arm 3 Med Loc | Arm 3 vs Arm 1 (Med Loc) | Arm 3 vs Arm 1 (Med API) | Success (A1 / A2 / A3) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`修缺陷` (Bugfix)** | 8 | `10,811` | `10,521` | **`7,645`** | **`-29.3%`** | **`-29.1%`** | `0.96 / 1.00 / 1.00` |
-| **`改接口` (Interface)** | 8 | `33,401` | `32,014` | **`21,634`** | **`-35.2%`** | **`-40.8%`** | `0.67 / 0.75 / 0.62` |
-| **`加功能` (Feature)** | 8 | `29,574` | `37,322` | `33,641` | `+13.7%` | `+51.7%` | `0.96 / 0.88 / 0.92` |
-| **`afsim-backend`** (637 files) | 19 | `15,363` | `15,607` | `15,380` | `+0.1%` (14W/5L) | — | `0.88 / 0.89 / 0.86` |
-| **`marglot`** (~60 files, ZH docs) | 5 | `17,410` | `25,192` | `33,566` | `+92.8%` (3W/2L) | — | `0.80 / 0.80 / 0.80` |
+### 4.3 Category & Repository Stratification (Round 1 vs Round 2 Valid `184/216`)
+
+| Slice (Tasks) | R1 A3 vs A1 Med Loc | R2 A1 Med Loc | R2 A2 Med Loc | R2 A3 Med Loc | **R2 A3 vs A1 Med Loc** | **R2 A3 vs A1 Pure Read-In** | **R2 A3 vs A1 Med API** | R2 Success (A1/A2/A3) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`修缺陷`** (8) | `-29.3%` | `9,780` | `9,288` | **`7,933`** | **`-18.9%`** | **`-23.8%`** | **`-18.4%`** | `0.96 / 0.96 / 0.92` |
+| **`加功能`** (8) | `+13.7%` | `29,024` | `32,229` | **`24,970`** | **`-14.0%`** | **`-15.6%`** | `+18.0%` | `0.96 / 0.85 / 0.88` |
+| **`改接口`** (8) | `-35.2%` | `26,743` | `28,205` | **`21,527`** | **`-19.5%`** | **`-21.3%`** | **`-35.4%`** | `0.58 / 0.77 / 0.58` |
+| **`afsim-backend`** (19) | `+0.1%` | `16,348` | `11,081` | **`14,439`** | **`-11.7%`** | — | — | `0.82 / 0.86 /` **`0.84`** |
+| **`marglot`** (5) | `+92.8%` | `15,891` | `26,559` | `16,742` | `+5.4%` | — | — | `0.87 / 0.87 / 0.60` |
 
 ---
 
-## 5. Per-Task Results Table (All 24 Tasks, Mean Across 3 Repeats)
+## 5. Round 2 (M3b) Per-Task Results Table (All 24 Tasks, `184/216` Valid Runs)
 
-| ID | Repo | Category | Arm 1 Loc Tok | Arm 2 Loc Tok | Arm 3 Loc Tok | A3 vs A1 | A1 API Tok | A3 API Tok | File Hit (1/2/3) | Success (1/2/3) | Caller Miss (1/2/3) | A3 CK Use |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: |
-| `B01` | `afsim-backend` | 修缺陷 | 9,280 | 6,306 | **7,225** | `-22.1%` | 29,900 | 20,670 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `B02` | `afsim-backend` | 修缺陷 | 15,355 | 8,275 | **6,413** | **`-58.2%`** | 54,292 | 17,593 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `B03` | `afsim-backend` | 修缺陷 | 7,689 | 12,550 | **7,668** | `-0.3%` | 29,061 | 27,247 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `B04` | `afsim-backend` | 修缺陷 | 10,306 | 10,834 | **10,064** | `-2.3%` | 74,242 | 51,772 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `B05` | `afsim-backend` | 修缺陷 | 13,002 | 12,695 | **11,736** | `-9.7%` | 55,931 | 48,457 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 0.67 |
-| `B06` | `afsim-backend` | 修缺陷 | 21,063 | 21,151 | 24,907 | `+18.2%` | 78,307 | 89,875 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `B07` | `marglot` | 修缺陷 | 11,316 | 10,208 | **6,839** | **`-39.6%`** | 40,640 | 23,212 | 1.00 / 1.00 / 1.00 | 0.67 / 1.00 / 1.00 | — | 0.33 |
-| `B08` | `afsim-backend` | 修缺陷 | 7,808 | 8,466 | **7,622** | `-2.4%` | 32,811 | 40,105 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `F01` | `afsim-backend` | 加功能 | 118,632 | 108,220 | **93,805** | `-20.9%` | 1,346,241 | 1,079,041 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `F02` | `afsim-backend` | 加功能 | 21,685 | 32,193 | 28,703 | `+32.4%` | 111,918 | 222,137 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `F03` | `afsim-backend` | 加功能 | 6,924 | 10,833 | 9,836 | `+42.0%` | 54,381 | 158,805 | 1.00 / 1.00 / 1.00 | 1.00 / 0.67 / 1.00 | — | 1.00 |
-| `F04` | `afsim-backend` | 加功能 | 15,363 | 23,109 | 15,380 | `+0.1%` | 76,412 | 59,889 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 0.67 |
-| `F05` | `marglot` | 加功能 | 37,464 | 25,192 | **33,715** | `-10.0%` | 179,456 | 219,882 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `F06` | `marglot` | 加功能 | 17,410 | 42,451 | 33,566 | `+92.8%` | 87,797 | 179,287 | 1.00 / 1.00 / 1.00 | 0.67 / 0.33 / 0.33 | — | 0.67 |
-| `F07` | `afsim-backend` | 加功能 | 86,268 | 90,444 | 92,551 | `+7.3%` | 933,525 | 1,358,953 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `F08` | `afsim-backend` | 加功能 | 45,830 | 46,722 | **42,189** | `-7.9%` | 335,455 | 269,565 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | — | 1.00 |
-| `I01` | `afsim-backend` | 改接口 | 12,673 | 12,669 | **10,269** | `-19.0%` | 40,972 | 38,312 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | 0.00 / 0.00 / 0.00 | 1.00 |
-| `I02` | `afsim-backend` | 改接口 | 51,634 | 52,145 | **48,376** | `-6.3%` | 437,299 | 420,994 | 0.83 / 1.00 / 1.00 | 0.00 / 0.67 / 0.00 | 0.33 / 0.00 / 0.00 | 1.00 |
-| `I03` | `afsim-backend` | 改接口 | 6,227 | 10,256 | **4,431** | **`-28.9%`** | 38,444 | 29,135 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | 0.00 / 0.00 / 0.00 | 0.67 |
-| `I04` | `marglot` | 改接口 | 13,313 | 16,285 | **12,964** | `-2.6%` | 39,595 | 42,886 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | 0.00 / 0.00 / 0.00 | 1.00 |
-| `I05` | `afsim-backend` | 改接口 | 41,407 | 47,743 | **24,921** | **`-39.8%`** | 322,200 | 189,543 | 1.00 / 1.00 / 1.00 | 0.67 / 0.67 / 0.33 | 0.11 / 0.11 / 0.00 | 1.00 |
-| `I06` | `afsim-backend` | 改接口 | 63,229 | 52,681 | **39,263** | **`-37.9%`** | 731,976 | 312,913 | 1.00 / 1.00 / 1.00 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.00 | 1.00 |
-| `I07` | `marglot` | 改接口 | 51,929 | 50,910 | 65,532 | `+26.2%` | 455,796 | 594,593 | 1.00 / 1.00 / 1.00 | 0.67 / 0.67 / 0.67 | 0.00 / 0.00 / 0.00 | 1.00 |
-| `I08` | `afsim-backend` | 改接口 | 25,394 | 15,607 | **18,347** | **`-27.7%`** | 133,136 | 80,041 | 0.50 / 0.50 / 0.50 | 1.00 / 1.00 / 1.00 | 0.00 / 0.00 / 0.00 | 1.00 |
-
-*(On `I08`, `file_hit_rate = 0.50` across all 3 arms reflects the agent opening `loader.py` first and starting edits before opening `errors.py` to add the new shared helper.)*
+| ID | Repo | Cat | Valid `n` (1/2/3) | A1 Loc | A2 Loc | A3 Loc | A3 vs A1 (Loc) | A1 vs A3 Read-In | A1 vs A3 API | Calls (1/3) | Hit (1/2/3) | Suc (1/2/3) |
+| --- | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `B01` | `afsim-backend` | 修缺陷 | 3/3/3 | 8,287 | 8,941 | 9,725 | `+17.4%` | `8,287` / `9,246` | `30k` / `43k` | 3.7 / 6.0 | 1.0/1.0/1.0 | 0.67/0.67/0.33 |
+| `B02` | `afsim-backend` | 修缺陷 | 3/2/3 | 14,859 | 9,636 | **4,309** | **`-71.0%`** | `14,859` / **`3,830`** | `76k` / **`12k`** | 6.0 / **2.0** | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `B03` | `afsim-backend` | 修缺陷 | 3/2/1 | 5,820 | 8,418 | 9,915 | `+70.4%` | `5,820` / `9,436` | `22k` / `43k` | 4.0 / 6.0 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `B04` | `afsim-backend` | 修缺陷 | 3/3/3 | 9,828 | 10,519 | **8,301** | `-15.5%` | `9,828` / **`7,822`** | `58k` / **`35k`** | 10.3 / **8.0** | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `B05` | `afsim-backend` | 修缺陷 | 2/3/3 | 12,386 | 9,834 | **7,565** | **`-38.9%`** | `12,386` / **`7,086`** | `59k` / **`37k`** | 9.0 / **7.3** | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `B06` | `afsim-backend` | 修缺陷 | 3/3/3 | 26,009 | 19,949 | **14,439** | **`-44.5%`** | `26,009` / **`13,960`** | `83k` / `85k` | 10.0 / 10.3 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `B07` | `marglot` | 修缺陷 | 3/2/3 | 9,732 | 8,919 | **5,966** | **`-38.7%`** | `9,732` / **`5,487`** | `30k` / **`23k`** | 4.0 / 4.3 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `B08` | `afsim-backend` | 修缺陷 | 3/2/3 | 8,640 | 8,229 | **6,270** | **`-27.4%`** | `8,640` / **`5,791`** | `30k` / **`26k`** | 5.3 / **4.7** | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `F01` | `afsim-backend` | 加功能 | 3/2/2 | 103,288 | 108,704 | 129,008 | `+24.9%` | `103k` / `129k` | `974k` / `1.67M` | 34.3 / 57.5 | 1.0/1.0/1.0 | 1.00/0.50/1.00 |
+| `F02` | `afsim-backend` | 加功能 | 3/3/3 | 28,175 | 27,392 | **22,282** | **`-20.9%`** | `28,175` / **`21,803`** | `185k` / **`114k`** | 14.7 / 15.7 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `F03` | `afsim-backend` | 加功能 | 3/3/3 | 8,291 | 10,272 | 10,319 | `+24.5%` | `8,291` / `9,840` | `66k` / `102k` | 7.7 / 11.0 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `F04` | `afsim-backend` | 加功能 | 2/2/3 | 14,558 | 16,736 | 15,562 | `+6.9%` | `14,558` / `15,083` | `67k` / **`62k`** | 8.0 / 9.0 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `F05` | `marglot` | 加功能 | 3/3/3 | 29,873 | 37,066 | **27,657** | `-7.4%` | `29,873` / **`27,178`** | `159k` / `292k` | 12.0 / 16.3 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `F06` | `marglot` | 加功能 | 3/3/3 | 15,891 | 26,559 | 16,742 | `+5.4%` | `15,891` / `16,263` | `78k` / `105k` | 5.7 / 14.3 | 1.0/1.0/1.0 | 0.67/0.33/0.00 |
+| `F07` | `afsim-backend` | 加功能 | 3/3/1 | 74,635 | 84,308 | 86,731 | `+16.2%` | `74,635` / `86,252` | `788k` / `1.29M` | 25.3 / 44.0 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `F08` | `afsim-backend` | 加功能 | 3/3/2 | 40,291 | 39,511 | **38,350** | `-4.8%` | `40,291` / **`37,872`** | `294k` / `313k` | 15.3 / 19.5 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `I01` | `afsim-backend` | 改接口 | 2/3/2 | 16,348 | 11,081 | **11,907** | **`-27.2%`** | `16,348` / **`11,428`** | `56k` / **`47k`** | 12.0 / **10.5** | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `I02` | `afsim-backend` | 改接口 | 2/2/3 | 56,463 | 56,660 | **41,404** | **`-26.7%`** | `56,463` / **`40,925`** | `470k` / **`421k`** | 25.5 / **24.3** | 1.0/1.0/1.0 | 0.00/0.50/0.00 |
+| `I03` | `afsim-backend` | 改接口 | 1/2/2 | 5,814 | 9,044 | **4,134** | **`-28.9%`** | `5,814` / **`3,654`** | `35k` / **`31k`** | 5.0 / 6.5 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `I04` | `marglot` | 改接口 | 2/2/3 | 13,149 | 17,512 | 13,366 | `+1.6%` | `13,149` / **`12,887`** | `29k` / `43k` | 5.0 / 7.3 | 1.0/1.0/1.0 | 1.00/1.00/1.00 |
+| `I05` | `afsim-backend` | 改接口 | 2/3/3 | 30,873 | 38,897 | **24,392** | **`-21.0%`** | `30,873` / **`23,913`** | `397k` / **`204k`** | 19.0 / **15.0** | 1.0/1.0/1.0 | 0.00/0.67/**0.67** |
+| `I06` | `afsim-backend` | 改接口 | 3/1/3 | 52,354 | 54,868 | **37,981** | **`-27.5%`** | `52,354` / **`37,502`** | `452k` / **`278k`** | 25.0 / **19.7** | 1.0/1.0/1.0 | 0.00/0.00/0.00 |
+| `I07` | `marglot` | 改接口 | 3/3/2 | 46,947 | 52,863 | **46,021** | `-2.0%` | `46,947` / **`45,542`** | `324k` / `557k` | 17.7 / 29.0 | 1.0/1.0/1.0 | 0.67/1.00/0.00 |
+| `I08` | `afsim-backend` | 改接口 | 2/1/2 | 22,612 | 10,011 | **18,662** | `-17.5%` | `22,612` / **`18,184`** | `160k` / **`109k`** | 15.0 / **11.5** | 0.5/0.5/0.5 | 1.00/1.00/1.00 |
 
 ---
 
-## 6. Failure & Regression Root-Cause Analysis (Principle 4)
+## 6. Root-Cause Diagnosis & Lessons Learned (Principle 4)
 
-Inspecting the 5 largest localization regressions (`F06`, `F03`, `F02`, `I07`, `B06`) and the 2 task-success regressions (`F06`, `I05`) reveals four concrete structural root causes:
-
-1. **String-Registered Tools, Constants, and Data Registries Are Invisible to Symbol-Only Indexing (`F03`, `F06`, `B06`)**:
-   - In `F03`, `"list_primitives_and_tactics"` is a string key registered inside a tool table in `statetree_tools.py`, not a Python function name. `codekeel orient "list_primitives_and_tactics"` missed it, adding `+2,508 B` and 2 wasted turns before the agent fell back to `rg`.
-   - In `F06`, `"default"`, `"skeleton"`, and `"zh-en-sync"` are string literals inside a module-level dict `PRESETS` in `marglot/builtin.py`, while `marglot` docstrings are in Chinese. `orient "default plugin preset skeleton plugins config"` returned unrelated config/plugin files (`52,661` tokens in `r1`, `0.33` success vs `0.67` in Arm 1).
-   - In `B06`, `"sealed_contact_v1"` is a format version string literal inside `checkpoint_motion.py`.
-2. **Redundant `orient` + `rg`/`ls`/`find` Double-Work (`+2.0` Median Tool Calls, `p = 0.0085`)**:
-   - Even when `codekeel orient` returned the exact target symbol on Turn 0 (`I07`: `AnnotationStore.set_read`; `F01`: `platforms_support.py`; `I05`: `add_state_or_transition`), the agent routinely issued `ls`, `find`, and repo-wide `rg` right afterward to "double-check" before reading the file. On small/easy tasks (`B03`, `B04`, `B08`, `F03`), `rg` alone is already `< 500 B`, so adding an extra `orient` round-trip plus `SKILL.md` (`429` tokens) cannot reduce tokens by 30%.
-3. **Irreducible Convention-Reading Floor Dominates Feature Tasks (`加功能`)**:
-   - On `F01` (~100k tokens), `F07` (~90k tokens), `F08` (~45k tokens), and `F02` (~25k tokens), locating the target file accounts for `< 10%` of pre-edit tokens; the remaining `90%+` is reading existing dataclasses, presets, schemas, and tests to conform to repo conventions before writing new code. A symbol/call map reduces *search waste*, not *comprehension reading* of large existing specs — unless cards surface compact field/schema summaries and direct test fixtures.
-4. **Absence of `codekeel.yaml` & Cross-Lingual Docstring Mismatch (`marglot`)**:
-   - Both repos ran with zero `codekeel.yaml` (`thesis`, `subsystems.claim`, `home`, `flows`, `objects`) and zero v2 notes (`Why`/`Invariant`/`Effects`/`Dispatches`). In `marglot`, module docstrings are Chinese while task prompts are English, weakening Tier-5 keyword recall compared to literal `rg`.
-
----
-
-## 7. Concrete Map & Tool Improvements Required Before Re-Running M3
-
-Per Principle 4, do **not** proceed to M5 rules. Next map iteration should address the exact gaps above before re-running the 24-task M3 gate:
-
-1. **Index Module-Level Constants, Dataclass/Pydantic Fields, and String-Registered Identifiers (SQLite FTS5)**:
-   - Extract top-level constant assignments (`PRESETS`, `ACTIONS`, `FORK_PRINCIPAL`), class/dataclass fields (`navigation_revision`), and string-literal registry keys (FastAPI routes, tool-registry names like `"list_primitives_and_tactics"`, format tags like `"sealed_contact_v1"`) into a lightweight searchable metadata column so `orient` resolves string-registered targets in 1 call instead of missing them.
-2. **Single-Call Actionable `orient` Card (Eliminate `candidates -> orient -> read` Extra Hop)**:
-   - When `orient` returns a ranked top candidate with a dominant score gap (or when `--expand` is used), include the top file's key symbol line ranges and direct `相关测试` paths right on the candidate response, and make L4 cards show dataclass/TypedDict fields and signature defaults so the agent doesn't need extra `rg` or full-file dumps.
-3. **Expose CodeKeel via Native MCP Tool in Agent Trials (Not Only Bash Shell Wrapping)**:
-   - In the CLI-via-`bash` harness, `codekeel` competed with `rg` inside the same `bash` tool. Testing the existing `codekeel mcp` stdio server as a first-class tool (and evaluating with a minimal `codekeel.yaml` authored at `C~1` as designed in Section 6) will isolate map value from shell-habit inertia.
-4. **Calibrate Separate Evaluation Slices for Pure Search/Impact vs Comprehension Floor**:
-   - Keep the 24-task full-workflow gate as the primary continuation bar, while also tracking *search-only tokens* (excluding target-file reads) alongside total pre-edit `localization_tokens` to distinguish search savings from irreducible code-comprehension reads.
+1. **Why M3b achieved statistically significant savings (`p = 0.0229–0.0457`) yet still fell short of the `-30%` overall bar**:
+   - **Irreducible comprehension floor**: On tasks with `>= 40k` localization tokens (`F01`, `F07`, `F08`, `I02`, `I07`), `codekeel` locates the target file in 1 turn (`~1.5 KB`), yet the agent still must read 30–100 KB of existing schemas, presets, and test fixtures to understand conventions before editing. On easy 1-file tasks (`B03`, `F03`), `rg` takes `< 500 B`, leaving almost no search overhead to compress.
+   - **Small-repo / cross-lingual drag (`marglot`, 5 tasks)**: On `marglot` (~60 files, Chinese docstrings vs English prompts), `rg` is nearly free while extra `codekeel` turns increased turn count and hurt `F06` (`0/3` pass in Arm 3 vs `2/3` Arm 1) and `I07` (`0/2` vs `2/3`). On the larger 637-file `afsim-backend` repo (19 tasks), Arm 3 won on BOTH localization tokens (`-11.7%`) and task success (`0.84` vs `0.82`).
+   - **Per-turn `pi` prompt floor (`1,961` tokens/turn)**: Running `codekeel` via shell commands inside `bash` adds a `~2.4k`-token turn tax whenever the agent splits `orient` and `read` across separate turns instead of calling a native MCP tool or reading slices in parallel.
+2. **Concrete Next Steps Before Re-Testing M3 / Advancing to M5**:
+   - Evaluate CodeKeel over **native stdio MCP** (`codekeel mcp`) with multi-tool parallel calls so `orient` does not incur an extra sequential `bash` round-trip penalty against `rg`.
+   - Enrich `L4` class/constant cards with compact **dataclass/Pydantic field schemas** and **canonical example usage snippets** (bounded within 4 KiB) to cut comprehension-reading tokens on `加功能` tasks (`F01`, `F07`, `F08`).
+   - Top up the DeepSeek API balance (or test with a second strong coding model such as Claude/Gemini) and complete full 3-repeat runs across all 24 tasks to remove the 32-trial 402 truncation and verify whether `task_success_rate` parity (`>= Arm 1`) holds once `marglot` `F06`/`I07` variance settles.

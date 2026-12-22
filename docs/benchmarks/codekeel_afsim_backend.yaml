@@ -1,0 +1,118 @@
+schema: codekeel.v2
+thesis: Core domain models and rules stay independent of external runtimes; storage owns persisted state while interfaces expose HTTP and MCP entrypoints.
+
+library_groups:
+  web: [fastapi, starlette, uvicorn]
+  db: [sqlite3]
+  process: [subprocess, docker]
+  network: [httpx, requests]
+
+layers:
+  0: {name: contracts, forbid: [web, db, process, network]}
+  1: {name: domain, forbid: [web, db, process, network]}
+  2: {name: application, forbid: [web, db, process, network]}
+  3: {name: adapters, forbid: [web]}
+  4: {name: interfaces, forbid: []}
+
+objects:
+  primary-state-db:
+    kind: store
+    owner: persistence_adapter.storage
+    aliases: [state.sqlite3]
+
+subsystems:
+  core.contracts:
+    layer: 0
+    role: 契约
+    paths: [backend/src/afsim_mcp/core/contracts]
+    claim: Shared domain contracts, Pydantic models, UI control broker models, and dossier/error schemas.
+    home: [contracts, ui_control, sealed_contact, scenario_dossier]
+  core.world:
+    layer: 1
+    role: 领域
+    paths: [backend/src/afsim_mcp/core/world]
+    claim: Built-in platform catalog, equipment profiles, terrain rules, and catalog CRUD/resolution.
+    home: [platform_catalog, catalog_profiles, catalog_crud]
+  core.scenario:
+    layer: 1
+    role: 领域
+    paths: [backend/src/afsim_mcp/core/scenario]
+    claim: Scenario IR storage, v2-to-v3 migration, draft completion, preflight checks, and dossier extraction.
+    home: [scenario_ir, scenario_migration, dossier_extraction]
+  core.tactics:
+    layer: 1
+    role: 领域
+    paths: [backend/src/afsim_mcp/core/tactics]
+    claim: State-tree FSM tactic packs, declarative recipe loading, validation, and WSF script building.
+    home: [statetree, tactic_packs, fsm_validation]
+  application.app:
+    layer: 2
+    role: 用例
+    paths: [backend/src/afsim_mcp/application/app]
+    claim: Application use-case workflows including document import, chat sessions, and fork commands.
+    home: [document_import, chat_session, fork_command]
+  application.tool_registry:
+    layer: 2
+    role: 用例
+    paths: [backend/src/afsim_mcp/application/tool_registry]
+    claim: Tool registry specs, schemas, and dispatch handlers exposed to MCP and HTTP callers.
+    home: [tool_registry, statetree_tools, run_tools]
+  engine_adapter.compiler:
+    layer: 3
+    role: 适配
+    paths: [backend/src/afsim_mcp/engine_adapter/compiler]
+    claim: WSF scenario, equipment library, and fork/resume bundle compilers.
+    home: [wsf_compiler, fork_resume]
+  engine_adapter.runtime:
+    layer: 3
+    role: 适配
+    paths: [backend/src/afsim_mcp/engine_adapter/runtime]
+    claim: AFSIM process runtime management, control bridge, and simulation project lifecycle.
+    home: [runtime_bridge, scenario_project]
+  engine_adapter.perf:
+    layer: 3
+    role: 适配
+    paths: [backend/src/afsim_mcp/engine_adapter/perf]
+    claim: Engine performance measurement and profiler helpers.
+    home: [perf_profiler]
+  engine_adapter.core:
+    layer: 3
+    role: 适配
+    paths: [backend/src/afsim_mcp/engine_adapter]
+    claim: Top-level engine adapter helpers and motion/bridge glue.
+    home: [engine_adapter]
+  persistence_adapter.storage:
+    layer: 3
+    role: 存储
+    paths: [backend/src/afsim_mcp/persistence_adapter/storage]
+    claim: SQLite state store, recording writer/reader, and read-only persisted run record helpers.
+    home: [state_records, recording_storage, sqlite_store]
+  persistence_adapter.evidence:
+    layer: 3
+    role: 查询
+    paths: [backend/src/afsim_mcp/persistence_adapter/evidence]
+    claim: Read-only evidence queries, replay publisher, and telemetry/contacts projections.
+    home: [evidence_query, replay_publisher]
+  persistence_adapter.evaluation:
+    layer: 3
+    role: 查询
+    paths: [backend/src/afsim_mcp/persistence_adapter/evaluation]
+    claim: Simulation event parsing and KPI evaluation.
+    home: [kpi_evaluation]
+  interfaces.delivery:
+    layer: 4
+    role: 接口
+    paths: [backend/src/afsim_mcp/interfaces/delivery]
+    claim: Starlette HTTP server, run API routes, display replay endpoints, and CLI chat bridge.
+    home: [http_api, http_run_api, cli_chat_bridge]
+  interfaces.mcp:
+    layer: 4
+    role: 接口
+    paths: [mcp/src/afsim_mcp/interfaces/mcp]
+    claim: MCP stdio server and interactive agent loop with append-only session store.
+    home: [mcp_server, agent_session_store]
+  tests.suite:
+    layer: 4
+    role: 工具
+    paths: [backend/tests]
+    claim: Unit, contract architecture, fixture, and integration test suites.

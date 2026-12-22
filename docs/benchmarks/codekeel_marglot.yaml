@@ -1,0 +1,62 @@
+schema: codekeel.v2
+thesis: Bilingual manuscript workspace with SQLite annotation store, pluggable extension registry, HTTP/SSE page control, and CLI/MCP interfaces.
+
+library_groups:
+  web: [fastapi, starlette, uvicorn]
+  db: [sqlite3]
+
+layers:
+  0: {name: contracts, forbid: [web, db]}
+  1: {name: domain, forbid: [web, db]}
+  2: {name: application, forbid: [web, db]}
+  3: {name: adapters, forbid: [web]}
+  4: {name: interfaces, forbid: []}
+
+subsystems:
+  core.model:
+    layer: 0
+    role: 契约
+    paths: [marglot/model.py]
+    claim: Core data structures and persistence protocols for manuscripts, annotations, and read marks.
+    home: [annotation_protocol, paper_model]
+  core.document:
+    layer: 1
+    role: 领域
+    paths: [marglot/document.py, marglot/outline.py, marglot/rounds.py, marglot/gitinfo.py, marglot/render_cache.py]
+    claim: Bilingual manuscript parsing, outline extraction, revision rounds, git diffs, and render cache.
+    home: [manuscript_document, revision_rounds]
+  core.plugins:
+    layer: 2
+    role: 用例
+    paths: [marglot/plugins.py, marglot/builtin.py, marglot/plugin_settings.py, marglot/config.py, marglot/init_config.py, marglot/providers.py, marglot/tools.py]
+    claim: Plugin registry, built-in plugin presets, paper configuration, and tool assembly.
+    home: [plugin_presets, builtin_plugins, paper_config]
+  storage.annotations:
+    layer: 3
+    role: 存储
+    paths: [marglot/store.py]
+    claim: SQLite persistence store for annotations, read marks, and paper state.
+    home: [annotation_store, read_marks]
+  ext.plugins:
+    layer: 3
+    role: 适配
+    paths: [marglot/ext]
+    claim: Built-in extensions including paragraph diff rounds, builds, evidence, skeleton, and zh-en sync.
+    home: [diff_rounds, para_diff, skeleton_ext]
+  interfaces.server:
+    layer: 4
+    role: 接口
+    paths: [marglot/server.py, marglot/remote.py]
+    claim: HTTP API server and SSE page remote-control hub for live browser tabs.
+    home: [sse_hub, page_remote_control, http_server]
+  interfaces.cli:
+    layer: 4
+    role: 接口
+    paths: [marglot/cli.py, marglot/ui_cli.py, marglot/notes_cli.py, marglot/mcp.py, marglot/output.py, marglot/doctor.py, marglot/upgrade.py]
+    claim: Command-line entrypoints (`marglot ui`, `marglot reads`, notes CLI) and MCP server.
+    home: [ui_cli, reads_cli, mcp_interface]
+  tests.suite:
+    layer: 4
+    role: 工具
+    paths: [tests]
+    claim: Unit and browser-driven integration tests.

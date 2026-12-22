@@ -46,13 +46,15 @@ MAX_TOOL_CALLS = 60          # identical hard budget for every arm
 WALL_CLOCK_S = 900           # identical wall-clock budget for every arm
 PYTEST_TIMEOUT_S = 600
 
-# Repository registry: clone path (inside EVAL_ROOT) and pytest working dir.
+# Repository registry: clone path (inside EVAL_ROOT), pytest working dir, and optional parent-derived codekeel.yaml.
 REPOS: dict[str, dict[str, str]] = {
     "afsim-backend": {"clone": str(EVAL_ROOT / "repos/afsim-backend"), "test_cwd": "backend",
                       "src_prefix": "backend/src/", "test_prefix": "backend/tests/",
-                      "code_root": "backend"},
+                      "code_root": "backend",
+                      "codekeel_yaml": "docs/benchmarks/codekeel_afsim_backend.yaml"},
     "marglot": {"clone": str(EVAL_ROOT / "repos/marglot"), "test_cwd": ".",
-                "src_prefix": "marglot/", "test_prefix": "tests/", "code_root": "."},
+                "src_prefix": "marglot/", "test_prefix": "tests/", "code_root": ".",
+                "codekeel_yaml": "docs/benchmarks/codekeel_marglot.yaml"},
 }
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -393,7 +395,15 @@ def prepare_task(task: dict[str, Any], manifest_budget: dict[str, int], force: b
     # CodeKeel index strictly from the parent snapshot (outside the workspace).
     db = tdir / "index.db"
     db.unlink(missing_ok=True)
-    sh([str(VENV / "bin/codekeel"), "--repo", str(ws), "--db-path", str(db), "zoom", "--level", "0"])
+    cfg_rel = REPOS[repo].get("codekeel_yaml")
+    ck_cmd = [str(VENV / "bin/codekeel"), "--repo", str(ws), "--db-path", str(db)]
+    if cfg_rel:
+        cfg_src = REPO_ROOT / cfg_rel
+        cfg_dst = tdir / "codekeel.yaml"
+        shutil.copy2(cfg_src, cfg_dst)
+        ck_cmd += ["--config", str(cfg_dst)]
+    ck_cmd += ["zoom", "--level", "0"]
+    sh(ck_cmd)
     (tdir / "manifest.md").write_text(build_static_manifest(ws, manifest_budget[repo]), encoding="utf-8")
     info = {"task": task["id"], "f2p": f2p, "p2p": p2p, "expected_f2p": task["f2p"],
             "f2p_ok": set(task["f2p"]) <= set(f2p) or bool(f2p), "manifest_budget": manifest_budget[repo],
@@ -457,11 +467,16 @@ def _make_bin(trial: Path, ws: Path, arm: str) -> Path:
     if rg:
         (bindir / "rg").symlink_to(rg)
     if arm == "codekeel":
+        cfg_flag = (
+            f"--config {shlex.quote(str(trial / 'ck' / 'codekeel.yaml'))} "
+            if (trial / "ck" / "codekeel.yaml").exists()
+            else ""
+        )
         wrapper = bindir / "codekeel"
         wrapper.write_text(
             "#!/bin/sh\n"
             f"exec {VENV / 'bin/python'} -m codekeel.cli --repo {shlex.quote(str(ws))} "
-            f"--db-path {shlex.quote(str(trial / 'ck' / 'index.db'))} \"$@\"\n",
+            f"{cfg_flag}--db-path {shlex.quote(str(trial / 'ck' / 'index.db'))} \"$@\"\n",
             encoding="utf-8")
         wrapper.chmod(0o755)
     return bindir
@@ -481,6 +496,8 @@ def run_trial(task: dict[str, Any], arm: str, rep: int, phase: str) -> dict[str,
     if arm == "codekeel":
         (trial / "ck").mkdir()
         shutil.copy2(tdir / "index.db", trial / "ck" / "index.db")
+        if (tdir / "codekeel.yaml").exists():
+            shutil.copy2(tdir / "codekeel.yaml", trial / "ck" / "codekeel.yaml")
     bindir = _make_bin(trial, ws, arm)
     ctx = arm_context(arm, tdir)
     (trial / "context.md").write_text(ctx, encoding="utf-8")
