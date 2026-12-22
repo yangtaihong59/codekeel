@@ -289,6 +289,7 @@ class _PythonRepoResolver:
         self._resolve_type_refs()
         self._resolve_return_and_attr_types()
         self._resolve_calls_and_registrations()
+        self._resolve_const_refs_and_aliases()
         self._resolve_doc_edges_and_object_hints()
 
         return ResolvedRepo(
@@ -2040,6 +2041,85 @@ class _PythonRepoResolver:
         if len(matches) == 1:
             return matches[0]
         return None
+
+    def _resolve_const_refs_and_aliases(self) -> None:
+        # 1. Emit `read` edges from functions/modules to module-level `kind == "const"` nodes.
+        seen_reads: set[tuple[str, str, int]] = set()
+        for rel_path, facts in self.facts_by_path.items():
+            for ref in facts.name_refs:
+                src_id = rel_path if ref.scope_qualname is None else f"{rel_path}::{ref.scope_qualname}"
+                if src_id not in self.valid_node_ids:
+                    continue
+                head = ref.expr.split(".", 1)[0]
+                if ref.scope_qualname is not None and self._is_param_or_local_var(
+                    rel_path, ref.scope_qualname, head
+                ):
+                    continue
+                tid, via_str = self._resolve_expr_to_symbol(
+                    rel_path,
+                    ref.expr,
+                    allow_type_only=False,
+                    local_bindings=None,
+                    local_dotted=None,
+                )
+                if tid is None or tid == src_id:
+                    continue
+                sym = self.node_symbol.get(tid)
+                if sym is None or sym.kind != "const":
+                    continue
+                key = (src_id, tid, ref.line)
+                if key in seen_reads:
+                    continue
+                seen_reads.add(key)
+                self.edges.append(
+                    EdgeRecord(
+                        src=src_id,
+                        dst=tid,
+                        kind="read",
+                        confidence=CONFIDENCE_CERTAIN,
+                        path=rel_path,
+                        line=ref.line,
+                        via=via_str,
+                    )
+                )
+
+        # 2. Materialize string-keyed registration aliases into `notes(tag='registered_name')`.
+        seen_aliases: set[tuple[str, str]] = set()
+        for rel_path, facts in self.facts_by_path.items():
+            for alias_fact in facts.registered_aliases:
+                target_id: str | None = None
+                if alias_fact.target_expr:
+                    local_cand = f"{rel_path}::{alias_fact.target_expr}"
+                    if local_cand in self.valid_node_ids:
+                        target_id = local_cand
+                    else:
+                        tid, _ = self._resolve_expr_to_symbol(
+                            rel_path,
+                            alias_fact.target_expr,
+                            allow_type_only=False,
+                            local_bindings=None,
+                            local_dotted=None,
+                        )
+                        if tid and tid in self.valid_node_ids:
+                            target_id = tid
+                if target_id is None and alias_fact.scope_qualname:
+                    sc = f"{rel_path}::{alias_fact.scope_qualname}"
+                    if sc in self.valid_node_ids:
+                        target_id = sc
+                if target_id is None:
+                    target_id = rel_path
+                akey = (target_id, alias_fact.alias)
+                if akey in seen_aliases:
+                    continue
+                seen_aliases.add(akey)
+                self.notes.append(
+                    NoteRecord(
+                        node_id=target_id,
+                        tag="registered_name",
+                        text=alias_fact.alias,
+                        line=alias_fact.line,
+                    )
+                )
 
     def _resolve_doc_edges_and_object_hints(self) -> None:
         # 1. Docstring Effects & Dispatches

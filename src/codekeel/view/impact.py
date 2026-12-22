@@ -268,13 +268,16 @@ def compute_impact(
             )
 
     # Rule 1: Direct callers, importers, or inheritors of `t`
+    direct_kinds = (
+        _DIRECT_SIG_EDGE_KINDS | {"read"} if target.kind == "const" else _DIRECT_SIG_EDGE_KINDS
+    )
     if target.kind == "subsystem":
         # External sites referencing any descendant of the subsystem
         for edge in all_edges:
             if (
                 edge["dst"] in target_descendants
                 and edge["src"] not in target_descendants
-                and edge["kind"] in (_DIRECT_SIG_EDGE_KINDS | {"use_type"})
+                and edge["kind"] in (_DIRECT_SIG_EDGE_KINDS | {"use_type", "read"})
             ):
                 _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "direct")
     else:
@@ -282,7 +285,7 @@ def compute_impact(
             if (
                 edge["dst"] == target.id
                 and edge["src"] != target.id
-                and edge["kind"] in _DIRECT_SIG_EDGE_KINDS
+                and edge["kind"] in direct_kinds
             ):
                 _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "direct")
 

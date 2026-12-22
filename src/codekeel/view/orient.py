@@ -23,6 +23,7 @@ from codekeel.view.cards import (
     IndexContext,
     QueryResult,
     load_all_nodes,
+    render_compact_preview,
     render_l1,
     render_l2,
     render_l3,
@@ -54,6 +55,7 @@ _KIND_LABEL: dict[str, str] = {
     "class": "L4 类",
     "function": "L4 函数",
     "method": "L4 方法",
+    "const": "L4 常量",
     "http": "L4 接口",
     "object": "L2 对象",
 }
@@ -63,6 +65,7 @@ _KIND_SORT_RANK: dict[str, int] = {
     "file": 1,
     "class": 2,
     "function": 3,
+    "const": 3,
     "method": 4,
     "http": 5,
     "zone": 6,
@@ -171,11 +174,32 @@ def _extract_query_concepts(query: str) -> list[tuple[str, ...]]:
     return concepts
 
 
-def _file_child_symbol_names(nodes: dict[str, NodeRecord]) -> dict[str, str]:
+def _load_registered_aliases(conn: sqlite3.Connection) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Return (node_id -> [aliases], lower_alias -> [node_ids]) from `notes(tag='registered_name')`."""
+    by_node: dict[str, list[str]] = {}
+    by_alias: dict[str, list[str]] = {}
+    for row in conn.execute(
+        "SELECT node_id, text FROM notes WHERE tag = 'registered_name' ORDER BY line, node_id"
+    ).fetchall():
+        nid = row["node_id"]
+        alias = (row["text"] or "").strip()
+        if not alias:
+            continue
+        by_node.setdefault(nid, []).append(alias)
+        by_alias.setdefault(alias.lower(), []).append(nid)
+    return by_node, by_alias
+
+
+def _file_child_symbol_names(
+    nodes: dict[str, NodeRecord],
+    aliases_by_node: dict[str, list[str]],
+) -> dict[str, str]:
     by_file: dict[str, list[str]] = {}
     for n in nodes.values():
-        if n.kind in ("function", "class", "method") and n.path:
+        if n.kind in ("function", "class", "method", "const") and n.path:
             by_file.setdefault(n.path, []).append(n.name)
+            if n.id in aliases_by_node:
+                by_file[n.path].extend(aliases_by_node[n.id])
     return {p: " ".join(names) for p, names in by_file.items()}
 
 
@@ -183,16 +207,18 @@ def _node_search_fields(
     n: NodeRecord,
     config: CodeKeelConfig,
     file_syms: dict[str, str],
+    aliases_by_node: dict[str, list[str]],
 ) -> tuple[str, str, str]:
     """Return `(primary_name_text, path_text, detail_text)` all lowercased for search."""
-    if n.kind in ("function", "method", "class"):
-        primary = f"{n.name} {_qualname(n)}".lower()
+    alias_txt = " ".join(aliases_by_node.get(n.id, ()))
+    if n.kind in ("function", "method", "class", "const"):
+        primary = f"{n.name} {_qualname(n)} {alias_txt}".lower()
         path_txt = n.path.lower()
         detail = f"{n.signature} {n.summary}".lower()
         return primary, path_txt, detail
     if n.kind == "file":
         stem = PurePosixPath(n.path).stem.lower()
-        primary = f"{stem} {PurePosixPath(n.path).name.lower()}"
+        primary = f"{stem} {PurePosixPath(n.path).name.lower()} {alias_txt.lower()}"
         path_txt = n.path.lower()
         detail = f"{n.summary} {file_syms.get(n.path, '')}".lower()
         return primary, path_txt, detail
@@ -213,6 +239,7 @@ def _partial_keyword_fallback(
     nodes: dict[str, NodeRecord],
     query: str,
     file_syms: dict[str, str],
+    aliases_by_node: dict[str, list[str]],
 ) -> tuple[NodeRecord, ...]:
     """IDF-weighted partial-keyword fallback when strict Tier-5 AND yields 0 matches.
 
@@ -227,7 +254,9 @@ def _partial_keyword_fallback(
         any("test" in form for form in forms) for forms in concepts
     )
     searchable = [
-        n for n in nodes.values() if n.kind in ("file", "subsystem", "class", "function", "method")
+        n
+        for n in nodes.values()
+        if n.kind in ("file", "subsystem", "class", "function", "method", "const")
     ]
     if not searchable:
         return ()
@@ -235,7 +264,7 @@ def _partial_keyword_fallback(
     fields_by_id: dict[str, tuple[str, str, str]] = {}
     doc_freq = [0] * len(concepts)
     for n in searchable:
-        primary, path_txt, detail = _node_search_fields(n, config, file_syms)
+        primary, path_txt, detail = _node_search_fields(n, config, file_syms, aliases_by_node)
         fields_by_id[n.id] = (primary, path_txt, detail)
         combined = f"{primary} {path_txt} {detail}"
         for idx, forms in enumerate(concepts):
@@ -329,6 +358,7 @@ def resolve_target(
         return MatchResult(query=query, tier=0, matches=())
 
     nodes = load_all_nodes(conn)
+    aliases_by_node, nodes_by_alias = _load_registered_aliases(conn)
     norm_q = normalize_rel_path(q)
 
     # ------------------------------------------------------------------
@@ -360,7 +390,7 @@ def resolve_target(
                     n
                     for n in nodes.values()
                     if n.path == cand_path
-                    and n.kind in ("function", "method", "class")
+                    and n.kind in ("function", "method", "class", "const")
                     and n.line_start <= line_no <= n.line_end
                 ]
                 if enclosing:
@@ -379,21 +409,21 @@ def resolve_target(
         return MatchResult(query=q, tier=1, matches=_rank_matches(conn, tier1))
 
     # ------------------------------------------------------------------
-    # Tier 2: Exact function/class/method name (or qualname) OR exact subsystem name
+    # Tier 2: Exact function/class/method/const name (or qualname) OR exact subsystem name
     # ------------------------------------------------------------------
     tier2: list[NodeRecord] = []
     for n in nodes.values():
-        if n.kind in ("function", "method", "class"):
+        if n.kind in ("function", "method", "class", "const"):
             if n.name == q or _qualname(n) == q:
                 tier2.append(n)
         elif n.kind == "subsystem" and (n.id == q or n.name == q):
             tier2.append(n)
 
     if tier2:
-        return MatchResult(query=q, tier=2, matches=_rank_matches(conn, tier2))
+        return MatchResult(query=q, tier=2, matches=_rank_matches(conn, tier2, prefer_non_test="test" not in q.lower()))
 
     # ------------------------------------------------------------------
-    # Tier 3: Registered `home` concept or `objects` name/alias
+    # Tier 3: Registered `home` concept, `objects` name/alias, or string-keyed `registered_name`
     # ------------------------------------------------------------------
     q_lower = q.lower()
     tier3: list[NodeRecord] = []
@@ -407,15 +437,24 @@ def resolve_target(
             elif f"object:{obj.name}" in nodes:
                 tier3.append(nodes[f"object:{obj.name}"])
 
+    if not tier3 and q_lower in nodes_by_alias:
+        for nid in nodes_by_alias[q_lower]:
+            if nid in nodes:
+                tier3.append(nodes[nid])
+
     if tier3:
-        return MatchResult(query=q, tier=3, matches=_rank_matches(conn, tier3))
+        return MatchResult(
+            query=q,
+            tier=3,
+            matches=_rank_matches(conn, tier3, prefer_non_test="test" not in q_lower),
+        )
 
     # ------------------------------------------------------------------
-    # Tier 4: Name prefix (symbols & subsystems)
+    # Tier 4: Name prefix (symbols, constants & subsystems)
     # ------------------------------------------------------------------
     tier4: list[NodeRecord] = []
     for n in nodes.values():
-        if n.kind in ("function", "method", "class"):
+        if n.kind in ("function", "method", "class", "const"):
             if n.name.lower().startswith(q_lower) or _qualname(n).lower().startswith(q_lower):
                 tier4.append(n)
         elif n.kind == "subsystem" and (
@@ -424,21 +463,21 @@ def resolve_target(
             tier4.append(n)
 
     if tier4:
-        return MatchResult(query=q, tier=4, matches=_rank_matches(conn, tier4))
+        return MatchResult(query=q, tier=4, matches=_rank_matches(conn, tier4, prefer_non_test="test" not in q_lower))
 
     # ------------------------------------------------------------------
-    # Tier 5a: Strict multi-keyword AND across symbol name/path/signature/summary,
+    # Tier 5a: Strict multi-keyword AND across symbol name/path/signature/summary/aliases,
     #          file path/summary/symbol names, and subsystem id/claim/home
     #          (every whitespace-separated keyword must match; direct substring for Chinese).
     # ------------------------------------------------------------------
     tokens = [tok.lower() for tok in q.split() if tok]
-    file_syms = _file_child_symbol_names(nodes)
+    file_syms = _file_child_symbol_names(nodes, aliases_by_node)
     prefer_non_test = "test" not in q_lower
     tier5: list[NodeRecord] = []
     if tokens:
         for n in nodes.values():
-            if n.kind in ("function", "method", "class", "file", "subsystem"):
-                primary, path_txt, detail = _node_search_fields(n, config, file_syms)
+            if n.kind in ("function", "method", "class", "const", "file", "subsystem"):
+                primary, path_txt, detail = _node_search_fields(n, config, file_syms, aliases_by_node)
                 haystack = f"{primary} {path_txt} {detail}"
                 if all(tok in haystack or _singularize(tok) in haystack for tok in tokens):
                     tier5.append(n)
@@ -454,7 +493,7 @@ def resolve_target(
     # Tier 5b: Ranked partial-keyword fallback for multi-term natural queries (>= 2
     #          distinct concepts matched). Always returns candidates (never guesses).
     # ------------------------------------------------------------------
-    partial = _partial_keyword_fallback(conn, config, nodes, q, file_syms)
+    partial = _partial_keyword_fallback(conn, config, nodes, q, file_syms, aliases_by_node)
     if partial:
         return MatchResult(query=q, tier=5, matches=partial, partial_fallback=True)
 
@@ -515,12 +554,14 @@ def render_candidates(
         kind_label = _KIND_LABEL.get(n.kind, n.kind)
         summary = format_summary(n.summary, max_bytes=120)
         sub_part = f"[{sub_id}] " if sub_id and n.kind != "subsystem" else ""
-        if n.kind in ("function", "method", "class") and n.line_start > 0:
+        if n.kind in ("function", "method", "class", "const") and n.line_start > 0:
             loc_part = f" L{n.line_start}-{n.line_end}"
         elif n.kind == "file" and n.line_end > 0:
             loc_part = f" ({n.line_end}行)"
         else:
             loc_part = ""
+        if n.kind == "const" and n.signature and summary == "无备注":
+            summary = format_summary(n.signature, max_bytes=120)
         cand_lines.append(f"  {n.id}{loc_part}   ({kind_label})   {sub_part}{summary}")
         cand_data.append(
             {
@@ -556,19 +597,46 @@ def render_candidates(
         f"下一步  {command_hint} {first_id}",
     ]
 
+    sections: list[TruncatableSection] = [
+        TruncatableSection(
+            key="candidates",
+            header="",
+            items=cand_lines,
+            follow_up=f"{command_hint} <完整ID>",
+            priority=2,
+            item_unit="个候选",
+        )
+    ]
+
+    # Single-turn efficiency: when #1 is a clear primary non-test hit (or all candidates share
+    # 1 file), append a compact 3-5 line preview of #1 below the candidates list without
+    # guessing or dropping candidates.
+    if shown:
+        distinct_paths = {n.path for n in shown if n.path}
+        show_preview = (
+            len(distinct_paths) == 1
+            or match_result.partial_fallback
+            or match_result.tier == 3
+            or (not is_test_file(shown[0].path) and all(is_test_file(n.path) for n in shown[1:]))
+        )
+        if show_preview and shown[0].kind in ("function", "method", "class", "const", "file"):
+            preview_lines = render_compact_preview(ctx, shown[0])
+            if preview_lines:
+                sections.append(
+                    TruncatableSection(
+                        key="primary_preview",
+                        header=f"主候选速览（{shown[0].id}）",
+                        items=preview_lines,
+                        follow_up=f"{command_hint} {shown[0].id}",
+                        priority=1,
+                        item_unit="行",
+                    )
+                )
+
     fitted = fit_to_budget(
         budget=LEVEL_BUDGETS["candidates"],
         prefix_lines=prefix_lines,
-        sections=[
-            TruncatableSection(
-                key="candidates",
-                header="",
-                items=cand_lines,
-                follow_up=f"{command_hint} <完整ID>",
-                priority=1,
-                item_unit="个候选",
-            )
-        ],
+        sections=sections,
         suffix_lines=suffix_lines,
     )
 
@@ -600,7 +668,7 @@ def render_candidates(
 
 def render_node_card(ctx: IndexContext, node: NodeRecord) -> QueryResult:
     """Dispatch a resolved single node to its natural card level (L4/L3/L2/L1)."""
-    if node.kind in ("function", "method", "class", "http"):
+    if node.kind in ("function", "method", "class", "const", "http"):
         return render_l4(ctx, node.id)
     if node.kind == "file":
         return render_l3(ctx, node.id)

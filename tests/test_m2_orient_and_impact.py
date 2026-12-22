@@ -500,3 +500,100 @@ def test_ok() -> None:
     assert "pkg/preflight.py" in l4_comp.text
     assert "(import)" in l4_comp.text
     assert "tests/test_completer.py" in l4_comp.text
+
+
+def test_const_nodes_string_registrations_and_l2_l3_line_ranges(tmp_path: Path) -> None:
+    from codekeel.index.rollup import verify_edge_conservation
+
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/registry.py": '''"""Plugin and tool registry."""
+
+
+class ToolSpec:
+    def __init__(self, name: str, handler) -> None:
+        self.name = name
+        self.handler = handler
+
+
+PRESETS = {
+    "default": ("builds", "alpha-sync"),
+    "minimal": ("builds",),
+}
+
+ALLOWED_ACTIONS = ("open", "close", "morning")
+
+
+def handle_list_items() -> list[str]:
+    """List registered items."""
+    return list(ALLOWED_ACTIONS)
+
+
+TOOLS = (
+    ToolSpec(name="list_registered_items", handler=handle_list_items),
+)
+''',
+        "pkg/cli.py": '''"""CLI parser setup."""
+from pkg.registry import ALLOWED_ACTIONS, PRESETS
+
+
+def build_cli(subparsers) -> tuple[str, ...]:
+    subparsers.add_parser("briefs-cmd")
+    _ = PRESETS
+    return ALLOWED_ACTIONS
+''',
+        "tests/test_registry.py": '''from pkg.registry import ALLOWED_ACTIONS, handle_list_items
+
+
+def test_items() -> None:
+    assert "open" in ALLOWED_ACTIONS
+    assert handle_list_items()
+''',
+    }
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    svc = CodeKeelQueryService(tmp_path)
+
+    # 1. Edge conservation across all levels (L0..L3) with const nodes & read edges
+    with open_fresh_index(tmp_path) as ctx:
+        conserved = verify_edge_conservation(ctx.conn)
+        assert set(conserved.keys()) == {0, 1, 2, 3}
+
+    # 2. Constant node lookup shows readers + impact + test file
+    res_const = svc.orient("ALLOWED_ACTIONS")
+    assert res_const.status == "ok"
+    assert res_const.level == "L4"
+    assert "pkg/cli.py" in res_const.text
+    assert "tests/test_registry.py" in res_const.text
+
+    # 3. String-keyed registrations resolve directly at Tier 3
+    res_tool = svc.orient("list_registered_items")
+    assert res_tool.status == "ok"
+    assert res_tool.data["matched_tier"] == 3
+    assert res_tool.data["id"] == "pkg/registry.py::handle_list_items"
+
+    res_cmd = svc.orient("briefs-cmd")
+    assert res_cmd.status == "ok"
+    assert res_cmd.data["matched_tier"] == 3
+    assert res_cmd.data["id"] == "pkg/cli.py::build_cli"
+
+    res_preset = svc.orient("alpha-sync")
+    assert res_preset.status == "ok"
+    assert res_preset.data["matched_tier"] == 3
+    assert res_preset.data["id"] == "pkg/registry.py::PRESETS"
+
+    # 4. L2 subsystem card includes path:Lstart-Lend on exports and includes consts
+    res_l2 = svc.zoom("pkg", level=2)
+    assert res_l2.status == "ok"
+    assert "PRESETS" in res_l2.text
+    assert ":L" in res_l2.text
+    assert all("line_end" in e for e in res_l2.data["exports"])
+
+    # 5. L3 file card shows consts with line ranges
+    res_l3 = svc.zoom("pkg/registry.py", level=3)
+    assert res_l3.status == "ok"
+    assert "[const, 公开]" in res_l3.text
+    assert "PRESETS" in res_l3.text

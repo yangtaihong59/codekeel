@@ -29,23 +29,50 @@ _DECORATOR_REGISTRATION_METHODS: frozenset[str] = frozenset(
         "delete",
         "patch",
         "command",
+        "tool",
     }
 )
 _CALL_REGISTRATION_METHODS: frozenset[str] = frozenset(
     {
         "add",
         "register",
+        "register_tool",
         "subscribe",
         "on",
         "add_handler",
         "set_handler",
         "route",
+        "add_route",
+        "add_parser",
+        "add_command",
     }
 )
+_ALIAS_CALL_METHODS: frozenset[str] = frozenset(
+    {
+        "add_parser",
+        "add_command",
+        "add_route",
+        "register_tool",
+        "register",
+        "route",
+        "command",
+        "tool",
+        "get",
+        "post",
+        "put",
+        "delete",
+        "patch",
+    }
+)
+_HANDLER_KWARGS: frozenset[str] = frozenset(
+    {"handler", "fn", "func", "callback", "endpoint", "run", "setup", "action"}
+)
+_UPPER_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
+_REG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:{}-]{2,80}$")
 _WRITE_SQL_RE = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.IGNORECASE)
 _READ_SQL_RE = re.compile(r"\bSELECT\b", re.IGNORECASE)
 # Bump whenever FileFacts content changes so cached per-file facts are re-extracted.
-FACTS_VERSION = "2"
+FACTS_VERSION = "4"
 
 
 @dataclass(frozen=True)
@@ -150,6 +177,22 @@ class ObjectHintFact:
 
 
 @dataclass(frozen=True)
+class RegisteredAliasFact:
+    scope_qualname: str | None
+    target_expr: str | None
+    alias: str
+    kind: str  # decorator | call | const | dispatch
+    line: int
+
+
+@dataclass(frozen=True)
+class NameRefFact:
+    scope_qualname: str | None
+    expr: str
+    line: int
+
+
+@dataclass(frozen=True)
 class FileFacts:
     path: str
     sha: str
@@ -166,6 +209,8 @@ class FileFacts:
     type_refs: tuple[TypeRefFact, ...] = ()
     registrations: tuple[RegistrationFact, ...] = ()
     object_hints: tuple[ObjectHintFact, ...] = ()
+    registered_aliases: tuple[RegisteredAliasFact, ...] = ()
+    name_refs: tuple[NameRefFact, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -228,6 +273,10 @@ class FileFacts:
             type_refs=tuple(TypeRefFact(**tr) for tr in data.get("type_refs", ())),
             registrations=tuple(RegistrationFact(**rg) for rg in data.get("registrations", ())),
             object_hints=tuple(ObjectHintFact(**oh) for oh in data.get("object_hints", ())),
+            registered_aliases=tuple(
+                RegisteredAliasFact(**ra) for ra in data.get("registered_aliases", ())
+            ),
+            name_refs=tuple(NameRefFact(**nr) for nr in data.get("name_refs", ())),
         )
 
 
@@ -516,6 +565,96 @@ def _scan_local_bindings(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[
     return names, [u for u in unknown if u.var_name not in declared_outer]
 
 
+def _is_registration_literal(text: str) -> bool:
+    """Return True if `text` looks like a command/tool/plugin/route identifier (not prose)."""
+    if not text or len(text) < 2 or len(text) > 80:
+        return False
+    if "\n" in text or "\r" in text or "\t" in text or " " in text:
+        return False
+    return bool(_REG_TOKEN_RE.match(text))
+
+
+def _is_module_const_name(name: str, all_set: set[str]) -> bool:
+    if name in ("__all__", "TYPE_CHECKING") or (name.startswith("__") and name.endswith("__")):
+        return False
+    if _UPPER_CONST_RE.match(name):
+        return True
+    return name in all_set and not name.startswith("_")
+
+
+def _extract_const_preview_and_aliases(
+    name: str,
+    ann: ast.expr | None,
+    value: ast.expr | None,
+) -> tuple[str, list[tuple[str, str | None]]]:
+    """Build a compact signature preview and collect short string keys/literals for a const node."""
+    aliases: list[tuple[str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
+
+    def _add_alias(lit: str, handler: str | None) -> None:
+        if len(aliases) >= 40:
+            return
+        if _is_registration_literal(lit):
+            key = (lit, handler)
+            if key not in seen:
+                seen.add(key)
+                aliases.append(key)
+
+    preview_items: list[str] = []
+    if isinstance(value, ast.Dict):
+        for k, v in zip(value.keys, value.values, strict=False):
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                handler = _dotted_name(v) if isinstance(v, (ast.Name, ast.Attribute)) else None
+                _add_alias(k.value, handler)
+                if len(preview_items) < 10:
+                    preview_items.append(repr(k.value))
+                if isinstance(v, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in v.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            _add_alias(elt.value, None)
+        rhs = "{" + ", ".join(preview_items) + (", ..." if len(value.keys) > len(preview_items) else "") + "}"
+    elif isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+        for elt in value.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                _add_alias(elt.value, None)
+                if len(preview_items) < 10:
+                    preview_items.append(repr(elt.value))
+            elif isinstance(elt, ast.Call):
+                elt_handler = None
+                for kw in elt.keywords:
+                    if kw.arg in _HANDLER_KWARGS:
+                        elt_handler = _dotted_name(kw.value)
+                        break
+                for kw in elt.keywords:
+                    if kw.arg in ("name", "key", "id") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        if elt_handler is None:
+                            _add_alias(kw.value.value, None)
+                        if len(preview_items) < 10:
+                            preview_items.append(repr(kw.value.value))
+        if preview_items:
+            open_b, close_b = ("(", ")") if isinstance(value, ast.Tuple) else ("[", "]") if isinstance(value, ast.List) else ("{", "}")
+            rhs = f"{open_b}{', '.join(preview_items)}{', ...' if len(value.elts) > len(preview_items) else ''}{close_b}"
+        else:
+            rhs = f"{type(value).__name__.lower()}({len(value.elts)})"
+    elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+        _add_alias(value.value, None)
+        raw = repr(value.value)
+        rhs = raw if len(raw) <= 100 else raw[:97] + "..."
+    elif value is not None:
+        raw = _compact_unparse(value)
+        rhs = raw if len(raw) <= 100 else raw[:97] + "..."
+    else:
+        rhs = ""
+
+    ann_part = f": {_compact_unparse(ann)}" if ann is not None else ""
+    if len(ann_part) > 60:
+        ann_part = ann_part[:57] + "..."
+    sig = f"{name}{ann_part} = {rhs}" if rhs else f"{name}{ann_part}"
+    if len(sig) > 160:
+        sig = sig[:157] + "..."
+    return sig, aliases
+
+
 class _ModuleExtractor:
     def __init__(self, rel_path: str, has_all: bool, all_names: tuple[str, ...]) -> None:
         self.rel_path = rel_path
@@ -527,6 +666,8 @@ class _ModuleExtractor:
         self.type_refs: list[TypeRefFact] = []
         self.registrations: list[RegistrationFact] = []
         self.object_hints: list[ObjectHintFact] = []
+        self.registered_aliases: list[RegisteredAliasFact] = []
+        self.name_refs: list[NameRefFact] = []
 
     def extract_module(self, tree: ast.Module) -> None:
         self._walk_stmts(
@@ -729,8 +870,16 @@ class _ModuleExtractor:
                 )
             return
 
-        # Assignments for variable / self.attr type inference
+        # Assignments for variable / self.attr type inference & module-level constants
         if isinstance(stmt, ast.AnnAssign):
+            if (
+                scope_qualname is None
+                and not in_type_checking
+                and not is_local
+                and isinstance(stmt.target, ast.Name)
+                and _is_module_const_name(stmt.target.id, self.all_set)
+            ):
+                self._record_module_const(stmt.target.id, stmt.annotation, stmt.value, stmt)
             self._handle_ann_assign(
                 stmt,
                 scope_qualname=scope_qualname,
@@ -749,6 +898,10 @@ class _ModuleExtractor:
             return
 
         if isinstance(stmt, ast.Assign):
+            if scope_qualname is None and not in_type_checking and not is_local:
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and _is_module_const_name(target.id, self.all_set):
+                        self._record_module_const(target.id, None, stmt.value, stmt)
             self._handle_assign(
                 stmt,
                 var_bindings=var_bindings,
@@ -1202,6 +1355,42 @@ class _ModuleExtractor:
             local_names=tuple(sorted(local_names)),
         )
 
+    def _record_module_const(
+        self,
+        name: str,
+        ann: ast.expr | None,
+        value: ast.expr | None,
+        stmt: ast.stmt,
+    ) -> None:
+        is_public = (
+            (1 if name in self.all_set else 0)
+            if self.has_all
+            else (0 if name.startswith("_") else 1)
+        )
+        sig, aliases = _extract_const_preview_and_aliases(name, ann, value)
+        self.symbols.append(
+            SymbolFact(
+                qualname=name,
+                parent_qualname=None,
+                name=name,
+                kind="const",
+                line_start=stmt.lineno,
+                line_end=stmt.end_lineno or stmt.lineno,
+                signature=sig,
+                is_public=is_public,
+            )
+        )
+        for lit, handler in aliases:
+            self.registered_aliases.append(
+                RegisteredAliasFact(
+                    scope_qualname=name,
+                    target_expr=handler or name,
+                    alias=lit,
+                    kind="dispatch" if handler else "const",
+                    line=stmt.lineno,
+                )
+            )
+
     def _extract_decorators(
         self,
         decorators: list[ast.expr],
@@ -1230,6 +1419,25 @@ class _ModuleExtractor:
                                 line=dec.lineno,
                             )
                         )
+                        # Extract string route / command / tool name from decorator args
+                        lit: str | None = None
+                        if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                            lit = dec.args[0].value
+                        else:
+                            for kw in dec.keywords:
+                                if kw.arg in ("name", "path") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                    lit = kw.value.value
+                                    break
+                        if lit and _is_registration_literal(lit):
+                            self.registered_aliases.append(
+                                RegisteredAliasFact(
+                                    scope_qualname=scope_qualname,
+                                    target_expr=target_qualname,
+                                    alias=lit,
+                                    kind="decorator",
+                                    line=dec.lineno,
+                                )
+                            )
             elif isinstance(dec, ast.Attribute):
                 container = _dotted_name(dec.value)
                 if container and dec.attr in _DECORATOR_REGISTRATION_METHODS:
@@ -1421,6 +1629,34 @@ class _ModuleExtractor:
                     is_decorator_call=False,
                     decorated_target=None,
                 )
+            elif isinstance(cur, ast.Name) and isinstance(cur.ctx, ast.Load):
+                if _UPPER_CONST_RE.match(cur.id):
+                    self.name_refs.append(NameRefFact(scope_qualname, cur.id, cur.lineno))
+            elif isinstance(cur, ast.Attribute) and isinstance(cur.ctx, ast.Load):
+                if _UPPER_CONST_RE.match(cur.attr):
+                    dotted = _dotted_name(cur)
+                    if dotted:
+                        self.name_refs.append(NameRefFact(scope_qualname, dotted, cur.lineno))
+            elif isinstance(cur, ast.Dict) and scope_qualname is not None:
+                # Dispatch dicts inside functions mapping string literals -> callable names
+                for k, v in zip(cur.keys, cur.values, strict=False):
+                    if (
+                        isinstance(k, ast.Constant)
+                        and isinstance(k.value, str)
+                        and _is_registration_literal(k.value)
+                        and isinstance(v, (ast.Name, ast.Attribute))
+                    ):
+                        handler = _dotted_name(v)
+                        if handler and not _UPPER_CONST_RE.match(handler.rsplit(".", 1)[-1]):
+                            self.registered_aliases.append(
+                                RegisteredAliasFact(
+                                    scope_qualname=scope_qualname,
+                                    target_expr=handler,
+                                    alias=k.value,
+                                    kind="dispatch",
+                                    line=cur.lineno,
+                                )
+                            )
             elif isinstance(cur, ast.Constant) and isinstance(cur.value, str):
                 text = cur.value
                 if text and len(text) <= 128 and "\n" not in text:
@@ -1445,6 +1681,7 @@ class _ModuleExtractor:
         decorated_target: str | None,
     ) -> None:
         arg_names: list[str] = []
+        handler_expr: str | None = None
         for arg in node.args:
             d = _dotted_name(arg)
             if d:
@@ -1453,6 +1690,49 @@ class _ModuleExtractor:
             d = _dotted_name(kw.value)
             if d:
                 arg_names.append(d)
+                if kw.arg in _HANDLER_KWARGS and handler_expr is None:
+                    handler_expr = d
+
+        # Extract string-keyed registration aliases from general Python registration calls
+        # (add_parser, add_command, register_tool, Route, ToolSpec(name=...), Plugin(name=...)).
+        if not is_decorator_call:
+            callee_short = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            reg_lit: str | None = None
+            if callee_short in _ALIAS_CALL_METHODS or callee_short in ("Route", "WebSocketRoute"):
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    reg_lit = node.args[0].value
+                if handler_expr is None and len(node.args) >= 2:
+                    handler_expr = _dotted_name(node.args[1])
+            if reg_lit is None and callee_short and (
+                callee_short[0].isupper()
+                or callee_short in _ALIAS_CALL_METHODS
+                or any(
+                    w in callee_short.lower()
+                    for w in ("tool", "plugin", "command", "route", "register", "spec", "parser")
+                )
+            ):
+                for kw in node.keywords:
+                    if (
+                        kw.arg in ("name", "path", "command")
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        reg_lit = kw.value.value
+                        break
+            if reg_lit and _is_registration_literal(reg_lit):
+                self.registered_aliases.append(
+                    RegisteredAliasFact(
+                        scope_qualname=scope_qualname,
+                        target_expr=handler_expr or scope_qualname,
+                        alias=reg_lit,
+                        kind="call",
+                        line=node.lineno,
+                    )
+                )
 
         func = node.func
         if isinstance(func, ast.Name):
@@ -1642,6 +1922,8 @@ def extract_python_source(source: str, rel_path: str, sha: str) -> FileFacts:
         type_refs=tuple(extractor.type_refs),
         registrations=tuple(extractor.registrations),
         object_hints=tuple(extractor.object_hints),
+        registered_aliases=tuple(extractor.registered_aliases),
+        name_refs=tuple(extractor.name_refs),
     )
 
 

@@ -703,13 +703,13 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
     )
     sub_file_set = {f.path for f in sub_files}
 
-    # Public top-level exports inside this subsystem
+    # Public top-level exports inside this subsystem (functions, classes, and constants)
     public_symbols = [
         n
         for n in nodes.values()
         if n.level == 3
         and n.is_public == 1
-        and n.kind in ("function", "class")
+        and n.kind in ("function", "class", "const")
         and n.path in sub_file_set
     ]
 
@@ -728,7 +728,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
 
     ext_use_sites: dict[str, set[tuple[str, str, int]]] = {s.id: set() for s in public_symbols}
     all_use_sites: dict[str, set[tuple[str, str, int]]] = {s.id: set() for s in public_symbols}
-    use_kinds = {"call", "import", "inherit", "implement", "use_type", "register", "consume"}
+    use_kinds = {"call", "import", "inherit", "implement", "use_type", "register", "consume", "read"}
 
     for e in all_edges:
         if e["kind"] not in use_kinds:
@@ -756,9 +756,10 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
         tot_cnt = len(all_use_sites[sym.id])
         shown_uses = ext_cnt if ext_cnt > 0 else tot_cnt
         sig = sanitize_source_text(sym.signature or sym.name)
-        sig_short = truncate_utf8(sig, 90)
-        summary = format_summary(sym.summary, max_bytes=120)
-        export_lines.append(f"  {sig_short}   {shown_uses} 处使用   {summary}")
+        sig_short = truncate_utf8(sig, 84)
+        loc_part = f"{Path(sym.path).name}:L{sym.line_start}-{sym.line_end}" if sym.path and sym.line_start > 0 else ""
+        summary = format_summary(sym.summary, max_bytes=100)
+        export_lines.append(f"  {sig_short}   {loc_part}   {shown_uses} 处使用   {summary}")
         exports_data.append(
             {
                 "id": sym.id,
@@ -767,6 +768,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
                 "signature": sig,
                 "path": sym.path,
                 "line_start": sym.line_start,
+                "line_end": sym.line_end,
                 "external_uses": ext_cnt,
                 "total_uses": tot_cnt,
                 "uses": shown_uses,
@@ -851,6 +853,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
             follow_up=f"codekeel zoom {next_file} --level 3",
             priority=3,
             empty_line="  无",
+            max_items=12,
             item_unit="个公开接口",
         ),
         TruncatableSection(
@@ -868,6 +871,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
             follow_up=f"codekeel zoom {next_file} --level 3",
             priority=2,
             empty_line="  无跨文件内部连接",
+            max_items=10,
             item_unit="条内部连接",
         ),
         TruncatableSection(
@@ -877,6 +881,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
             follow_up=f"codekeel zoom {next_file} --level 3",
             priority=1,
             empty_line="  无",
+            max_items=15,
             item_unit="个文件",
         ),
     ]
@@ -958,7 +963,11 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
     role, layer = _subsystem_role_layer(config, sub_id)
 
     file_symbols = sorted(
-        (n for n in nodes.values() if n.path == file_path and n.kind in ("function", "class", "method")),
+        (
+            n
+            for n in nodes.values()
+            if n.path == file_path and n.kind in ("function", "class", "method", "const")
+        ),
         key=lambda n: (-n.is_public, n.level, n.line_start, n.id),
     )
     file_node_ids = {file_path} | {s.id for s in file_symbols}
@@ -968,10 +977,15 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
     for s in file_symbols:
         vis = "公开" if s.is_public else "私有"
         qual = _short_symbol_label(s.id)
-        summary = format_summary(s.summary, max_bytes=100)
-        symbol_lines.append(
-            f"  {qual}   L{s.line_start}-{s.line_end}   [{s.kind}, {vis}]   {summary}"
-        )
+        if s.kind == "const":
+            preview = truncate_utf8(sanitize_source_text(s.signature), 100) if s.signature else "无备注"
+            symbol_lines.append(f"  {qual}   L{s.line_start}-{s.line_end}   [const, {vis}]   {preview}")
+            summary = preview
+        else:
+            summary = format_summary(s.summary, max_bytes=100)
+            symbol_lines.append(
+                f"  {qual}   L{s.line_start}-{s.line_end}   [{s.kind}, {vis}]   {summary}"
+            )
         symbols_data.append(
             {
                 "id": s.id,
@@ -1144,6 +1158,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
             follow_up=f"codekeel orient {first_sym}",
             priority=2,
             empty_line="  无",
+            max_items=10,
             item_unit="条文件内调用",
         ),
         TruncatableSection(
@@ -1153,6 +1168,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
             follow_up=f"codekeel trace {first_sym} --in",
             priority=3,
             empty_line="  无",
+            max_items=12,
             item_unit="条进文件调用",
         ),
         TruncatableSection(
@@ -1162,6 +1178,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
             follow_up=f"codekeel trace {first_sym} --out",
             priority=2,
             empty_line="  无",
+            max_items=12,
             item_unit="条出文件调用",
         ),
         TruncatableSection(
@@ -1226,14 +1243,14 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
 
 
 def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
-    """Render L4 Function/Method/Class Card per Section 5.3 & 5.5."""
+    """Render L4 Function/Method/Class/Constant Card per Section 5.3 & 5.5."""
     conn = ctx.conn
     config = ctx.config
     nodes = load_all_nodes(conn)
     parents, levels = build_parent_map(conn)
 
     node = nodes.get(node_id)
-    if node is None or node.kind not in ("function", "method", "class", "http"):
+    if node is None or node.kind not in ("function", "method", "class", "const", "http"):
         raise QueryError(f"未找到函数或类节点：{node_id}")
 
     sub_id = ancestor_at_level(node.id, 1, parents, levels) if levels.get(node.id, 0) >= 1 else "unassigned"
@@ -1241,13 +1258,20 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     zone_name = _strip_zone_prefix(sub_node.parent or "") if sub_node else ""
     role, layer = _subsystem_role_layer(config, sub_id)
 
-    # Notes: Invariant, Why, Effects
+    # Notes: Invariant, Why, Effects, registered_name
     note_rows = conn.execute(
         "SELECT tag, text, line FROM notes WHERE node_id = ? ORDER BY line",
         (node.id,),
     ).fetchall()
     invariants = [format_author_note(r["text"]) for r in note_rows if r["tag"] == "Invariant"]
     whys = [format_author_note(r["text"]) for r in note_rows if r["tag"] == "Why"]
+    reg_names = list(
+        dict.fromkeys(
+            sanitize_source_text(r["text"])
+            for r in note_rows
+            if r["tag"] == "registered_name" and r["text"]
+        )
+    )
     effects: list[str] = []
     for r in note_rows:
         if r["tag"] == "Effects":
@@ -1256,11 +1280,12 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
                 effects.append(cleaned)
 
     # Incoming callers (cross-subsystem first, up to 8 displayed)
-    caller_kinds = (
-        {"call", "implement", "inherit", "register", "consume", "use_type"}
-        if node.kind == "class"
-        else {"call", "register", "consume"}
-    )
+    if node.kind == "class":
+        caller_kinds = {"call", "implement", "inherit", "register", "consume", "use_type"}
+    elif node.kind == "const":
+        caller_kinds = {"read", "import", "reexport"}
+    else:
+        caller_kinds = {"call", "register", "consume"}
     in_rows = conn.execute(
         "SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE dst = ?",
         (node.id,),
@@ -1417,6 +1442,10 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         f"含义    {format_summary(node.summary)}",
         f"位置    {' > '.join(pos_parts)}",
     ]
+    if reg_names:
+        shown_reg = ", ".join(reg_names[:8])
+        extra_reg = f" 等 {len(reg_names)} 个" if len(reg_names) > 8 else ""
+        header_lines.append(f"登记名  {shown_reg}{extra_reg}")
     for inv in invariants:
         header_lines.append(f"约束    {inv}")
     for why in whys:
@@ -1560,3 +1589,46 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         stale_warning=ctx.stale_warning,
         truncated=fitted.truncated,
     )
+
+
+def render_compact_preview(ctx: IndexContext, node: NodeRecord) -> list[str]:
+    """Render a compact 4-7 line preview of a primary candidate for single-turn orient efficiency."""
+    lines: list[str] = []
+    if node.kind in ("function", "method", "class", "const", "http"):
+        sig = truncate_utf8(sanitize_source_text(node.signature or node.name), 120)
+        lines.append(f"  目标  {node.path}:{node.line_start}-{node.line_end}  {sig}")
+        impact = compute_impact(ctx.conn, ctx.config, node)
+        caller_samples: list[str] = []
+        seen_paths: set[str] = set()
+        for site in impact.signature_sites:
+            if site.path and site.path != node.path and site.path not in seen_paths:
+                seen_paths.add(site.path)
+                caller_samples.append(f"{site.path}:{site.line}")
+                if len(caller_samples) >= 4:
+                    break
+        if caller_samples:
+            lines.append(f"  引用  {', '.join(caller_samples)}")
+        test_str = (
+            f"（{', '.join(impact.related_test_files[:3])}）"
+            if impact.related_test_files
+            else ""
+        )
+        unres_str = f"；无法判定 {impact.unresolved_count}" if impact.unresolved_count > 0 else ""
+        lines.append(
+            f"  影响  评级 {impact.severity}；改签名 {len(impact.signature_files)} 文件/{len(impact.signature_subsystems)} 子系统"
+            f"；相关测试 {len(impact.related_test_files)} 个{test_str}{unres_str}"
+        )
+    elif node.kind == "file":
+        lines.append(f"  文件  {node.path}:1-{node.line_end}  {format_summary(node.summary, max_bytes=100)}")
+        sym_rows = ctx.conn.execute(
+            "SELECT name, kind, line_start, line_end FROM nodes WHERE path = ? AND kind IN ('function','class','const') "
+            "ORDER BY is_public DESC, line_start LIMIT 6",
+            (node.path,),
+        ).fetchall()
+        if sym_rows:
+            sym_list = ", ".join(f"{r['name']}(L{r['line_start']}-{r['line_end']})" for r in sym_rows)
+            lines.append(f"  成员  {sym_list}")
+        impact = compute_impact(ctx.conn, ctx.config, node)
+        if impact.related_test_files:
+            lines.append(f"  测试  {', '.join(impact.related_test_files[:3])}")
+    return lines
