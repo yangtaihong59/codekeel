@@ -1,0 +1,252 @@
+"""Command-line interface for CodeKeel (龙骨): orient, zoom, trace, init, mcp."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from codekeel.config import (
+    SCHEMA_V2,
+    ConfigError,
+    auto_partition_config,
+    discover_python_files,
+    parse_config_dict,
+)
+from codekeel.mcp_server import run_mcp_server
+from codekeel.output import OutputLimitExceededError, emit_output
+from codekeel.view import CodeKeelQueryService, QueryError
+
+EXIT_OK = 0
+EXIT_ERROR = 2
+EXIT_OUTPUT_LIMIT = 3
+
+
+def _build_starter_yaml_dict(repo_root: Path) -> dict[str, Any]:
+    """Generate a clean starter codekeel.v2 mapping inferred from the repository layout."""
+    rel_paths = discover_python_files(repo_root)
+    auto_cfg = auto_partition_config(repo_root, rel_paths)
+
+    subsystems_dict: dict[str, dict[str, Any]] = {}
+    for sub_id, sub in sorted(auto_cfg.subsystems.items()):
+        subsystems_dict[sub_id] = {
+            "layer": sub.layer,
+            "role": sub.role,
+            "paths": list(sub.paths),
+            "claim": f"TODO: 描述 {sub_id} 的职责",
+            "home": [],
+        }
+
+    starter: dict[str, Any] = {
+        "schema": SCHEMA_V2,
+        "thesis": "TODO: 用一句话写出本系统的核心边界与不变量。",
+        "library_groups": {
+            "web": ["fastapi", "starlette", "flask"],
+            "db": ["sqlite3", "sqlalchemy"],
+            "process": ["subprocess", "docker"],
+            "network": ["httpx", "requests"],
+        },
+        "layers": {
+            0: {"name": "contracts", "forbid": ["web", "db", "process", "network"]},
+            1: {"name": "domain", "forbid": ["web", "db", "process", "network"]},
+            2: {"name": "application", "forbid": ["web", "db", "process", "network"]},
+            3: {"name": "adapters", "forbid": ["web"]},
+            4: {"name": "interfaces", "forbid": []},
+        },
+        "objects": {},
+        "subsystems": subsystems_dict,
+        "flows": {},
+    }
+    # Self-validate against the v2 schema parser before writing.
+    parse_config_dict(starter)
+    return starter
+
+
+def _run_init(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo).resolve()
+    if not repo_root.exists() or not repo_root.is_dir():
+        raise QueryError(f"仓库路径不存在或不是目录：{repo_root}")
+
+    if args.output:
+        target = Path(args.output)
+        if not target.is_absolute():
+            target = repo_root / target
+    else:
+        target = repo_root / "codekeel.yaml"
+
+    if target.exists() and not args.force:
+        raise QueryError(f"{target} 已存在；如需覆盖请传入 --force")
+
+    starter = _build_starter_yaml_dict(repo_root)
+    header_comment = (
+        "# CodeKeel v2 架构意图配置（由 `codekeel init` 生成，请按需人工审定修改）\n"
+        "# 说明：只写人的意图；调用数量、导出列表与哈希由工具自动提取。\n"
+    )
+    rendered_yaml = header_comment + yaml.safe_dump(
+        starter,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(rendered_yaml, encoding="utf-8")
+
+    payload = {
+        "ok": True,
+        "path": str(target),
+        "schema": SCHEMA_V2,
+        "subsystems_count": len(starter["subsystems"]),
+        "written": True,
+    }
+    if args.json:
+        emit_output(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        emit_output(
+            f"已生成 {target}（共 {len(starter['subsystems'])} 个待审定子系统）。\n"
+            "下一步  编辑 codekeel.yaml 填写 thesis / claim / layer / role，然后运行 codekeel zoom --level 0"
+        )
+    return EXIT_OK
+
+
+def _add_common_options(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
+    str_default = argparse.SUPPRESS if is_subparser else None
+    bool_default = argparse.SUPPRESS if is_subparser else False
+    parser.add_argument(
+        "--repo",
+        default=str_default if is_subparser else ".",
+        help="目标仓库根目录（默认当前目录）",
+    )
+    parser.add_argument(
+        "--config",
+        default=str_default,
+        help="可选 codekeel.yaml 路径",
+    )
+    parser.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=str_default,
+        help="可选 SQLite 索引文件路径（支持只读仓库外置索引）",
+    )
+    parser.add_argument(
+        "--readonly-index",
+        dest="readonly_index",
+        action="store_true",
+        default=bool_default,
+        help="不自动写入或重建索引，仅以只读方式查询现有 index.db",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=bool_default,
+        help="以结构化 JSON 输出",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="codekeel",
+        description="CodeKeel (龙骨)：五层代码地图、定位、调用链追踪与 MCP 服务",
+    )
+    _add_common_options(parser, is_subparser=False)
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # orient
+    p_orient = subparsers.add_parser("orient", help="定位目标，输出卡片、连接与影响面")
+    _add_common_options(p_orient, is_subparser=True)
+    p_orient.add_argument("query", nargs="+", help="函数 ID、函数名、路径、路径:行号、子系统名、概念或关键词")
+
+    # zoom
+    p_zoom = subparsers.add_parser("zoom", help="逐级浏览 L0-L4 架构地图")
+    _add_common_options(p_zoom, is_subparser=True)
+    p_zoom.add_argument("node", nargs="?", default=None, help="可选目标节点（大区、子系统、文件或符号）")
+    p_zoom.add_argument("--level", type=int, choices=[0, 1, 2, 3, 4], default=None, help="目标层级 0..4")
+
+    # trace
+    p_trace = subparsers.add_parser("trace", help="展开入向/出向调用链（支持深度 1..3）")
+    _add_common_options(p_trace, is_subparser=True)
+    p_trace.add_argument("node", help="目标函数、方法或类")
+    p_trace.add_argument("--in", dest="trace_in", action="store_true", help="追踪调用方（入向）")
+    p_trace.add_argument("--out", dest="trace_out", action="store_true", help="追踪被调方（出向）")
+    p_trace.add_argument("--depth", type=int, default=2, help="追踪深度 1..3（默认 2）")
+
+    # init
+    p_init = subparsers.add_parser("init", help="根据目录结构生成待人工审定的 codekeel.yaml")
+    _add_common_options(p_init, is_subparser=True)
+    p_init.add_argument("--force", action="store_true", help="覆盖已存在的 codekeel.yaml")
+    p_init.add_argument("--output", default=None, help="自定义输出路径（默认 <repo>/codekeel.yaml）")
+
+    # mcp
+    p_mcp = subparsers.add_parser("mcp", help="启动 stdio JSON-RPC 2.0 MCP 服务")
+    _add_common_options(p_mcp, is_subparser=True)
+
+    return parser
+
+
+def _make_service(args: argparse.Namespace) -> CodeKeelQueryService:
+    return CodeKeelQueryService(
+        args.repo,
+        config_path=args.config,
+        db_path=args.db_path,
+        readonly_index=bool(args.readonly_index),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else EXIT_ERROR
+
+    try:
+        if args.command == "init":
+            return _run_init(args)
+
+        if args.command == "mcp":
+            run_mcp_server(
+                repo_root=args.repo,
+                config_path=args.config,
+                db_path=args.db_path,
+                readonly_index=bool(args.readonly_index),
+            )
+            return EXIT_OK
+
+        service = _make_service(args)
+        if args.command == "orient":
+            query_str = " ".join(args.query).strip()
+            result = service.orient(query_str)
+        elif args.command == "zoom":
+            result = service.zoom(node=args.node, level=args.level)
+        elif args.command == "trace":
+            if args.trace_in and not args.trace_out:
+                direction = "in"
+            elif args.trace_out and not args.trace_in:
+                direction = "out"
+            else:
+                direction = "both"
+            result = service.trace(args.node, direction=direction, depth=args.depth)
+        else:
+            raise QueryError(f"未知命令：{args.command}")
+
+        if args.json:
+            emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+        else:
+            emit_output(result.text)
+        return EXIT_OK
+
+    except OutputLimitExceededError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return EXIT_OUTPUT_LIMIT
+    except (QueryError, ConfigError, FileNotFoundError, OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

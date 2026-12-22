@@ -11,6 +11,9 @@ dependencies = [
     "PyYAML>=6.0",
 ]
 
+[project.scripts]
+codekeel = "codekeel.cli:main"
+
 [project.optional-dependencies]
 ts = [
     "tree-sitter>=0.23",

@@ -1,0 +1,1499 @@
+"""Five-level zoom card renderers (L0-L4) and index freshness context (Sections 2, 3.5, 5.1-5.5)."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from codekeel.config import CodeKeelConfig, load_config
+from codekeel.index.builder import IndexBuilder
+from codekeel.index.rollup import (
+    RolledEdge,
+    ancestor_at_level,
+    build_parent_map,
+    rollup_edges,
+)
+from codekeel.index.schema import NodeRecord
+from codekeel.output import (
+    LEVEL_BUDGETS,
+    SOURCE_DATA_NOTICE,
+    TruncatableSection,
+    fit_to_budget,
+    format_author_note,
+    format_summary,
+    sanitize_source_text,
+    truncate_utf8,
+)
+from codekeel.view.impact import compute_impact
+
+_CONF_RANK: dict[str, int] = {"确定": 0, "推断": 1, "声明": 2}
+_CALLER_KIND_RANK: dict[str, int] = {
+    "call": 0,
+    "implement": 1,
+    "inherit": 2,
+    "register": 3,
+    "consume": 4,
+    "use_type": 5,
+}
+_FLOW_EDGE_KINDS: frozenset[str] = frozenset(
+    {"call", "register", "provide", "consume", "implement"}
+)
+
+
+class QueryError(RuntimeError):
+    """Raised on invalid query arguments, missing index, or configuration errors (exit code 2)."""
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    """Unified query output shared identically between CLI and MCP."""
+
+    status: str  # "ok" | "ambiguous" | "not_found"
+    level: str   # "L0" | "L1" | "L2" | "L3" | "L4" | "trace" | "candidates" | "not_found"
+    text: str
+    data: dict[str, Any]
+    stale_warning: str | None = None
+    truncated: bool = False
+
+
+@dataclass
+class IndexContext:
+    """Read-only database handle + loaded config + staleness metadata for one query."""
+
+    repo_root: Path
+    conn: sqlite3.Connection
+    config: CodeKeelConfig
+    stale_count: int
+    stale_warning: str | None
+    db_path: Path
+
+
+@contextmanager
+def open_fresh_index(
+    repo_root: str | Path,
+    *,
+    config_path: str | Path | None = None,
+    db_path: str | Path | None = None,
+    readonly_index: bool = False,
+) -> Iterator[IndexContext]:
+    """Check index freshness, incrementally update when possible, and yield a read-only IndexContext."""
+    root = Path(repo_root).resolve()
+    if not root.exists() or not root.is_dir():
+        raise QueryError(f"仓库路径不存在或不是目录：{root}")
+
+    builder = IndexBuilder(root, config_path=config_path, db_path=db_path)
+    try:
+        staleness = builder.check_staleness()
+    except Exception as exc:
+        raise QueryError(f"检查索引状态失败：{exc}") from exc
+
+    stale_count = 0
+    stale_warning: str | None = None
+
+    if staleness.is_stale:
+        if readonly_index:
+            if not builder.db_path.exists():
+                raise QueryError(
+                    f"只读模式下找不到索引数据库：{builder.db_path}"
+                )
+            stale_count = staleness.stale_count
+            if stale_count > 0:
+                stale_warning = f"警告：索引有 {stale_count} 个文件过期"
+            elif staleness.config_changed:
+                stale_warning = "警告：索引有 0 个文件过期（配置已变更）"
+        else:
+            try:
+                builder.build()
+            except (OSError, PermissionError, sqlite3.Error) as exc:
+                if not builder.db_path.exists():
+                    raise QueryError(f"无法创建或更新索引数据库 {builder.db_path}：{exc}") from exc
+                stale_count = staleness.stale_count
+                if stale_count > 0:
+                    stale_warning = f"警告：索引有 {stale_count} 个文件过期"
+                elif staleness.config_changed:
+                    stale_warning = "警告：索引有 0 个文件过期（配置已变更）"
+            except Exception as exc:
+                raise QueryError(f"更新索引失败：{exc}") from exc
+
+    if not builder.db_path.exists():
+        raise QueryError(f"索引数据库不存在：{builder.db_path}")
+
+    conn = sqlite3.connect(f"file:{builder.db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        indexed_files = [
+            row["path"] for row in conn.execute("SELECT path FROM files ORDER BY path").fetchall()
+        ]
+        try:
+            config = load_config(root, config_path, discovered_files=indexed_files)
+        except Exception as exc:
+            raise QueryError(f"加载配置失败：{exc}") from exc
+        yield IndexContext(
+            repo_root=root,
+            conn=conn,
+            config=config,
+            stale_count=stale_count,
+            stale_warning=stale_warning,
+            db_path=builder.db_path,
+        )
+    finally:
+        conn.close()
+
+
+def row_to_node(row: sqlite3.Row) -> NodeRecord:
+    return NodeRecord(
+        id=row["id"],
+        parent=row["parent"],
+        level=int(row["level"]),
+        kind=row["kind"],
+        lang=row["lang"],
+        path=row["path"],
+        line_start=int(row["line_start"]),
+        line_end=int(row["line_end"]),
+        name=row["name"],
+        signature=row["signature"],
+        is_public=int(row["is_public"]),
+        is_planned=int(row["is_planned"]),
+        summary=row["summary"],
+        summary_source=row["summary_source"],
+    )
+
+
+def load_all_nodes(conn: sqlite3.Connection) -> dict[str, NodeRecord]:
+    return {
+        row["id"]: row_to_node(row)
+        for row in conn.execute("SELECT * FROM nodes").fetchall()
+    }
+
+
+def _read_story_thesis(repo_root: Path) -> str:
+    """Extract a one-line thesis from KEEL_STORY.md if present."""
+    story_path = repo_root / "KEEL_STORY.md"
+    if not story_path.is_file():
+        return ""
+    try:
+        raw = story_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    first_heading = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped in ("---", "***", "```"):
+            continue
+        if stripped.startswith("#"):
+            if not first_heading:
+                first_heading = stripped.lstrip("#").strip()
+            continue
+        cleaned = sanitize_source_text(stripped.lstrip("> ").strip())
+        if cleaned:
+            return truncate_utf8(cleaned, 180)
+    if first_heading:
+        return truncate_utf8(sanitize_source_text(first_heading), 180)
+    return ""
+
+
+def _format_rolled_edge_meta(edge: RolledEdge) -> str:
+    kinds = ", ".join(f"{k}:{v}" for k, v in edge.by_kind.items() if v > 0)
+    confs = ", ".join(f"{k}:{v}" for k, v in edge.by_confidence.items() if v > 0)
+    parts = [p for p in (kinds, confs) if p]
+    return f"({'; '.join(parts)})" if parts else ""
+
+
+def _strip_zone_prefix(node_id: str) -> str:
+    return node_id.removeprefix("zone:")
+
+
+def _descendant_ids(root_id: str, parents: dict[str, str | None]) -> set[str]:
+    children: dict[str, list[str]] = {}
+    for nid, par in parents.items():
+        if par is not None:
+            children.setdefault(par, []).append(nid)
+    seen: set[str] = {root_id}
+    stack = [root_id]
+    while stack:
+        cur = stack.pop()
+        for ch in children.get(cur, ()):
+            if ch not in seen:
+                seen.add(ch)
+                stack.append(ch)
+    return seen
+
+
+def _has_call_path(
+    adj: dict[str, set[str]],
+    parents: dict[str, str | None],
+    src_id: str,
+    dst_id: str,
+    valid_nodes: set[str],
+) -> bool:
+    if src_id not in valid_nodes or dst_id not in valid_nodes:
+        return False
+    start_nodes = _descendant_ids(src_id, parents)
+    goal_nodes = _descendant_ids(dst_id, parents)
+    queue: deque[str] = deque(start_nodes)
+    visited: set[str] = set(start_nodes)
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt in goal_nodes:
+                return True
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return False
+
+
+def _short_symbol_label(node_id: str) -> str:
+    if "::" in node_id:
+        return node_id.split("::", 1)[1]
+    return node_id
+
+
+def _subsystem_role_layer(config: CodeKeelConfig, sub_id: str) -> tuple[str, int]:
+    sub = config.subsystems.get(sub_id)
+    if sub is not None:
+        return sub.role, sub.layer
+    return "领域", 0
+
+
+def _build_prefix(stale_warning: str | None, header_lines: list[str]) -> list[str]:
+    prefix: list[str] = []
+    if stale_warning:
+        prefix.append(stale_warning)
+    prefix.append(SOURCE_DATA_NOTICE)
+    prefix.extend(header_lines)
+    return prefix
+
+
+# ---------------------------------------------------------------------------
+# L0: System Overview (<= 2.5 KiB)
+# ---------------------------------------------------------------------------
+
+
+def render_l0(ctx: IndexContext) -> QueryResult:
+    """Render L0 system map: thesis, zones, inter-zone rolled edges, verified flows, and blind spots."""
+    conn = ctx.conn
+    config = ctx.config
+    nodes = load_all_nodes(conn)
+    parents, levels = build_parent_map(conn)
+
+    zones = sorted(
+        (n for n in nodes.values() if n.level == 0 and n.kind == "zone"),
+        key=lambda n: n.name,
+    )
+    subsystems = [n for n in nodes.values() if n.level == 1 and n.kind == "subsystem"]
+    files = [n for n in nodes.values() if n.level == 2 and n.kind == "file"]
+
+    sub_count_by_zone: dict[str, int] = {}
+    for s in subsystems:
+        if s.parent:
+            sub_count_by_zone[s.parent] = sub_count_by_zone.get(s.parent, 0) + 1
+
+    file_count_by_zone: dict[str, int] = {}
+    for f in files:
+        zid = ancestor_at_level(f.id, 0, parents, levels)
+        file_count_by_zone[zid] = file_count_by_zone.get(zid, 0) + 1
+
+    rolled = rollup_edges(conn, level=0)
+
+    # Traffic per zone for importance ordering
+    traffic_by_zone: dict[str, int] = {}
+    for e in rolled.cross_edges:
+        traffic_by_zone[e.src] = traffic_by_zone.get(e.src, 0) + e.width
+        traffic_by_zone[e.dst] = traffic_by_zone.get(e.dst, 0) + e.width
+
+    zones_ranked = sorted(
+        zones,
+        key=lambda z: (-traffic_by_zone.get(z.id, 0), -file_count_by_zone.get(z.id, 0), z.name),
+    )
+
+    # Verify flows (Section 6)
+    flow_adj: dict[str, set[str]] = {}
+    for row in conn.execute("SELECT src, dst, kind FROM edges").fetchall():
+        if row["kind"] in _FLOW_EDGE_KINDS:
+            flow_adj.setdefault(row["src"], set()).add(row["dst"])
+
+    valid_ids = set(nodes)
+    flows_data: list[dict[str, Any]] = []
+    flow_lines: list[str] = []
+    for fid in sorted(config.flows):
+        flow = config.flows[fid]
+        links: list[dict[str, Any]] = []
+        parts: list[str] = []
+        all_verified = True
+        for idx, step in enumerate(flow.steps):
+            label = _short_symbol_label(step)
+            if idx == 0:
+                parts.append(label)
+                continue
+            prev = flow.steps[idx - 1]
+            verified = _has_call_path(flow_adj, parents, prev, step, valid_ids)
+            links.append({"src": prev, "dst": step, "verified": verified})
+            if verified:
+                parts.append(f"-> {label}")
+            else:
+                all_verified = False
+                parts.append(f"-[未证实]-> {label}")
+        chain_str = " ".join(parts)
+        title_str = sanitize_source_text(flow.title)
+        marker = "" if all_verified else " [含未证实]"
+        flow_lines.append(f"  {flow.id} {title_str}: {chain_str}{marker}")
+        flows_data.append(
+            {
+                "id": flow.id,
+                "title": title_str,
+                "steps": list(flow.steps),
+                "links": links,
+                "verified": all_verified,
+            }
+        )
+
+    # Blind spots (parse errors + total unresolved)
+    unresolved_total = int(conn.execute("SELECT COUNT(*) FROM unresolved").fetchone()[0])
+    parse_error_rows = conn.execute(
+        "SELECT path, parse_error FROM files WHERE parse_error IS NOT NULL ORDER BY path"
+    ).fetchall()
+    parse_errors = [{"path": r["path"], "error": r["parse_error"]} for r in parse_error_rows]
+
+    story_thesis = _read_story_thesis(ctx.repo_root)
+    yaml_thesis = sanitize_source_text(config.thesis)
+
+    auto_tag = " [自动划分]" if config.auto_partitioned else ""
+    header_lines = [f"系统总览 (L0){auto_tag}"]
+    if yaml_thesis:
+        header_lines.append(f"主旨    {yaml_thesis}")
+    if story_thesis:
+        header_lines.append(f"故事    {story_thesis}")
+
+    zone_lines = [
+        f"  {z.name}   {sub_count_by_zone.get(z.id, 0)} 个子系统，{file_count_by_zone.get(z.id, 0)} 个文件"
+        for z in zones_ranked
+    ]
+    edge_lines = [
+        f"  {_strip_zone_prefix(e.src)} ──{e.width}──> {_strip_zone_prefix(e.dst)}   {_format_rolled_edge_meta(e)}"
+        for e in rolled.cross_edges
+    ]
+
+    blind_parts: list[str] = []
+    if unresolved_total > 0:
+        blind_parts.append(f"{unresolved_total} 处调用无法判定")
+    if parse_errors:
+        err_names = ", ".join(pe["path"] for pe in parse_errors[:5])
+        extra = f" 等 {len(parse_errors)} 个" if len(parse_errors) > 5 else ""
+        blind_parts.append(f"{len(parse_errors)} 个文件解析失败：{err_names}{extra}")
+    blind_line = f"盲区    {'；'.join(blind_parts)}" if blind_parts else "盲区    无"
+
+    next_zone = zones_ranked[0].name if zones_ranked else "<zone>"
+    suffix_lines = [blind_line, f"下一步  codekeel zoom {next_zone} --level 1"]
+
+    sections = [
+        TruncatableSection(
+            key="zones",
+            header=f"大区 {len(zones_ranked)}",
+            items=zone_lines,
+            follow_up="codekeel zoom --level 1",
+            priority=3,
+            empty_line="  无",
+            item_unit="个大区",
+        ),
+        TruncatableSection(
+            key="edges",
+            header=f"大区连接 {len(edge_lines)}",
+            items=edge_lines,
+            follow_up="codekeel zoom --level 1",
+            priority=2,
+            empty_line="  无",
+            item_unit="条连接",
+        ),
+    ]
+    if flow_lines:
+        sections.append(
+            TruncatableSection(
+                key="flows",
+                header=f"主流程 {len(flow_lines)}",
+                items=flow_lines,
+                follow_up="codekeel orient <step>",
+                priority=1,
+                item_unit="条流程",
+            )
+        )
+
+    fitted = fit_to_budget(
+        budget=LEVEL_BUDGETS["L0"],
+        prefix_lines=_build_prefix(ctx.stale_warning, header_lines),
+        sections=sections,
+        suffix_lines=suffix_lines,
+    )
+
+    data: dict[str, Any] = {
+        "level": "L0",
+        "provenance": SOURCE_DATA_NOTICE,
+        "stale_count": ctx.stale_count,
+        "stale_warning": ctx.stale_warning,
+        "auto_partitioned": config.auto_partitioned,
+        "thesis": yaml_thesis,
+        "story_thesis": story_thesis,
+        "zones": [
+            {
+                "id": z.id,
+                "name": z.name,
+                "subsystem_count": sub_count_by_zone.get(z.id, 0),
+                "file_count": file_count_by_zone.get(z.id, 0),
+            }
+            for z in zones_ranked
+        ],
+        "edges": [
+            {
+                "src": e.src,
+                "dst": e.dst,
+                "src_name": _strip_zone_prefix(e.src),
+                "dst_name": _strip_zone_prefix(e.dst),
+                "width": e.width,
+                "raw_count": e.raw_count,
+                "by_kind": e.by_kind,
+                "by_confidence": e.by_confidence,
+            }
+            for e in rolled.cross_edges
+        ],
+        "flows": flows_data,
+        "blind_spots": {
+            "unresolved_count": unresolved_total,
+            "parse_errors": parse_errors,
+        },
+        "truncated": fitted.truncated,
+        "omitted": fitted.omitted_counts,
+        "follow_ups": list(fitted.follow_ups),
+        "byte_size": fitted.byte_size,
+        "budget": fitted.budget,
+    }
+    return QueryResult(
+        status="ok",
+        level="L0",
+        text=fitted.text,
+        data=data,
+        stale_warning=ctx.stale_warning,
+        truncated=fitted.truncated,
+    )
+
+
+# ---------------------------------------------------------------------------
+# L1: Zone / Subsystems Overview (<= 4 KiB)
+# ---------------------------------------------------------------------------
+
+
+def render_l1(ctx: IndexContext, zone_id: str | None = None) -> QueryResult:
+    """Render L1 subsystem map for a zone (or all zones when zone_id is None)."""
+    conn = ctx.conn
+    config = ctx.config
+    nodes = load_all_nodes(conn)
+
+    if zone_id is not None:
+        canon_zone = zone_id if zone_id.startswith("zone:") else f"zone:{zone_id}"
+        if canon_zone not in nodes or nodes[canon_zone].kind != "zone":
+            raise QueryError(f"未找到大区：{zone_id}")
+        target_zone = canon_zone
+        zone_display = _strip_zone_prefix(target_zone)
+    else:
+        target_zone = None
+        zone_display = "全部"
+
+    subsystems = [
+        n
+        for n in nodes.values()
+        if n.level == 1
+        and n.kind == "subsystem"
+        and (target_zone is None or n.parent == target_zone)
+    ]
+    sub_ids = {s.id for s in subsystems}
+
+    files = [n for n in nodes.values() if n.level == 2 and n.kind == "file"]
+    file_count_by_sub: dict[str, int] = {}
+    scope_file_paths: set[str] = set()
+    for f in files:
+        if f.parent in sub_ids:
+            file_count_by_sub[f.parent] = file_count_by_sub.get(f.parent, 0) + 1
+            scope_file_paths.add(f.path)
+
+    rolled = rollup_edges(conn, level=1, scope_node=target_zone)
+    traffic: dict[str, int] = {}
+    for e in rolled.cross_edges:
+        traffic[e.src] = traffic.get(e.src, 0) + e.width
+        traffic[e.dst] = traffic.get(e.dst, 0) + e.width
+
+    subs_ranked = sorted(
+        subsystems,
+        key=lambda s: (-traffic.get(s.id, 0), -file_count_by_sub.get(s.id, 0), s.id),
+    )
+
+    # Owned objects per subsystem
+    owned_objects: dict[str, list[str]] = {}
+    for obj in config.objects.values():
+        owned_objects.setdefault(obj.owner, []).append(obj.name)
+
+    sub_lines: list[str] = []
+    subs_data: list[dict[str, Any]] = []
+    for s in subs_ranked:
+        sub_cfg = config.subsystems.get(s.id)
+        role, layer = _subsystem_role_layer(config, s.id)
+        claim = format_summary(sub_cfg.claim if sub_cfg else s.summary, max_bytes=120)
+        homes = list(owned_objects.get(s.id, ()))
+        if sub_cfg:
+            for h in sub_cfg.home:
+                if h not in homes:
+                    homes.append(h)
+        home_part = f" | 负责: {', '.join(homes)}" if homes else ""
+        fcnt = file_count_by_sub.get(s.id, 0)
+        sub_lines.append(f"  {s.id}   [{role}，第 {layer} 层]   {fcnt} 个文件   {claim}{home_part}")
+        subs_data.append(
+            {
+                "id": s.id,
+                "zone": _strip_zone_prefix(s.parent or ""),
+                "layer": layer,
+                "role": role,
+                "file_count": fcnt,
+                "claim": claim,
+                "home": homes,
+            }
+        )
+
+    edge_lines = [
+        f"  {e.src} ──{e.width}──> {e.dst}   {_format_rolled_edge_meta(e)}"
+        for e in rolled.cross_edges
+    ]
+
+    # Blind spots in scope
+    if scope_file_paths:
+        placeholders = ",".join("?" for _ in scope_file_paths)
+        path_list = sorted(scope_file_paths)
+        unresolved_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM unresolved WHERE path IN ({placeholders})",
+                path_list,
+            ).fetchone()[0]
+        )
+        pe_rows = conn.execute(
+            f"SELECT path, parse_error FROM files WHERE parse_error IS NOT NULL AND path IN ({placeholders}) ORDER BY path",
+            path_list,
+        ).fetchall()
+    else:
+        unresolved_count = 0
+        pe_rows = []
+    parse_errors = [{"path": r["path"], "error": r["parse_error"]} for r in pe_rows]
+
+    blind_parts: list[str] = []
+    if unresolved_count > 0:
+        blind_parts.append(f"{unresolved_count} 处调用无法判定")
+    if parse_errors:
+        blind_parts.append(
+            f"{len(parse_errors)} 个文件解析失败：{', '.join(pe['path'] for pe in parse_errors[:5])}"
+        )
+    blind_line = f"盲区    {'；'.join(blind_parts)}" if blind_parts else "盲区    无"
+
+    auto_tag = " [自动划分]" if config.auto_partitioned else ""
+    header_lines = [f"大区 {zone_display} (L1){auto_tag}"]
+    next_sub = subs_ranked[0].id if subs_ranked else "<subsystem>"
+    suffix_lines = [blind_line, f"下一步  codekeel zoom {next_sub} --level 2"]
+
+    sections = [
+        TruncatableSection(
+            key="subsystems",
+            header=f"子系统 {len(subs_ranked)}",
+            items=sub_lines,
+            follow_up=f"codekeel zoom {next_sub} --level 2",
+            priority=2,
+            empty_line="  无",
+            item_unit="个子系统",
+        ),
+        TruncatableSection(
+            key="edges",
+            header=f"子系统连接 {len(edge_lines)}",
+            items=edge_lines,
+            follow_up=f"codekeel zoom {next_sub} --level 2",
+            priority=1,
+            empty_line="  无",
+            item_unit="条连接",
+        ),
+    ]
+
+    fitted = fit_to_budget(
+        budget=LEVEL_BUDGETS["L1"],
+        prefix_lines=_build_prefix(ctx.stale_warning, header_lines),
+        sections=sections,
+        suffix_lines=suffix_lines,
+    )
+
+    data: dict[str, Any] = {
+        "level": "L1",
+        "zone": zone_display,
+        "zone_id": target_zone,
+        "provenance": SOURCE_DATA_NOTICE,
+        "stale_count": ctx.stale_count,
+        "stale_warning": ctx.stale_warning,
+        "auto_partitioned": config.auto_partitioned,
+        "subsystems": subs_data,
+        "edges": [
+            {
+                "src": e.src,
+                "dst": e.dst,
+                "width": e.width,
+                "raw_count": e.raw_count,
+                "by_kind": e.by_kind,
+                "by_confidence": e.by_confidence,
+            }
+            for e in rolled.cross_edges
+        ],
+        "blind_spots": {
+            "unresolved_count": unresolved_count,
+            "parse_errors": parse_errors,
+        },
+        "truncated": fitted.truncated,
+        "omitted": fitted.omitted_counts,
+        "follow_ups": list(fitted.follow_ups),
+        "byte_size": fitted.byte_size,
+        "budget": fitted.budget,
+    }
+    return QueryResult(
+        status="ok",
+        level="L1",
+        text=fitted.text,
+        data=data,
+        stale_warning=ctx.stale_warning,
+        truncated=fitted.truncated,
+    )
+
+
+# ---------------------------------------------------------------------------
+# L2: Subsystem Card (<= 8 KiB, Section 5.4)
+# ---------------------------------------------------------------------------
+
+
+def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
+    """Render L2 Subsystem Card per Section 5.4."""
+    conn = ctx.conn
+    config = ctx.config
+    nodes = load_all_nodes(conn)
+    parents, levels = build_parent_map(conn)
+
+    sub_node = nodes.get(sub_id)
+    if sub_node is None or sub_node.kind != "subsystem":
+        raise QueryError(f"未找到子系统：{sub_id}")
+
+    sub_cfg = config.subsystems.get(sub_id)
+    role, layer = _subsystem_role_layer(config, sub_id)
+    claim = format_summary(sub_cfg.claim if sub_cfg else sub_node.summary)
+
+    # Owned objects + home concepts
+    owns: list[str] = []
+    for obj in sorted(config.objects.values(), key=lambda o: o.name):
+        if obj.owner == sub_id:
+            owns.append(obj.name)
+    if sub_cfg:
+        for h in sub_cfg.home:
+            if h not in owns:
+                owns.append(h)
+
+    sub_files = sorted(
+        (n for n in nodes.values() if n.level == 2 and n.kind == "file" and n.parent == sub_id),
+        key=lambda f: f.path,
+    )
+    sub_file_set = {f.path for f in sub_files}
+
+    # Public top-level exports inside this subsystem
+    public_symbols = [
+        n
+        for n in nodes.values()
+        if n.level == 3
+        and n.is_public == 1
+        and n.kind in ("function", "class")
+        and n.path in sub_file_set
+    ]
+
+    # Count external and total uses for each public symbol (including methods for classes)
+    all_edges = conn.execute(
+        "SELECT src, dst, kind, confidence, path, line FROM edges"
+    ).fetchall()
+
+    # Map every symbol/method inside sub_id to its top-level L3 symbol
+    top_for_node: dict[str, str] = {}
+    for sym in public_symbols:
+        top_for_node[sym.id] = sym.id
+    for n in nodes.values():
+        if n.level == 4 and n.parent in top_for_node:
+            top_for_node[n.id] = n.parent
+
+    ext_use_sites: dict[str, set[tuple[str, str, int]]] = {s.id: set() for s in public_symbols}
+    all_use_sites: dict[str, set[tuple[str, str, int]]] = {s.id: set() for s in public_symbols}
+    use_kinds = {"call", "import", "inherit", "implement", "use_type", "register", "consume"}
+
+    for e in all_edges:
+        if e["kind"] not in use_kinds:
+            continue
+        top_id = top_for_node.get(e["dst"])
+        if top_id is None:
+            continue
+        if e["src"] == top_id or top_for_node.get(e["src"]) == top_id:
+            continue
+        site = (e["src"], e["path"], int(e["line"]))
+        all_use_sites[top_id].add(site)
+        src_sub = ancestor_at_level(e["src"], 1, parents, levels) if e["src"] in levels else ""
+        if src_sub != sub_id:
+            ext_use_sites[top_id].add(site)
+
+    exports_ranked = sorted(
+        public_symbols,
+        key=lambda s: (-len(ext_use_sites[s.id]), -len(all_use_sites[s.id]), s.name, s.id),
+    )
+
+    export_lines: list[str] = []
+    exports_data: list[dict[str, Any]] = []
+    for sym in exports_ranked:
+        ext_cnt = len(ext_use_sites[sym.id])
+        tot_cnt = len(all_use_sites[sym.id])
+        shown_uses = ext_cnt if ext_cnt > 0 else tot_cnt
+        sig = sanitize_source_text(sym.signature or sym.name)
+        sig_short = truncate_utf8(sig, 90)
+        summary = format_summary(sym.summary, max_bytes=120)
+        export_lines.append(f"  {sig_short}   {shown_uses} 处使用   {summary}")
+        exports_data.append(
+            {
+                "id": sym.id,
+                "name": sym.name,
+                "kind": sym.kind,
+                "signature": sig,
+                "path": sym.path,
+                "line_start": sym.line_start,
+                "external_uses": ext_cnt,
+                "total_uses": tot_cnt,
+                "uses": shown_uses,
+                "summary": summary,
+            }
+        )
+
+    # Inter-subsystem connections (L1 rollup scoped to sub_id)
+    sub_rolled = rollup_edges(conn, level=1, scope_node=sub_id)
+    used_by = [e for e in sub_rolled.cross_edges if e.dst == sub_id]
+    uses = [e for e in sub_rolled.cross_edges if e.src == sub_id]
+
+    used_by_str = " | ".join(f"{e.src} {e.width}" for e in used_by) if used_by else "无"
+    uses_str = " | ".join(f"{e.dst} {e.width}" for e in uses) if uses else "无"
+
+    # Internal file-to-file connections (L2 rollup internal_only)
+    internal_rolled = rollup_edges(conn, level=2, scope_node=sub_id, internal_only=True)
+    internal_file_edges = [
+        e
+        for e in internal_rolled.cross_edges
+        if e.src in sub_file_set and e.dst in sub_file_set
+    ]
+    internal_lines = [
+        f"  {Path(e.src).name} -> {Path(e.dst).name}   ({e.width})"
+        for e in internal_file_edges
+    ]
+
+    # File list inside subsystem
+    file_lines = [
+        f"  {f.path}   {f.line_end} 行   {format_summary(f.summary, max_bytes=80)}"
+        for f in sub_files
+    ]
+
+    # Blind spots: unresolved + parse_error files in this subsystem
+    if sub_file_set:
+        placeholders = ",".join("?" for _ in sub_file_set)
+        path_list = sorted(sub_file_set)
+        unresolved_count = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM unresolved WHERE path IN ({placeholders})",
+                path_list,
+            ).fetchone()[0]
+        )
+        pe_rows = conn.execute(
+            f"SELECT path, parse_error FROM files WHERE parse_error IS NOT NULL AND path IN ({placeholders}) ORDER BY path",
+            path_list,
+        ).fetchall()
+    else:
+        unresolved_count = 0
+        pe_rows = []
+    parse_errors = [{"path": r["path"], "error": r["parse_error"]} for r in pe_rows]
+
+    blind_parts: list[str] = []
+    if unresolved_count > 0:
+        blind_parts.append(f"{unresolved_count} 处调用无法判定")
+    if parse_errors:
+        err_names = ", ".join(Path(pe["path"]).name for pe in parse_errors[:5])
+        blind_parts.append(f"{len(parse_errors)} 个文件解析失败：{err_names}")
+    blind_line = f"盲区    {'；'.join(blind_parts)}" if blind_parts else "盲区    无"
+
+    auto_tag = " [自动划分]" if config.auto_partitioned else ""
+    header_lines = [
+        f"{sub_id}   [{role}，第 {layer} 层]   {len(sub_files)} 个文件{auto_tag}",
+        f"职责    {claim}",
+    ]
+    if owns:
+        header_lines.append(f"负责    {', '.join(owns)}")
+
+    conn_lines = [
+        f"  被使用  {used_by_str}",
+        f"  使用    {uses_str}",
+    ]
+
+    next_file = sub_files[0].path if sub_files else "<file>"
+    suffix_lines = [blind_line, f"下一步  codekeel zoom {next_file} --level 3"]
+
+    sections = [
+        TruncatableSection(
+            key="exports",
+            header="对外接口（按使用次数排序）",
+            items=export_lines,
+            follow_up=f"codekeel zoom {next_file} --level 3",
+            priority=3,
+            empty_line="  无",
+            item_unit="个公开接口",
+        ),
+        TruncatableSection(
+            key="connections",
+            header="连接",
+            items=conn_lines,
+            follow_up=f"codekeel zoom {_strip_zone_prefix(sub_node.parent or '')} --level 1",
+            priority=4,
+            item_unit="项",
+        ),
+        TruncatableSection(
+            key="internal",
+            header="内部",
+            items=internal_lines,
+            follow_up=f"codekeel zoom {next_file} --level 3",
+            priority=2,
+            empty_line="  无跨文件内部连接",
+            item_unit="条内部连接",
+        ),
+        TruncatableSection(
+            key="files",
+            header=f"文件 {len(sub_files)}",
+            items=file_lines,
+            follow_up=f"codekeel zoom {next_file} --level 3",
+            priority=1,
+            empty_line="  无",
+            item_unit="个文件",
+        ),
+    ]
+
+    fitted = fit_to_budget(
+        budget=LEVEL_BUDGETS["L2"],
+        prefix_lines=_build_prefix(ctx.stale_warning, header_lines),
+        sections=sections,
+        suffix_lines=suffix_lines,
+    )
+
+    data: dict[str, Any] = {
+        "level": "L2",
+        "id": sub_id,
+        "zone": _strip_zone_prefix(sub_node.parent or ""),
+        "role": role,
+        "layer": layer,
+        "file_count": len(sub_files),
+        "claim": claim,
+        "responsible_for": owns,
+        "provenance": SOURCE_DATA_NOTICE,
+        "stale_count": ctx.stale_count,
+        "stale_warning": ctx.stale_warning,
+        "auto_partitioned": config.auto_partitioned,
+        "exports": exports_data,
+        "connections": {
+            "used_by": [
+                {"subsystem": e.src, "width": e.width, "by_kind": e.by_kind, "by_confidence": e.by_confidence}
+                for e in used_by
+            ],
+            "uses": [
+                {"subsystem": e.dst, "width": e.width, "by_kind": e.by_kind, "by_confidence": e.by_confidence}
+                for e in uses
+            ],
+        },
+        "internal_edges": [
+            {"src": e.src, "dst": e.dst, "width": e.width, "by_kind": e.by_kind}
+            for e in internal_file_edges
+        ],
+        "files": [f.path for f in sub_files],
+        "blind_spots": {
+            "unresolved_count": unresolved_count,
+            "parse_errors": parse_errors,
+        },
+        "truncated": fitted.truncated,
+        "omitted": fitted.omitted_counts,
+        "follow_ups": list(fitted.follow_ups),
+        "byte_size": fitted.byte_size,
+        "budget": fitted.budget,
+    }
+    return QueryResult(
+        status="ok",
+        level="L2",
+        text=fitted.text,
+        data=data,
+        stale_warning=ctx.stale_warning,
+        truncated=fitted.truncated,
+    )
+
+
+# ---------------------------------------------------------------------------
+# L3: File Card (<= 8 KiB)
+# ---------------------------------------------------------------------------
+
+
+def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
+    """Render L3 File Card: symbols, intra-file calls, incoming/outgoing calls, and unresolved calls."""
+    conn = ctx.conn
+    config = ctx.config
+    nodes = load_all_nodes(conn)
+
+    file_node = nodes.get(file_path)
+    if file_node is None or file_node.kind != "file":
+        raise QueryError(f"未找到文件节点：{file_path}")
+
+    sub_id = file_node.parent or "unassigned"
+    sub_node = nodes.get(sub_id)
+    zone_name = _strip_zone_prefix(sub_node.parent or "") if sub_node else ""
+    role, layer = _subsystem_role_layer(config, sub_id)
+
+    file_symbols = sorted(
+        (n for n in nodes.values() if n.path == file_path and n.kind in ("function", "class", "method")),
+        key=lambda n: (-n.is_public, n.level, n.line_start, n.id),
+    )
+    file_node_ids = {file_path} | {s.id for s in file_symbols}
+
+    symbol_lines: list[str] = []
+    symbols_data: list[dict[str, Any]] = []
+    for s in file_symbols:
+        vis = "公开" if s.is_public else "私有"
+        qual = _short_symbol_label(s.id)
+        summary = format_summary(s.summary, max_bytes=100)
+        symbol_lines.append(
+            f"  {qual}   L{s.line_start}-{s.line_end}   [{s.kind}, {vis}]   {summary}"
+        )
+        symbols_data.append(
+            {
+                "id": s.id,
+                "name": s.name,
+                "qualname": qual,
+                "kind": s.kind,
+                "line_start": s.line_start,
+                "line_end": s.line_end,
+                "is_public": bool(s.is_public),
+                "signature": sanitize_source_text(s.signature),
+                "summary": summary,
+            }
+        )
+
+    # Edges involving this file
+    all_edges = conn.execute(
+        "SELECT src, dst, kind, confidence, path, line, via FROM edges ORDER BY path, line, src, dst"
+    ).fetchall()
+
+    intra_calls: list[dict[str, Any]] = []
+    incoming_calls: list[dict[str, Any]] = []
+    outgoing_calls: list[dict[str, Any]] = []
+
+    call_kinds = {"call", "implement", "inherit", "register", "provide", "consume"}
+
+    for e in all_edges:
+        src_in = e["src"] in file_node_ids
+        dst_in = e["dst"] in file_node_ids
+        if src_in and dst_in:
+            if e["kind"] in call_kinds:
+                intra_calls.append(
+                    {
+                        "src": e["src"],
+                        "dst": e["dst"],
+                        "kind": e["kind"],
+                        "confidence": e["confidence"],
+                        "line": int(e["line"]),
+                    }
+                )
+        elif dst_in and not src_in:
+            if e["kind"] in (call_kinds | {"use_type"}):
+                incoming_calls.append(
+                    {
+                        "src": e["src"],
+                        "dst": e["dst"],
+                        "kind": e["kind"],
+                        "confidence": e["confidence"],
+                        "path": e["path"],
+                        "line": int(e["line"]),
+                        "via": e["via"],
+                    }
+                )
+        elif src_in and not dst_in and e["kind"] in (call_kinds | {"read", "write"}):
+            dst_node = nodes.get(e["dst"])
+            outgoing_calls.append(
+                {
+                    "src": e["src"],
+                    "dst": e["dst"],
+                    "dst_path": dst_node.path if dst_node else "",
+                    "dst_line": dst_node.line_start if dst_node else 0,
+                    "kind": e["kind"],
+                    "confidence": e["confidence"],
+                    "line": int(e["line"]),
+                    "via": e["via"],
+                }
+            )
+
+    intra_lines = [
+        f"  {_short_symbol_label(c['src'])}:{c['line']} -> {_short_symbol_label(c['dst'])}   ({c['kind']}, {c['confidence']})"
+        for c in intra_calls
+    ]
+    incoming_lines = [
+        f"  {c['path']}:{c['line']}  {_short_symbol_label(c['src'])} -> {_short_symbol_label(c['dst'])}   ({c['kind']}, {c['confidence']})"
+        for c in incoming_calls
+    ]
+    outgoing_lines = [
+        f"  {_short_symbol_label(c['src'])}:{c['line']} -> {_short_symbol_label(c['dst'])}   ({c['kind']}, {c['confidence']})"
+        for c in outgoing_calls
+    ]
+
+    # Parse error + unresolved calls in this file
+    file_row = conn.execute(
+        "SELECT parse_error FROM files WHERE path = ?", (file_path,)
+    ).fetchone()
+    parse_error = file_row["parse_error"] if file_row else None
+
+    unres_rows = conn.execute(
+        "SELECT src, called_name, line, reason FROM unresolved WHERE path = ? ORDER BY line, called_name",
+        (file_path,),
+    ).fetchall()
+    unresolved_items = [
+        {
+            "src": r["src"],
+            "called_name": r["called_name"],
+            "line": int(r["line"]),
+            "reason": r["reason"],
+        }
+        for r in unres_rows
+    ]
+    unres_lines = [
+        f"  L{u['line']}  {u['called_name']}   ({u['reason']})"
+        for u in unresolved_items
+    ]
+    if parse_error:
+        unres_lines.insert(0, f"  解析失败：{sanitize_source_text(parse_error)}")
+
+    header_lines = [
+        f"{file_path}   [{sub_id}，{role}，第 {layer} 层]   {file_node.line_end} 行",
+        f"含义    {format_summary(file_node.summary)}",
+        f"位置    系统 > {zone_name} > {sub_id} > {file_path}",
+    ]
+
+    first_sym = file_symbols[0].id if file_symbols else file_path
+    suffix_lines = [f"下一步  codekeel orient {first_sym}"]
+
+    sections = [
+        TruncatableSection(
+            key="symbols",
+            header=f"符号 {len(file_symbols)}",
+            items=symbol_lines,
+            follow_up=f"codekeel orient {first_sym}",
+            priority=4,
+            empty_line="  无",
+            item_unit="个符号",
+        ),
+        TruncatableSection(
+            key="intra_calls",
+            header=f"文件内调用 {len(intra_calls)}",
+            items=intra_lines,
+            follow_up=f"codekeel orient {first_sym}",
+            priority=2,
+            empty_line="  无",
+            item_unit="条文件内调用",
+        ),
+        TruncatableSection(
+            key="incoming_calls",
+            header=f"进文件调用 {len(incoming_calls)}",
+            items=incoming_lines,
+            follow_up=f"codekeel trace {first_sym} --in",
+            priority=3,
+            empty_line="  无",
+            item_unit="条进文件调用",
+        ),
+        TruncatableSection(
+            key="outgoing_calls",
+            header=f"出文件调用 {len(outgoing_calls)}",
+            items=outgoing_lines,
+            follow_up=f"codekeel trace {first_sym} --out",
+            priority=2,
+            empty_line="  无",
+            item_unit="条出文件调用",
+        ),
+        TruncatableSection(
+            key="blind_spots",
+            header=f"盲区（无法判定 {len(unresolved_items)}）",
+            items=unres_lines,
+            follow_up=f"打开 {file_path}",
+            priority=5,
+            empty_line="  无",
+            item_unit="处盲区",
+        ),
+    ]
+
+    fitted = fit_to_budget(
+        budget=LEVEL_BUDGETS["L3"],
+        prefix_lines=_build_prefix(ctx.stale_warning, header_lines),
+        sections=sections,
+        suffix_lines=suffix_lines,
+    )
+
+    data: dict[str, Any] = {
+        "level": "L3",
+        "id": file_path,
+        "path": file_path,
+        "subsystem": sub_id,
+        "zone": zone_name,
+        "role": role,
+        "layer": layer,
+        "line_count": file_node.line_end,
+        "summary": format_summary(file_node.summary),
+        "provenance": SOURCE_DATA_NOTICE,
+        "stale_count": ctx.stale_count,
+        "stale_warning": ctx.stale_warning,
+        "symbols": symbols_data,
+        "intra_calls": intra_calls,
+        "incoming_calls": incoming_calls,
+        "outgoing_calls": outgoing_calls,
+        "blind_spots": {
+            "parse_error": parse_error,
+            "unresolved_count": len(unresolved_items),
+            "unresolved": unresolved_items,
+        },
+        "truncated": fitted.truncated,
+        "omitted": fitted.omitted_counts,
+        "follow_ups": list(fitted.follow_ups),
+        "byte_size": fitted.byte_size,
+        "budget": fitted.budget,
+    }
+    return QueryResult(
+        status="ok",
+        level="L3",
+        text=fitted.text,
+        data=data,
+        stale_warning=ctx.stale_warning,
+        truncated=fitted.truncated,
+    )
+
+
+# ---------------------------------------------------------------------------
+# L4: Function / Method / Class Card (<= 4 KiB, Section 5.3)
+# ---------------------------------------------------------------------------
+
+
+def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
+    """Render L4 Function/Method/Class Card per Section 5.3 & 5.5."""
+    conn = ctx.conn
+    config = ctx.config
+    nodes = load_all_nodes(conn)
+    parents, levels = build_parent_map(conn)
+
+    node = nodes.get(node_id)
+    if node is None or node.kind not in ("function", "method", "class", "http"):
+        raise QueryError(f"未找到函数或类节点：{node_id}")
+
+    sub_id = ancestor_at_level(node.id, 1, parents, levels) if levels.get(node.id, 0) >= 1 else "unassigned"
+    sub_node = nodes.get(sub_id)
+    zone_name = _strip_zone_prefix(sub_node.parent or "") if sub_node else ""
+    role, layer = _subsystem_role_layer(config, sub_id)
+
+    # Notes: Invariant, Why, Effects
+    note_rows = conn.execute(
+        "SELECT tag, text, line FROM notes WHERE node_id = ? ORDER BY line",
+        (node.id,),
+    ).fetchall()
+    invariants = [format_author_note(r["text"]) for r in note_rows if r["tag"] == "Invariant"]
+    whys = [format_author_note(r["text"]) for r in note_rows if r["tag"] == "Why"]
+    effects: list[str] = []
+    for r in note_rows:
+        if r["tag"] == "Effects":
+            cleaned = sanitize_source_text(r["text"])
+            if cleaned and cleaned not in effects:
+                effects.append(cleaned)
+
+    # Incoming callers (cross-subsystem first, up to 8 displayed)
+    caller_kinds = (
+        {"call", "implement", "inherit", "register", "consume", "use_type"}
+        if node.kind == "class"
+        else {"call", "register", "consume"}
+    )
+    in_rows = conn.execute(
+        "SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE dst = ?",
+        (node.id,),
+    ).fetchall()
+
+    callers_raw: list[dict[str, Any]] = []
+    for r in in_rows:
+        if r["src"] == node.id or r["kind"] not in caller_kinds:
+            continue
+        src_node = nodes.get(r["src"])
+        src_sub = ancestor_at_level(r["src"], 1, parents, levels) if r["src"] in levels else "unassigned"
+        is_cross_sub = src_sub != sub_id
+        callers_raw.append(
+            {
+                "src": r["src"],
+                "src_name": _short_symbol_label(r["src"]),
+                "src_subsystem": src_sub,
+                "cross_subsystem": is_cross_sub,
+                "kind": r["kind"],
+                "confidence": r["confidence"],
+                "path": r["path"] or (src_node.path if src_node else ""),
+                "line": int(r["line"]),
+                "via": r["via"],
+            }
+        )
+
+    callers_raw.sort(
+        key=lambda c: (
+            0 if c["cross_subsystem"] else 1,
+            _CONF_RANK.get(c["confidence"], 9),
+            _CALLER_KIND_RANK.get(c["kind"], 9),
+            c["path"],
+            c["line"],
+            c["src"],
+        )
+    )
+
+    caller_lines: list[str] = []
+    for c in callers_raw:
+        via_suffix = f" [via {c['via']}]" if c["via"] else ""
+        caller_lines.append(
+            f"  {c['path']}:{c['line']}  {c['src_name']}  {c['confidence']}{via_suffix}"
+        )
+
+    # Outgoing calls, reads/writes, and class implements/inherits
+    out_rows = conn.execute(
+        "SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE src = ? ORDER BY line, dst",
+        (node.id,),
+    ).fetchall()
+
+    callees_raw: list[dict[str, Any]] = []
+    callees_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    bases_raw: list[dict[str, Any]] = []
+    for r in out_rows:
+        if r["kind"] in ("read", "write"):
+            dst_node = nodes.get(r["dst"])
+            obj_name = dst_node.name if dst_node else r["dst"].removeprefix("object:")
+            eff_str = f"{r['kind']} {obj_name}"
+            if eff_str not in effects:
+                effects.append(eff_str)
+            continue
+        if r["kind"] in ("implement", "inherit"):
+            bases_raw.append(
+                {
+                    "dst": r["dst"],
+                    "dst_name": _short_symbol_label(r["dst"]),
+                    "kind": r["kind"],
+                    "confidence": r["confidence"],
+                }
+            )
+            continue
+        if r["kind"] in ("call", "register", "provide", "consume"):
+            key = (r["dst"], r["kind"], r["confidence"], r["via"] or "")
+            if key in callees_by_key:
+                callees_by_key[key]["count"] += 1
+                continue
+            dst_node = nodes.get(r["dst"])
+            entry = {
+                "dst": r["dst"],
+                "dst_name": _short_symbol_label(r["dst"]),
+                "dst_path": dst_node.path if dst_node else "",
+                "dst_line": dst_node.line_start if dst_node else 0,
+                "kind": r["kind"],
+                "confidence": r["confidence"],
+                "line": int(r["line"]),
+                "via": r["via"],
+                "count": 1,
+            }
+            callees_by_key[key] = entry
+            callees_raw.append(entry)
+
+    callee_lines: list[str] = []
+    for c in callees_raw:
+        cnt_suffix = f" ×{c['count']}" if c["count"] > 1 else ""
+        if c["confidence"] == "声明":
+            src_label = c["via"] or c["dst_name"]
+            callee_lines.append(f"  {src_label}   -> {c['dst']}   声明{cnt_suffix}")
+        else:
+            loc = f"{c['dst_path']}:{c['dst_line']}" if c["dst_path"] else c["dst"]
+            via_suffix = f" [via {c['via']}]" if c["via"] else ""
+            callee_lines.append(f"  {c['dst_name']}   {loc}   {c['confidence']}{via_suffix}{cnt_suffix}")
+
+    # Class methods (if class)
+    method_lines: list[str] = []
+    if node.kind == "class":
+        methods = sorted(
+            (n for n in nodes.values() if n.parent == node.id and n.kind == "method"),
+            key=lambda m: (m.line_start, m.name),
+        )
+        for m in methods:
+            method_lines.append(
+                f"  {m.name}   L{m.line_start}-{m.line_end}   {format_summary(m.summary, max_bytes=80)}"
+            )
+
+    # Outgoing unresolved calls inside this symbol + file parse_error
+    out_unres = conn.execute(
+        "SELECT called_name, line, reason FROM unresolved WHERE src = ? ORDER BY line, called_name",
+        (node.id,),
+    ).fetchall()
+    file_pe_row = (
+        conn.execute("SELECT parse_error FROM files WHERE path = ?", (node.path,)).fetchone()
+        if node.path
+        else None
+    )
+    parse_error = file_pe_row["parse_error"] if file_pe_row else None
+
+    # Blast radius (`影响面`)
+    impact = compute_impact(conn, config, node)
+
+    sig_line = sanitize_source_text(node.signature or node.name)
+    loc_line = f"{node.path}:{node.line_start}-{node.line_end}   [{role}，第 {layer} 层]"
+    pos_parts = ["系统"]
+    if zone_name:
+        pos_parts.append(zone_name)
+    pos_parts.append(sub_id)
+    if node.kind == "method" and node.parent and node.parent in nodes:
+        pos_parts.append(nodes[node.parent].name)
+
+    header_lines = [
+        sig_line,
+        loc_line,
+        f"含义    {format_summary(node.summary)}",
+        f"位置    {' > '.join(pos_parts)}",
+    ]
+    for inv in invariants:
+        header_lines.append(f"约束    {inv}")
+    for why in whys:
+        header_lines.append(f"原因    {why}")
+    if bases_raw:
+        bases_str = ", ".join(f"{b['dst_name']}({b['kind']})" for b in bases_raw)
+        header_lines.append(f"端口/基类  {bases_str}")
+
+    # Impact lines
+    internal_line = (
+        f"  只改内部  {len(impact.internal_files)} 个文件；"
+        f"相关测试 {len(impact.related_test_files)} 个文件"
+    )
+    unres_clause = (
+        f"；另有 {impact.unresolved_count} 处同名调用无法判定"
+        if impact.unresolved_count > 0
+        else ""
+    )
+    sig_impact_line = (
+        f"  改签名    {len(impact.signature_sites)} 个调用点，"
+        f"{len(impact.signature_files)} 个文件，"
+        f"{len(impact.signature_subsystems)} 个子系统{unres_clause}"
+    )
+    severity_line = f"  评级      {impact.severity}（{impact.advice}）"
+    impact_lines = ["影响面", internal_line, sig_impact_line, severity_line]
+    if impact.has_invariant:
+        impact_lines.append(f"  注意      {impact.invariant_caveat}")
+
+    suffix_lines: list[str] = []
+    if effects:
+        suffix_lines.append(f"副作用  {', '.join(effects)}")
+    if out_unres or parse_error:
+        blind_items: list[str] = []
+        if out_unres:
+            sample = ", ".join(f"L{r['line']}:{r['called_name']}({r['reason']})" for r in out_unres[:4])
+            blind_items.append(f"本函数内 {len(out_unres)} 处调用无法判定（{sample}）")
+        if parse_error:
+            blind_items.append(f"文件解析失败：{sanitize_source_text(parse_error)}")
+        suffix_lines.append(f"盲区    {'；'.join(blind_items)}")
+    suffix_lines.extend(impact_lines)
+    suffix_lines.append(
+        f"下一步  打开 {node.path}:{node.line_start}-{node.line_end} | codekeel trace {node.id} --in"
+    )
+
+    sections: list[TruncatableSection] = [
+        TruncatableSection(
+            key="callers",
+            header=f"调用方 {len(callers_raw)}",
+            items=caller_lines,
+            follow_up=f"codekeel trace {node.id} --in",
+            priority=3,
+            empty_line="  无",
+            max_items=8,
+            item_unit="个调用方",
+        ),
+        TruncatableSection(
+            key="callees",
+            header=f"调用 {len(callees_raw)}",
+            items=callee_lines,
+            follow_up=f"codekeel trace {node.id} --out",
+            priority=2,
+            empty_line="  无",
+            item_unit="个被调方",
+        ),
+    ]
+    if method_lines:
+        sections.append(
+            TruncatableSection(
+                key="methods",
+                header=f"成员 {len(method_lines)}",
+                items=method_lines,
+                follow_up=f"codekeel zoom {node.path} --level 3",
+                priority=1,
+                item_unit="个成员",
+            )
+        )
+
+    fitted = fit_to_budget(
+        budget=LEVEL_BUDGETS["L4"],
+        prefix_lines=_build_prefix(ctx.stale_warning, header_lines),
+        sections=sections,
+        suffix_lines=suffix_lines,
+    )
+
+    data: dict[str, Any] = {
+        "level": "L4",
+        "id": node.id,
+        "name": node.name,
+        "kind": node.kind,
+        "signature": sig_line,
+        "path": node.path,
+        "line_start": node.line_start,
+        "line_end": node.line_end,
+        "subsystem": sub_id,
+        "zone": zone_name,
+        "role": role,
+        "layer": layer,
+        "summary": format_summary(node.summary),
+        "invariants": invariants,
+        "whys": whys,
+        "effects": effects,
+        "bases": bases_raw,
+        "callers_total": len(callers_raw),
+        "callers": callers_raw[:8],
+        "callees_total": len(callees_raw),
+        "callees": callees_raw,
+        "impact": impact.to_dict(),
+        "blind_spots": {
+            "parse_error": parse_error,
+            "outgoing_unresolved": [
+                {"called_name": r["called_name"], "line": int(r["line"]), "reason": r["reason"]}
+                for r in out_unres
+            ],
+            "incoming_unresolved_count": impact.unresolved_count,
+        },
+        "provenance": SOURCE_DATA_NOTICE,
+        "stale_count": ctx.stale_count,
+        "stale_warning": ctx.stale_warning,
+        "truncated": fitted.truncated,
+        "omitted": fitted.omitted_counts,
+        "follow_ups": list(fitted.follow_ups),
+        "byte_size": fitted.byte_size,
+        "budget": fitted.budget,
+    }
+    return QueryResult(
+        status="ok",
+        level="L4",
+        text=fitted.text,
+        data=data,
+        stale_warning=ctx.stale_warning,
+        truncated=fitted.truncated,
+    )
