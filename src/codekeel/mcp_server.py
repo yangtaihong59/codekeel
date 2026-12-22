@@ -133,6 +133,33 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "codekeel_check",
+        "description": (
+            "Run CodeKeel deterministic architectural rules (K1-K8), planned:true pre-flight checks, "
+            "baseline filtering, lockfile diff, optional --since note staleness, and fact-only depth stats."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": "Optional git revision to detect functions whose body changed while notes stayed unchanged.",
+                },
+                "stats": {
+                    "type": "boolean",
+                    "description": "Include Section 8.3 fact-only module depth indicators.",
+                },
+                "subsystem": {
+                    "type": "string",
+                    "description": "Optional subsystem filter for depth stats.",
+                },
+                "repo": {"type": "string"},
+                "db_path": {"type": "string"},
+                "readonly_index": {"type": "boolean"},
+            },
+        },
+    },
 ]
 
 
@@ -223,6 +250,15 @@ class CodeKeelMCPServer:
                 if isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
                     return self._error_response(req_id, -32602, "'limit' must be an integer")
                 result = service.notes_todo(subsystem=subsystem, limit=limit_raw)
+            elif name == "codekeel_check":
+                since = arguments.get("since")
+                if since is not None and not isinstance(since, str):
+                    return self._error_response(req_id, -32602, "'since' must be a string")
+                subsystem = arguments.get("subsystem")
+                if subsystem is not None and not isinstance(subsystem, str):
+                    return self._error_response(req_id, -32602, "'subsystem' must be a string")
+                stats_flag = bool(arguments.get("stats", False))
+                result, _ = service.check(since=since, stats=stats_flag, subsystem=subsystem)
             else:
                 return self._error_response(req_id, -32602, f"Unknown tool: {name}")
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from codekeel.check.depth import compute_subsystem_depth
 from codekeel.config import CodeKeelConfig, load_config
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.rollup import (
@@ -842,6 +843,26 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
         f"  使用    {uses_str}",
     ]
 
+    # Section 8.3: Three verifiable module depth facts (fact-only, zero thresholds/scores)
+    depth_facts = compute_subsystem_depth(conn, ctx.repo_root, sub_id)
+    if depth_facts.external_consumers:
+        usage_preview = "; ".join(
+            f"{csub}({', '.join(syms[:3])}{'…' if len(syms) > 3 else ''})"
+            for csub, syms in list(depth_facts.external_consumers.items())[:4]
+        )
+        if len(depth_facts.external_consumers) > 4:
+            usage_preview += f" 等 {len(depth_facts.external_consumers)} 个"
+    else:
+        usage_preview = "无"
+    depth_lines = [
+        f"  接口负担  {depth_facts.public_symbol_count} 个公开符号，公开函数必填参数共 {depth_facts.required_param_total} 个",
+        (
+            f"  透传率    {depth_facts.passthrough_count}/{depth_facts.public_function_count} "
+            f"({depth_facts.passthrough_rate * 100:.1f}%)"
+        ),
+        f"  使用面    {depth_facts.external_consumer_count} 个外部子系统：{usage_preview}",
+    ]
+
     next_file = sub_files[0].path if sub_files else "<file>"
     suffix_lines = [blind_line, f"下一步  codekeel zoom {next_file} --level 3"]
 
@@ -862,6 +883,14 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
             items=conn_lines,
             follow_up=f"codekeel zoom {_strip_zone_prefix(sub_node.parent or '')} --level 1",
             priority=4,
+            item_unit="项",
+        ),
+        TruncatableSection(
+            key="depth_facts",
+            header="模块事实（接口负担 / 透传率 / 使用面）",
+            items=depth_lines,
+            follow_up=f"codekeel check --stats --subsystem {sub_id}",
+            priority=3,
             item_unit="项",
         ),
         TruncatableSection(
@@ -921,6 +950,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
             {"src": e.src, "dst": e.dst, "width": e.width, "by_kind": e.by_kind}
             for e in internal_file_edges
         ],
+        "depth_facts": depth_facts.to_dict(),
         "files": [f.path for f in sub_files],
         "blind_spots": {
             "unresolved_count": unresolved_count,

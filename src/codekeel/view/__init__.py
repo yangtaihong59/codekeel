@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from codekeel.check import run_check
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.view.cards import (
     IndexContext,
@@ -165,6 +166,30 @@ class CodeKeelQueryService:
         """List prioritized public symbols used across subsystems that lack a summary note."""
         with self._open() as ctx:
             return notes_todo_query(ctx, subsystem=subsystem, limit=limit)
+
+    def check(
+        self,
+        *,
+        since: str | None = None,
+        write_baseline: bool = False,
+        update_lock: bool = False,
+        stats: bool = False,
+        compare_split: str | None = None,
+        subsystem: str | None = None,
+    ) -> tuple[QueryResult, int]:
+        """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, and depth checks."""
+        return run_check(
+            self.repo_root,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
+            since=since,
+            write_baseline_flag=write_baseline,
+            update_lock_flag=update_lock,
+            stats=stats,
+            compare_split=compare_split,
+            subsystem=subsystem,
+        )
 
 
 __all__ = [

@@ -237,7 +237,13 @@ def test_mcp_stdio_roundtrip_matches_cli_identically(tmp_path: Path) -> None:
 
     # tools/list
     tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
-    assert tool_names == {"codekeel_orient", "codekeel_zoom", "codekeel_trace", "codekeel_notes_todo"}
+    assert tool_names == {
+        "codekeel_orient",
+        "codekeel_zoom",
+        "codekeel_trace",
+        "codekeel_notes_todo",
+        "codekeel_check",
+    }
 
     # tools/call parity with CLI
     assert responses[2]["result"]["isError"] is False

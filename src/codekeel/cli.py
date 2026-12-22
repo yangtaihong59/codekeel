@@ -23,6 +23,7 @@ from codekeel.output import OutputLimitExceededError, emit_output
 from codekeel.view import CodeKeelQueryService, QueryError
 
 EXIT_OK = 0
+EXIT_CHECK_FAILED = 1
 EXIT_ERROR = 2
 EXIT_OUTPUT_LIMIT = 3
 
@@ -175,6 +176,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--out", dest="trace_out", action="store_true", help="追踪被调方（出向）")
     p_trace.add_argument("--depth", type=int, default=2, help="追踪深度 1..3（默认 2）")
 
+    # check
+    p_check = subparsers.add_parser("check", help="运行 K1-K8 规则、待建预检、基线与公开接口指纹检查")
+    _add_common_options(p_check, is_subparser=True)
+    p_check.add_argument("--since", default=None, help="与指定 git 提交对比，提示函数体已改而备注未更新的函数")
+    p_check.add_argument(
+        "--write-baseline",
+        "--update-baseline",
+        dest="write_baseline",
+        action="store_true",
+        help="将当前 K5-K8 存量问题写入 .codekeel/baseline.json（只降不升）",
+    )
+    p_check.add_argument(
+        "--update-lock",
+        dest="update_lock",
+        action="store_true",
+        help="生成或更新 .codekeel/lock.json（按 ID 排序、每公开符号一行）",
+    )
+    p_check.add_argument("--stats", action="store_true", help="输出各子系统的 3 项模块深度事实（接口负担/透传率/使用面）")
+    p_check.add_argument(
+        "--compare-split",
+        dest="compare_split",
+        default=None,
+        help="与指定 git 提交对比拆分前后的接口负担、透传率与跨文件连接（第 8.4 节）",
+    )
+    p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split 配合筛选单个子系统")
+
     # notes
     p_notes = subparsers.add_parser("notes", help="查看缺备注优先清单与备注诊断")
     _add_common_options(p_notes, is_subparser=True)
@@ -238,6 +265,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 direction = "both"
             result = service.trace(args.node, direction=direction, depth=args.depth)
+        elif args.command == "check":
+            result, exit_code = service.check(
+                since=args.since,
+                write_baseline=bool(args.write_baseline),
+                update_lock=bool(args.update_lock),
+                stats=bool(args.stats),
+                compare_split=args.compare_split,
+                subsystem=args.subsystem,
+            )
+            if args.json:
+                emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+            else:
+                emit_output(result.text)
+            return exit_code
         elif args.command == "notes":
             if not args.todo:
                 raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")
