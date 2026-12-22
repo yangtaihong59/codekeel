@@ -20,6 +20,8 @@ from codekeel.config import (
 )
 from codekeel.mcp_server import run_mcp_server
 from codekeel.output import OutputLimitExceededError, emit_output
+from codekeel.repos import RepoLookupError, RepoRegistry, RepoSecurityError
+from codekeel.serve import run_serve
 from codekeel.view import CodeKeelQueryService, QueryError
 
 EXIT_OK = 0
@@ -215,6 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--force", action="store_true", help="覆盖已存在的 codekeel.yaml")
     p_init.add_argument("--output", default=None, help="自定义输出路径（默认 <repo>/codekeel.yaml）")
 
+    # serve
+    p_serve = subparsers.add_parser("serve", help="启动只读 HTTP 双视图服务（可折叠树 + 分层连接导图）")
+    _add_common_options(p_serve, is_subparser=True)
+    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p_serve.add_argument("--port", type=int, default=8799, help="监听端口（默认 8799）")
+    p_serve.add_argument("--repos-config", dest="repos_config", default=None, help="可选多仓库 TOML 配置文件")
+
+    # install-marglot-assets
+    p_assets = subparsers.add_parser("install-marglot-assets", help="部署前端脚本与样式到 Marglot 的 static/ 目录")
+    _add_common_options(p_assets, is_subparser=True)
+    p_assets.add_argument("--marglot-root", dest="marglot_root", required=True, help="Marglot 仓库根目录")
+
     # mcp
     p_mcp = subparsers.add_parser("mcp", help="启动 stdio JSON-RPC 2.0 MCP 服务")
     _add_common_options(p_mcp, is_subparser=True)
@@ -241,6 +255,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "init":
             return _run_init(args)
+
+        if args.command == "install-marglot-assets":
+            from codekeel.marglot_plugin import install_marglot_assets
+
+            written = install_marglot_assets(args.marglot_root)
+            payload = {"ok": True, "written": [str(p) for p in written]}
+            if args.json:
+                emit_output(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                emit_output("已部署 Marglot 前端资源：\n" + "\n".join(f"  {p}" for p in written))
+            return EXIT_OK
+
+        if args.command == "serve":
+            if args.repos_config:
+                registry = RepoRegistry.from_toml(Path(args.repos_config))
+            else:
+                repo_path = Path(args.repo).resolve()
+                raw_name = repo_path.name.lower().replace("_", "-")
+                safe_name = "".join(ch for ch in raw_name if ch.isalnum() or ch == "-").strip("-")
+                if not safe_name or not safe_name[0].isalpha():
+                    safe_name = "repo"
+                safe_name = safe_name[:40]
+                registry = RepoRegistry.from_single_dir(
+                    repo_path,
+                    name=safe_name,
+                    config_path=args.config,
+                    db_path=args.db_path,
+                    readonly=bool(args.readonly_index),
+                )
+            run_serve(registry, host=args.host, port=args.port)
+            return EXIT_OK
 
         if args.command == "mcp":
             run_mcp_server(
@@ -295,7 +340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OutputLimitExceededError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return EXIT_OUTPUT_LIMIT
-    except (QueryError, ConfigError, FileNotFoundError, OSError, ValueError) as exc:
+    except (QueryError, ConfigError, RepoSecurityError, RepoLookupError, FileNotFoundError, OSError, ValueError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return EXIT_ERROR
 

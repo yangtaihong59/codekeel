@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>龙骨 CodeKeel — 分层代码地图</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/codekeel.css">
+  <style>
+    html, body, #app {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #141416;
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script src="/codekeel-core.js"></script>
+  <script>
+    'use strict';
+    (function () {
+      const sp = new URLSearchParams(window.location.search);
+      window.CodeKeelUI.mount(document.getElementById('app'), {
+        apiBase: '/api/codekeel',
+        initialRepo: sp.get('repo') || '',
+        initialView: sp.get('view') === 'graph' ? 'graph' : 'tree',
+        initialNode: sp.get('node') || null,
+        showThemePicker: true,
+        theme: sp.get('theme') || 'obsidian-dark',
+      });
+    })();
+  </script>
+</body>
+</html>
