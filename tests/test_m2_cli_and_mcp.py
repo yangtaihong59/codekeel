@@ -269,3 +269,61 @@ def test_mcp_content_length_framing_roundtrip(tmp_path: Path) -> None:
     parsed = json.loads(resp_body.decode("utf-8"))
     assert parsed["id"] == 7
     assert parsed["result"]["structuredContent"]["name"] == "compute_score"
+
+
+def test_mcp_structured_content_is_importance_truncated_within_32kib(tmp_path: Path) -> None:
+    """MCP has no file-redirect escape hatch: the whole tool result must stay <= 32 KiB.
+
+    The text card is already level-budgeted; the structured payload (full impact sites,
+    callers, symbols) must be importance-truncated with explicit omission counts rather
+    than silently exceeding the cap (Section 5.1).
+    """
+    repo = tmp_path / "hot_repo"
+    repo.mkdir()
+    (repo / "hub.py").write_text(
+        'def hub(value: int) -> int:\n    """被大量调用的中心函数。"""\n    return value\n',
+        encoding="utf-8",
+    )
+    for i in range(40):
+        body = ["from hub import hub", ""]
+        for j in range(15):
+            body.append(f"def caller_{i:02d}_{j:02d}_with_a_long_descriptive_name(x: int) -> int:")
+            body.append("    return hub(x) + hub(x + 1)")
+        (repo / f"user_{i:02d}.py").write_text("\n".join(body) + "\n", encoding="utf-8")
+
+    # Full data is larger than 32 KiB when written to a regular file.
+    out_file = tmp_path / "full.json"
+    env = dict(os.environ)
+    src_path = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
+    with out_file.open("w", encoding="utf-8") as fh:
+        r_file = subprocess.run(
+            [sys.executable, "-m", "codekeel.cli", "trace", "hub", "--in", "--depth", "1", "--json", "--repo", str(repo)],
+            stdout=fh, stderr=subprocess.PIPE, text=True, env=env, check=False,
+        )
+    assert r_file.returncode == 0, r_file.stderr
+    full = json.loads(out_file.read_text(encoding="utf-8"))
+    assert len(full["in_hops"]) == 1200  # 600 callers x 2 call sites
+    assert len(out_file.read_bytes()) > 32 * 1024
+
+    req = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "codekeel_trace", "arguments": {"node": "hub", "direction": "in", "depth": 1}},
+    }
+    in_buf = io.BytesIO((json.dumps(req) + "\n").encode("utf-8"))
+    out_buf = io.BytesIO()
+    run_mcp_server(repo_root=repo, in_stream=in_buf, out_stream=out_buf)
+    raw = out_buf.getvalue()
+    assert len(raw) <= 32 * 1024
+    resp = json.loads(raw.decode("utf-8"))
+    result = resp["result"]
+    assert result["isError"] is False
+    structured = result["structuredContent"]
+    assert structured["truncated"] is True
+    assert structured["json_omitted"]["in_hops"] > 0
+    assert len(structured["in_hops"]) + structured["json_omitted"]["in_hops"] == 1200
+    assert "json_follow_up" in structured
+    # Kept hops are the importance-ordered head of the full list.
+    assert structured["in_hops"] == full["in_hops"][: len(structured["in_hops"])]

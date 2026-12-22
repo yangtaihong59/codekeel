@@ -9,7 +9,13 @@ from typing import Any, BinaryIO
 
 from codekeel import __version__
 from codekeel.config import ConfigError
-from codekeel.output import OUTPUT_LIMIT, OutputLimitExceededError, enforce_global_limit
+from codekeel.output import (
+    OUTPUT_LIMIT,
+    OutputLimitExceededError,
+    enforce_global_limit,
+    fit_json_to_budget,
+    utf8_len,
+)
 from codekeel.view import CodeKeelQueryService, QueryError
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -186,16 +192,25 @@ class CodeKeelMCPServer:
             else:
                 return self._error_response(req_id, -32602, f"Unknown tool: {name}")
 
-            # Enforce global 32 KiB cap (MCP is never redirected to a regular file).
+            # Enforce global 32 KiB cap on the WHOLE tool result (text + structuredContent);
+            # MCP is never redirected to a regular file (Section 5.1).
             enforce_global_limit(result.text, limit=OUTPUT_LIMIT, allow_file_bypass=False)
-            return self._ok_response(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": result.text}],
-                    "structuredContent": result.data,
-                    "isError": False,
-                },
+            text_cost = utf8_len(json.dumps(result.text, ensure_ascii=False))
+            structured = fit_json_to_budget(
+                result.data,
+                max(1024, OUTPUT_LIMIT - text_cost - 512),
+                serializer=lambda d: json.dumps(d, ensure_ascii=False),
+                follow_up="使用 CLI `codekeel --json ... > file.json` 获取完整数据",
             )
+            payload = {
+                "content": [{"type": "text", "text": result.text}],
+                "structuredContent": structured,
+                "isError": False,
+            }
+            enforce_global_limit(
+                json.dumps(payload, ensure_ascii=False), limit=OUTPUT_LIMIT, allow_file_bypass=False
+            )
+            return self._ok_response(req_id, payload)
         except (QueryError, ConfigError, OutputLimitExceededError, FileNotFoundError, OSError, ValueError) as exc:
             return self._ok_response(
                 req_id,

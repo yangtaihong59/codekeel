@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TextIO
+from typing import Any, TextIO
 
 # Per-level UTF-8 byte caps (Section 2 & 5.1)
 LEVEL_BUDGETS: dict[str, int] = {
@@ -205,6 +207,72 @@ def fit_to_budget(
         omitted_counts=omitted_counts,
         follow_ups=tuple(follow_ups),
     )
+
+
+def _json_cli(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _json_compact(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _iter_lists(node: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], list[Any]]]:
+    found: list[tuple[tuple[str, ...], list[Any]]] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "json_omitted":
+                continue
+            found.extend(_iter_lists(value, (*path, str(key))))
+    elif isinstance(node, list):
+        if node:
+            found.append((path, node))
+        for idx, value in enumerate(node):
+            found.extend(_iter_lists(value, (*path, str(idx))))
+    return found
+
+
+def fit_json_to_budget(
+    data: dict[str, Any],
+    budget: int,
+    *,
+    serializer: Callable[[Any], str] = _json_cli,
+    follow_up: str = "将 --json 输出重定向到普通文件可获得完整数据",
+) -> dict[str, Any]:
+    """Return a copy of `data` whose serialization fits `budget` UTF-8 bytes.
+
+    Lists are already importance-ordered by the views, so the tail of the list holding
+    the most bytes is dropped first. Every cut is recorded in `json_omitted` as
+    `{dotted.path: omitted_count}` together with a follow-up hint, so a truncated JSON
+    payload never looks complete (Section 5.1).
+    """
+    if utf8_len(serializer(data)) <= budget:
+        return data
+    out = copy.deepcopy(data)
+    omitted: dict[str, int] = {}
+    out["json_omitted"] = omitted
+    out["json_follow_up"] = follow_up
+    out["truncated"] = True
+    for _ in range(10_000):
+        if utf8_len(serializer(out)) <= budget:
+            return out
+        lists = _iter_lists(out)
+        if not lists:
+            break
+        path, victim = max(lists, key=lambda item: (utf8_len(serializer(item[1])), -len(item[0])))
+        keep = len(victim) // 2 if len(victim) > 8 else len(victim) - 1
+        dotted = ".".join(path) or "$"
+        omitted[dotted] = omitted.get(dotted, 0) + (len(victim) - keep)
+        del victim[keep:]
+    # Last resort: keep only scalar top-level fields plus omission metadata.
+    minimal: dict[str, Any] = {
+        k: v for k, v in out.items() if isinstance(v, (str, int, float, bool)) or v is None
+    }
+    minimal = {k: (truncate_utf8(v, 512) if isinstance(v, str) else v) for k, v in minimal.items()}
+    minimal["json_omitted"] = {**omitted, "$nested": -1}
+    minimal["json_follow_up"] = follow_up
+    minimal["truncated"] = True
+    return minimal
 
 
 def is_regular_file_stream(stream: TextIO | None = None) -> bool:
