@@ -703,13 +703,13 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
     )
     sub_file_set = {f.path for f in sub_files}
 
-    # Public top-level exports inside this subsystem (functions, classes, and constants)
+    # Public top-level exports inside this subsystem (functions, classes, types, ports, and constants)
     public_symbols = [
         n
         for n in nodes.values()
         if n.level == 3
         and n.is_public == 1
-        and n.kind in ("function", "class", "const")
+        and n.kind in ("function", "class", "type", "port", "const")
         and n.path in sub_file_set
     ]
 
@@ -966,7 +966,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
         (
             n
             for n in nodes.values()
-            if n.path == file_path and n.kind in ("function", "class", "method", "const")
+            if n.path == file_path and n.kind in ("function", "class", "type", "port", "method", "const")
         ),
         key=lambda n: (-n.is_public, n.level, n.line_start, n.id),
     )
@@ -1250,7 +1250,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     parents, levels = build_parent_map(conn)
 
     node = nodes.get(node_id)
-    if node is None or node.kind not in ("function", "method", "class", "const", "http"):
+    if node is None or node.kind not in ("function", "method", "class", "type", "port", "const", "http"):
         raise QueryError(f"未找到函数或类节点：{node_id}")
 
     sub_id = ancestor_at_level(node.id, 1, parents, levels) if levels.get(node.id, 0) >= 1 else "unassigned"
@@ -1280,10 +1280,12 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
                 effects.append(cleaned)
 
     # Incoming callers (cross-subsystem first, up to 8 displayed)
-    if node.kind == "class":
+    if node.kind in ("class", "type", "port"):
         caller_kinds = {"call", "implement", "inherit", "register", "consume", "use_type"}
     elif node.kind == "const":
         caller_kinds = {"read", "import", "reexport"}
+    elif node.kind == "http":
+        caller_kinds = {"provide", "consume"}
     else:
         caller_kinds = {"call", "register", "consume"}
     in_rows = conn.execute(
@@ -1337,7 +1339,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     caller_lines: list[str] = []
     for c in callers_raw:
         via_suffix = f" [via {c['via']}]" if c["via"] else ""
-        kind_suffix = f" ({c['kind']})" if c["kind"] in ("import", "reexport") else ""
+        kind_suffix = f" ({c['kind']})" if c["kind"] in ("import", "reexport", "provide", "consume") else ""
         caller_lines.append(
             f"  {c['path']}:{c['line']}  {c['src_name']}  {c['confidence']}{kind_suffix}{via_suffix}"
         )
@@ -1400,9 +1402,9 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             via_suffix = f" [via {c['via']}]" if c["via"] else ""
             callee_lines.append(f"  {c['dst_name']}   {loc}   {c['confidence']}{via_suffix}{cnt_suffix}")
 
-    # Class methods (if class)
+    # Class / Port methods
     method_lines: list[str] = []
-    if node.kind == "class":
+    if node.kind in ("class", "port"):
         methods = sorted(
             (n for n in nodes.values() if n.parent == node.id and n.kind == "method"),
             key=lambda m: (m.line_start, m.name),

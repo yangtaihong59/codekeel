@@ -106,6 +106,8 @@ class CodeKeelConfig:
     objects: dict[str, ObjectConfig] = field(default_factory=dict)
     subsystems: dict[str, SubsystemConfig] = field(default_factory=dict)
     flows: dict[str, FlowConfig] = field(default_factory=dict)
+    http_clients: tuple[str, ...] = ()
+    openapi: str | None = None
     auto_partitioned: bool = False
     config_sha: str = ""
     config_path: str | None = None
@@ -269,6 +271,10 @@ def parse_config_dict(
         steps = _as_str_tuple(spec.get("steps"), f"flows.{fid}.steps")
         flows[fid] = FlowConfig(id=fid, title=title, steps=steps)
 
+    http_clients = _as_str_tuple(data.get("http_clients"), "http_clients")
+    openapi_raw = data.get("openapi")
+    openapi = normalize_rel_path(str(openapi_raw)) if openapi_raw else None
+
     return CodeKeelConfig(
         schema=SCHEMA_V2,
         thesis=thesis,
@@ -277,14 +283,24 @@ def parse_config_dict(
         objects=objects,
         subsystems=subsystems,
         flows=flows,
+        http_clients=http_clients,
+        openapi=openapi,
         auto_partitioned=False,
         config_sha=config_sha,
         config_path=config_path,
     )
 
 
-def discover_python_files(repo_root: Path) -> list[str]:
-    """Return sorted repo-relative POSIX paths for all non-ignored .py files."""
+TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".mts", ".cts")
+
+
+def is_typescript_path(rel_path: str) -> bool:
+    """Return True if `rel_path` has a supported TypeScript extension."""
+    return rel_path.endswith(TS_EXTENSIONS)
+
+
+def discover_source_files(repo_root: Path, *, include_typescript: bool = True) -> list[str]:
+    """Return sorted repo-relative POSIX paths for all non-ignored Python (and optional TS) files."""
     root = repo_root.resolve()
     results: list[str] = []
 
@@ -299,14 +315,21 @@ def discover_python_files(repo_root: Path) -> list[str]:
                 if root not in resolved.parents and resolved != root:
                     continue
             if entry.is_dir():
-                if name in IGNORED_DIRS or name.endswith(".egg-info"):
+                if name in IGNORED_DIRS or name.endswith(".egg-info") or (entry / "pyvenv.cfg").is_file():
                     continue
                 _walk(entry)
-            elif entry.is_file() and name.endswith(".py"):
+            elif entry.is_file() and (
+                name.endswith(".py") or (include_typescript and name.endswith(TS_EXTENSIONS))
+            ):
                 results.append(entry.relative_to(root).as_posix())
 
     _walk(root)
     return results
+
+
+def discover_python_files(repo_root: Path) -> list[str]:
+    """Return sorted repo-relative POSIX paths for all non-ignored .py files."""
+    return discover_source_files(repo_root, include_typescript=False)
 
 
 def auto_partition_config(
@@ -314,7 +337,7 @@ def auto_partition_config(
     rel_paths: Sequence[str] | None = None,
 ) -> CodeKeelConfig:
     """Derive L0 zones and L1 subsystems from the directory tree when codekeel.yaml is absent."""
-    paths = [normalize_rel_path(p) for p in (rel_paths if rel_paths is not None else discover_python_files(repo_root))]
+    paths = [normalize_rel_path(p) for p in (rel_paths if rel_paths is not None else discover_source_files(repo_root))]
     paths = sorted(p for p in paths if p)
 
     # Detect single root package under `src/<pkg>/...` that itself has subdirectories.
@@ -331,11 +354,23 @@ def auto_partition_config(
     single_src_pkg = next(iter(src_pkgs)) if len(src_pkgs) == 1 and src_pkg_has_subdir.get(next(iter(src_pkgs)), False) else None
 
     # Detect nested `<container>/src/<pkg>/...` packages that have subdirectories (monorepo layouts).
+    # Distinguish single-package Python wrappers (`backend/src/afsim_mcp/...`) from multi-area
+    # source trees (`frontend/src/{domain,spatial,ui}/...`).
+    nested_src_pkgs: dict[str, set[str]] = {}
     nested_src_has_subdir: dict[tuple[str, str], bool] = {}
     for rel in paths:
         parts = rel.split("/")
+        if len(parts) >= 4 and parts[1] == "src":
+            nested_src_pkgs.setdefault(parts[0], set()).add(parts[2])
         if len(parts) >= 5 and parts[1] == "src":
             nested_src_has_subdir[(parts[0], parts[2])] = True
+
+    single_nested_pkg: dict[str, str] = {}
+    for container, pkgs in nested_src_pkgs.items():
+        if len(pkgs) == 1:
+            only_pkg = next(iter(pkgs))
+            if nested_src_has_subdir.get((container, only_pkg), False):
+                single_nested_pkg[container] = only_pkg
 
     # Map subsystem_id -> (zone, set of matching paths)
     sub_buckets: dict[str, tuple[str, set[str]]] = {}
@@ -373,7 +408,7 @@ def auto_partition_config(
                     zone = rest[0]
                     sub_id = f"{rest[0]}.{rest[1]}"
                     match_path = "/".join(dir_parts[:3])
-        elif len(dir_parts) >= 3 and dir_parts[1] == "src" and nested_src_has_subdir.get((dir_parts[0], dir_parts[2]), False):
+        elif len(dir_parts) >= 3 and dir_parts[1] == "src" and single_nested_pkg.get(dir_parts[0]) == dir_parts[2]:
             pkg = dir_parts[2]
             rest = dir_parts[3:]
             if not rest:
@@ -388,6 +423,17 @@ def auto_partition_config(
                 zone = rest[0]
                 sub_id = f"{rest[0]}.{rest[1]}"
                 match_path = "/".join(dir_parts[:5])
+        elif len(dir_parts) >= 2 and dir_parts[1] == "src":
+            container = dir_parts[0]
+            rest = dir_parts[2:]
+            if not rest:
+                zone = container
+                sub_id = container
+                match_path = "/".join(dir_parts[:2])
+            else:
+                zone = container
+                sub_id = f"{container}.{rest[0]}"
+                match_path = "/".join(dir_parts[:3])
         elif len(dir_parts) >= 2 and dir_parts[1] in {"tests", "test"}:
             zone = dir_parts[1]
             if len(dir_parts) == 2:

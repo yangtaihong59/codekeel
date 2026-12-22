@@ -1,4 +1,4 @@
-"""Command-line interface for CodeKeel (龙骨): orient, zoom, trace, init, mcp."""
+"""Command-line interface for CodeKeel (龙骨): orient, zoom, trace, notes, init, mcp."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from codekeel.config import (
     SCHEMA_V2,
     ConfigError,
     auto_partition_config,
-    discover_python_files,
+    discover_source_files,
     parse_config_dict,
 )
 from codekeel.mcp_server import run_mcp_server
@@ -29,7 +29,7 @@ EXIT_OUTPUT_LIMIT = 3
 
 def _build_starter_yaml_dict(repo_root: Path) -> dict[str, Any]:
     """Generate a clean starter codekeel.v2 mapping inferred from the repository layout."""
-    rel_paths = discover_python_files(repo_root)
+    rel_paths = discover_source_files(repo_root, include_typescript=True)
     auto_cfg = auto_partition_config(repo_root, rel_paths)
 
     subsystems_dict: dict[str, dict[str, Any]] = {}
@@ -175,6 +175,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--out", dest="trace_out", action="store_true", help="追踪被调方（出向）")
     p_trace.add_argument("--depth", type=int, default=2, help="追踪深度 1..3（默认 2）")
 
+    # notes
+    p_notes = subparsers.add_parser("notes", help="查看缺备注优先清单与备注诊断")
+    _add_common_options(p_notes, is_subparser=True)
+    p_notes.add_argument("--todo", action="store_true", help="按跨子系统调用方数量列出待补备注的公开符号")
+    p_notes.add_argument("--subsystem", default=None, help="仅筛选指定子系统")
+    p_notes.add_argument("--limit", type=int, default=20, help="最多显示条目数（默认 20）")
+
     # init
     p_init = subparsers.add_parser("init", help="根据目录结构生成待人工审定的 codekeel.yaml")
     _add_common_options(p_init, is_subparser=True)
@@ -231,6 +238,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 direction = "both"
             result = service.trace(args.node, direction=direction, depth=args.depth)
+        elif args.command == "notes":
+            if not args.todo:
+                raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")
+            result = service.notes_todo(subsystem=args.subsystem, limit=args.limit)
         else:
             raise QueryError(f"未知命令：{args.command}")
 

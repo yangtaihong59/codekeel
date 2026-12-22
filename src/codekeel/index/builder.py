@@ -1,18 +1,44 @@
-"""Incremental SQLite index builder and staleness checker (Section 3.5)."""
+"""Incremental SQLite index builder and staleness checker (Section 3.5 & Section 8.2)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import sqlite3
+import sys
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from codekeel.config import CodeKeelConfig, discover_python_files, load_config
+from codekeel.config import (
+    CodeKeelConfig,
+    discover_source_files,
+    is_typescript_path,
+    load_config,
+)
+from codekeel.extract.http import resolve_http_interfaces
 from codekeel.extract.python import FACTS_VERSION, FileFacts, extract_python_file
-from codekeel.index.schema import SCHEMA_VERSION, default_db_path, open_index_db
+from codekeel.extract.typescript import (
+    HAS_TREE_SITTER,
+    TS_FACTS_VERSION,
+    TSFileFacts,
+    extract_typescript_file,
+)
+from codekeel.index.schema import (
+    SCHEMA_VERSION,
+    EdgeRecord,
+    FileRecord,
+    NodeRecord,
+    NoteRecord,
+    UnresolvedRecord,
+    default_db_path,
+    open_index_db,
+)
 from codekeel.resolve.python import resolve_python_repo
+from codekeel.resolve.typescript import resolve_typescript_repo
+
+COMBINED_FACTS_VERSION = f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}"
 
 
 @dataclass(frozen=True)
@@ -51,6 +77,16 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _safe_utf8(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+
+
 class IndexBuilder:
     """Builds and incrementally updates .codekeel/cache/index.db for a repository.
 
@@ -65,14 +101,16 @@ class IndexBuilder:
         db_path: str | Path | None = None,
         *,
         extractor: Callable[[Path, str, str], FileFacts] | None = None,
+        ts_extractor: Callable[[Path, str, str], TSFileFacts] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.config_path = Path(config_path) if config_path is not None else None
         self.db_path = Path(db_path).resolve() if db_path is not None else default_db_path(self.repo_root)
         self._extractor = extractor
+        self._ts_extractor = ts_extractor
 
     def _scan_files(self) -> dict[str, str]:
-        rel_paths = discover_python_files(self.repo_root)
+        rel_paths = discover_source_files(self.repo_root, include_typescript=True)
         return {rel: _sha256_file(self.repo_root / rel) for rel in rel_paths}
 
     def _load_config(self, rel_paths: list[str]) -> CodeKeelConfig:
@@ -122,40 +160,116 @@ class IndexBuilder:
         )
 
     def build(self, *, force: bool = False) -> BuildResult:
-        """Incrementally extract changed files, run full-repo resolution, and commit atomically."""
+        """Incrementally extract changed Python/TS files, resolve cross-language graph, and commit."""
         current_hashes = self._scan_files()
         rel_paths = list(current_hashes)
         cfg = self._load_config(rel_paths)
-        parse_fn = self._extractor if self._extractor is not None else extract_python_file
+        py_parse_fn = self._extractor if self._extractor is not None else extract_python_file
+        ts_parse_fn = self._ts_extractor if self._ts_extractor is not None else extract_typescript_file
+
+        has_ts_files = any(is_typescript_path(p) for p in current_hashes)
+        if has_ts_files and not HAS_TREE_SITTER and self._ts_extractor is None:
+            msg = (
+                "CodeKeel warning: TypeScript files detected, but optional dependency "
+                "'tree-sitter' / 'tree-sitter-typescript' is not installed "
+                "(install with `pip install 'codekeel[ts]'`). TypeScript files will be recorded "
+                "with parse_error rather than silently skipped."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            sys.stderr.write(msg + "\n")
 
         conn = open_index_db(self.db_path, create=True)
         try:
             cached_facts: dict[str, tuple[str, str]] = {}
             version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
             # Facts cached by an older extractor are stale even when the file SHA is unchanged.
-            force = force or version_row is None or version_row[0] != FACTS_VERSION
+            force = force or version_row is None or version_row[0] != COMBINED_FACTS_VERSION
             if not force:
                 for row in conn.execute("SELECT path, sha, facts_json FROM file_facts").fetchall():
                     cached_facts[row["path"]] = (row["sha"], row["facts_json"])
 
-            facts_by_path: dict[str, FileFacts] = {}
+            py_facts_by_path: dict[str, FileFacts] = {}
+            ts_facts_by_path: dict[str, TSFileFacts] = {}
             updated_facts_json: dict[str, tuple[str, str]] = {}
             files_parsed = 0
             files_cached = 0
 
             for rel_path, sha in current_hashes.items():
+                is_ts = is_typescript_path(rel_path)
                 cached = cached_facts.get(rel_path)
                 if not force and cached is not None and cached[0] == sha:
-                    facts_by_path[rel_path] = FileFacts.from_dict(json.loads(cached[1]))
+                    raw_obj = json.loads(cached[1])
+                    if is_ts:
+                        payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
+                        ts_facts_by_path[rel_path] = TSFileFacts.from_dict(payload)
+                    else:
+                        payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
+                        py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
                     files_cached += 1
                 else:
-                    facts = parse_fn(self.repo_root / rel_path, rel_path, sha)
-                    facts_by_path[rel_path] = facts
-                    updated_facts_json[rel_path] = (sha, json.dumps(facts.to_dict(), ensure_ascii=False))
+                    if is_ts:
+                        tf = ts_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                        ts_facts_by_path[rel_path] = tf
+                        updated_facts_json[rel_path] = (
+                            sha,
+                            json.dumps({"lang": "typescript", "facts": tf.to_dict()}, ensure_ascii=True),
+                        )
+                    else:
+                        pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                        py_facts_by_path[rel_path] = pf
+                        updated_facts_json[rel_path] = (
+                            sha,
+                            json.dumps({"lang": "python", "facts": pf.to_dict()}, ensure_ascii=True),
+                        )
                     files_parsed += 1
 
             deleted_paths = sorted(p for p in cached_facts if p not in current_hashes)
-            resolved = resolve_python_repo(facts_by_path, cfg)
+
+            # 1. Resolve Python (also emits L0 zones, L1 subsystems, L2 objects for the whole config)
+            py_resolved = resolve_python_repo(py_facts_by_path, cfg)
+
+            # 2. Resolve TypeScript if present
+            merged_nodes_by_id: dict[str, NodeRecord] = {n.id: n for n in py_resolved.nodes}
+            merged_edges: list[EdgeRecord] = list(py_resolved.edges)
+            merged_unresolved: list[UnresolvedRecord] = list(py_resolved.unresolved)
+            merged_notes: list[NoteRecord] = list(py_resolved.notes)
+            merged_files: list[FileRecord] = list(py_resolved.files)
+            all_parsed_docs = dict(py_resolved.parsed_docs)
+
+            ts_nodes_by_id: dict[str, NodeRecord] = {}
+            if ts_facts_by_path:
+                ts_resolved = resolve_typescript_repo(self.repo_root, ts_facts_by_path, cfg)
+                for n in ts_resolved.nodes:
+                    if n.id not in merged_nodes_by_id:
+                        merged_nodes_by_id[n.id] = n
+                    ts_nodes_by_id[n.id] = n
+                merged_edges.extend(ts_resolved.edges)
+                merged_unresolved.extend(ts_resolved.unresolved)
+                merged_notes.extend(ts_resolved.notes)
+                merged_files.extend(ts_resolved.files)
+                all_parsed_docs.update(ts_resolved.parsed_docs)
+
+            # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
+            py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
+            http_resolved = resolve_http_interfaces(
+                self.repo_root,
+                cfg,
+                sorted(py_facts_by_path),
+                py_nodes_by_id,
+                py_resolved.edges,
+                ts_facts_by_path,
+                ts_nodes_by_id,
+                all_parsed_docs,
+            )
+            for n in http_resolved.nodes:
+                if n.id not in merged_nodes_by_id:
+                    merged_nodes_by_id[n.id] = n
+            merged_edges.extend(http_resolved.edges)
+            merged_unresolved.extend(http_resolved.unresolved)
+            merged_notes.extend(http_resolved.notes)
+
+            final_nodes = list(merged_nodes_by_id.values())
+            merged_files.sort(key=lambda f: f.path)
 
             with conn:
                 if deleted_paths:
@@ -195,59 +309,59 @@ class IndexBuilder:
                             n.path,
                             n.line_start,
                             n.line_end,
-                            n.name,
-                            n.signature,
+                            _safe_utf8(n.name),
+                            _safe_utf8(n.signature),
                             n.is_public,
                             n.is_planned,
-                            n.summary,
+                            _safe_utf8(n.summary),
                             n.summary_source,
                         )
-                        for n in resolved.nodes
+                        for n in final_nodes
                     ],
                 )
                 conn.executemany(
                     "INSERT INTO edges(src, dst, kind, confidence, path, line, via) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     [
-                        (e.src, e.dst, e.kind, e.confidence, e.path, e.line, e.via)
-                        for e in resolved.edges
+                        (e.src, e.dst, e.kind, e.confidence, e.path, e.line, _safe_utf8(e.via))
+                        for e in merged_edges
                     ],
                 )
                 conn.executemany(
                     "INSERT INTO unresolved(src, called_name, path, line, reason, candidates) VALUES (?, ?, ?, ?, ?, ?)",
                     [
-                        (u.src, u.called_name, u.path, u.line, u.reason, u.candidates)
-                        for u in resolved.unresolved
+                        (u.src, _safe_utf8(u.called_name), u.path, u.line, u.reason, _safe_utf8(u.candidates))
+                        for u in merged_unresolved
                     ],
                 )
                 conn.executemany(
                     "INSERT INTO notes(node_id, tag, text, line) VALUES (?, ?, ?, ?)",
-                    [(nt.node_id, nt.tag, nt.text, nt.line) for nt in resolved.notes],
+                    [(nt.node_id, nt.tag, _safe_utf8(nt.text), nt.line) for nt in merged_notes],
                 )
                 conn.executemany(
                     "INSERT INTO files(path, sha, parse_error) VALUES (?, ?, ?)",
-                    [(f.path, f.sha, f.parse_error) for f in resolved.files],
+                    [(f.path, f.sha, _safe_utf8(f.parse_error)) for f in merged_files],
                 )
                 conn.executemany(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     [
                         ("schema_version", SCHEMA_VERSION),
-                        ("facts_version", FACTS_VERSION),
+                        ("facts_version", COMBINED_FACTS_VERSION),
                         ("config_sha", cfg.config_sha),
                         ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
                     ],
                 )
 
-            parse_errors = sum(1 for f in resolved.files if f.parse_error is not None)
+            parse_errors = sum(1 for f in merged_files if f.parse_error is not None)
             return BuildResult(
                 files_total=len(current_hashes),
                 files_parsed=files_parsed,
                 files_cached=files_cached,
                 files_deleted=len(deleted_paths),
                 parse_errors=parse_errors,
-                nodes_count=len(resolved.nodes),
-                edges_count=len(resolved.edges),
-                unresolved_count=len(resolved.unresolved),
-                notes_count=len(resolved.notes),
+                nodes_count=len(final_nodes),
+                edges_count=len(merged_edges),
+                unresolved_count=len(merged_unresolved),
+                notes_count=len(merged_notes),
                 auto_partitioned=cfg.auto_partitioned,
                 db_path=self.db_path,
             )

@@ -107,6 +107,32 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["node"],
         },
     },
+    {
+        "name": "codekeel_notes_todo",
+        "description": (
+            "List public functions, methods, and classes used by other subsystems that lack a "
+            "docstring/TSDoc summary, ranked descending by cross-subsystem callers. Never auto-generates summaries."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subsystem": {
+                    "type": "string",
+                    "description": "Optional subsystem ID filter.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 20,
+                    "description": "Maximum number of backlog entries to return.",
+                },
+                "repo": {"type": "string"},
+                "db_path": {"type": "string"},
+                "readonly_index": {"type": "boolean"},
+            },
+        },
+    },
 ]
 
 
@@ -189,6 +215,14 @@ class CodeKeelMCPServer:
                 if isinstance(depth_raw, bool) or not isinstance(depth_raw, int):
                     return self._error_response(req_id, -32602, "'depth' must be an integer 1..3")
                 result = service.trace(node, direction=direction, depth=depth_raw)
+            elif name == "codekeel_notes_todo":
+                subsystem = arguments.get("subsystem")
+                if subsystem is not None and not isinstance(subsystem, str):
+                    return self._error_response(req_id, -32602, "'subsystem' must be a string")
+                limit_raw = arguments.get("limit", 20)
+                if isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
+                    return self._error_response(req_id, -32602, "'limit' must be an integer")
+                result = service.notes_todo(subsystem=subsystem, limit=limit_raw)
             else:
                 return self._error_response(req_id, -32602, f"Unknown tool: {name}")
 

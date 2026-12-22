@@ -69,10 +69,15 @@ _HANDLER_KWARGS: frozenset[str] = frozenset(
 )
 _UPPER_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
 _REG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:{}-]{2,80}$")
-_WRITE_SQL_RE = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.IGNORECASE)
-_READ_SQL_RE = re.compile(r"\bSELECT\b", re.IGNORECASE)
+_WRITE_SQL_RE = re.compile(
+    r"\b(?:INSERT\s+INTO|UPDATE\s+[A-Za-z0-9_.\"`\[\]]+\s+SET|DELETE\s+FROM|REPLACE\s+INTO|"
+    r"CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)|"
+    r"DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)|ALTER\s+TABLE)\b",
+    re.IGNORECASE,
+)
+_READ_SQL_RE = re.compile(r"\bSELECT\b.+\bFROM\b", re.IGNORECASE | re.DOTALL)
 # Bump whenever FileFacts content changes so cached per-file facts are re-extracted.
-FACTS_VERSION = "4"
+FACTS_VERSION = "6"
 
 
 @dataclass(frozen=True)
@@ -124,6 +129,7 @@ class SymbolFact:
     callable_attrs: tuple[str, ...] = ()
     var_bindings: tuple[VarBindingFact, ...] = ()
     local_names: tuple[str, ...] = ()
+    detected_effects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -241,6 +247,7 @@ class FileFacts:
                 callable_attrs=tuple(s["callable_attrs"]),
                 var_bindings=tuple(VarBindingFact(**vb) for vb in s["var_bindings"]),
                 local_names=tuple(s.get("local_names", ())),
+                detected_effects=tuple(s.get("detected_effects", ())),
             )
             for s in data.get("symbols", ())
         )
@@ -719,35 +726,59 @@ class _ModuleExtractor:
                 scope_has_write=scope_has_write,
             )
 
-    def _detect_scope_write(self, stmts: list[ast.stmt]) -> bool:
-        for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    def _detect_scope_effects(self, stmts: list[ast.stmt]) -> tuple[str, ...]:
+        """Detect static side-effect actions in a function/method body (without descending into nested defs)."""
+        effects: set[str] = set()
+        stack: list[ast.AST] = list(stmts)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
-            for node in ast.walk(stmt):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if _WRITE_SQL_RE.search(node.value):
-                        return True
-                elif isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Attribute) and node.func.attr in {
-                        "write_text",
-                        "write_bytes",
-                        "commit",
-                    }:
-                        return True
-                    if isinstance(node.func, ast.Name) and node.func.id == "open":
-                        mode_arg = node.args[1] if len(node.args) >= 2 else None
-                        if mode_arg is None:
-                            for kw in node.keywords:
-                                if kw.arg == "mode":
-                                    mode_arg = kw.value
-                                    break
-                        if (
-                            isinstance(mode_arg, ast.Constant)
-                            and isinstance(mode_arg.value, str)
-                            and any(ch in mode_arg.value for ch in ("w", "a", "x", "+"))
-                        ):
-                            return True
-        return False
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if _WRITE_SQL_RE.search(node.value):
+                    effects.add("write")
+            elif isinstance(node, ast.Call):
+                dotted = _dotted_name(node.func) or ""
+                if isinstance(node.func, ast.Attribute):
+                    leaf = node.func.attr
+                elif isinstance(node.func, ast.Name):
+                    leaf = node.func.id
+                else:
+                    leaf = ""
+                recv_lower = dotted.rsplit(".", 1)[0].lower() if "." in dotted else ""
+                if leaf in {"write_text", "write_bytes"}:
+                    effects.add("file")
+                elif leaf == "commit":
+                    effects.add("write")
+                elif dotted == "open":
+                    mode_arg = node.args[1] if len(node.args) >= 2 else None
+                    if mode_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "mode":
+                                mode_arg = kw.value
+                                break
+                    if (
+                        isinstance(mode_arg, ast.Constant)
+                        and isinstance(mode_arg.value, str)
+                        and any(ch in mode_arg.value for ch in ("w", "a", "x", "+"))
+                    ):
+                        effects.add("file")
+                elif (
+                    (recv_lower == "subprocess" and leaf in {"run", "Popen", "call", "check_call", "check_output"})
+                    or dotted in {"os.system", "os.popen"}
+                    or leaf in {"create_subprocess_exec", "create_subprocess_shell"}
+                ):
+                    effects.add("process")
+                elif leaf in {"post", "put", "delete", "patch"} and any(
+                    tok in recv_lower for tok in ("http", "requests", "httpx", "client", "session", "aiohttp")
+                ):
+                    effects.add("http")
+            stack.extend(ast.iter_child_nodes(node))
+        return tuple(sorted(effects))
+
+    def _detect_scope_write(self, stmts: list[ast.stmt]) -> bool:
+        effs = self._detect_scope_effects(stmts)
+        return "write" in effs or "file" in effs
 
     def _visit_stmt(
         self,
@@ -1335,6 +1366,7 @@ class _ModuleExtractor:
         )
 
         local_names, unknown_sites = _scan_local_bindings(node)
+        detected_effects = self._detect_scope_effects(node.body)
         self.symbols[slot_index] = SymbolFact(
             qualname=qualname,
             parent_qualname=scope_qualname,
@@ -1353,6 +1385,7 @@ class _ModuleExtractor:
             doc_line=doc_line,
             var_bindings=tuple(var_bindings) + tuple(unknown_sites),
             local_names=tuple(sorted(local_names)),
+            detected_effects=detected_effects,
         )
 
     def _record_module_const(
@@ -1879,6 +1912,7 @@ def _merge_duplicate_symbols(symbols: list[SymbolFact]) -> tuple[SymbolFact, ...
             callable_attrs=tuple(sorted(set(prev.callable_attrs) | set(sym.callable_attrs))),
             var_bindings=prev.var_bindings + sym.var_bindings,
             local_names=tuple(sorted(set(prev.local_names) | set(sym.local_names))),
+            detected_effects=tuple(sorted(set(prev.detected_effects) | set(sym.detected_effects))),
         )
     return tuple(merged.values())
 

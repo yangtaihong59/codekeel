@@ -1,8 +1,9 @@
-"""Docstring parser for CodeKeel v2 function/class/module notes (Section 4.1-4.2)."""
+"""Docstring and TSDoc parser + note diagnostics for CodeKeel v2 (Section 4.1-4.4)."""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from codekeel.index.schema import NoteRecord
@@ -21,6 +22,12 @@ _GOOGLE_SECTION_RE = re.compile(
     r"^(Args|Arguments|Parameters|Returns|Return|Yields|Yield|Raises|Raise|"
     r"Attributes|Examples|Example|Note|Notes|Warning|Warnings|Todo|See Also)\s*:\s*$"
 )
+_ARGS_SECTION_RE = re.compile(r"^(Args|Arguments|Parameters)\s*:\s*$")
+_GOOGLE_PARAM_RE = re.compile(r"^\*{0,2}([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*:")
+
+# TSDoc block tags: @why, @invariant, @effects, @dispatches, @param, and any other @tag
+_TSDOC_TAG_RE = re.compile(r"^@([A-Za-z][A-Za-z0-9_-]*)\b\s*(.*)$")
+_TSDOC_PARAM_RE = re.compile(r"^(?:\{[^}]*\}\s+)?(?:\[\s*)?(?:\.\.\.)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*=[^\]]*)?\]?")
 
 
 @dataclass(frozen=True)
@@ -40,12 +47,23 @@ class DispatchSpec:
 
 
 @dataclass(frozen=True)
+class NoteDiagnostic:
+    node_id: str
+    kind: str  # args_mismatch | missing_effects | unverified_effects | invalid_effect
+    severity: str  # warning | info | error
+    message: str
+    line: int
+
+
+@dataclass(frozen=True)
 class ParsedDocstring:
     summary: str
     summary_source: str
     notes: tuple[NoteRecord, ...]
     effects: tuple[EffectSpec, ...]
     dispatches: tuple[DispatchSpec, ...]
+    documented_params: tuple[str, ...] = ()
+    invalid_effects: tuple[tuple[int, str], ...] = ()
 
 
 def _dedent_with_lines(raw_doc: str, start_line: int) -> list[tuple[int, str]]:
@@ -70,6 +88,25 @@ def _dedent_with_lines(raw_doc: str, start_line: int) -> list[tuple[int, str]]:
         else:
             result.append((start_line + idx, line[margin:].rstrip()))
     return result
+
+
+def _strip_tsdoc_with_lines(raw_comment: str, start_line: int) -> list[tuple[int, str]]:
+    """Strip `/**`, `*/`, and leading `*` margins from a TSDoc comment while tracking line numbers."""
+    text = raw_comment.strip()
+    if text.startswith("/**"):
+        text = text[3:]
+    elif text.startswith("/*"):
+        text = text[2:]
+    text = text.removesuffix("*/")
+
+    raw_lines = text.expandtabs().splitlines()
+    out: list[tuple[int, str]] = []
+    for idx, line in enumerate(raw_lines):
+        cleaned = line.lstrip()
+        if cleaned.startswith("*"):
+            cleaned = cleaned[1:].removeprefix(" ")
+        out.append((start_line + idx, cleaned.rstrip()))
+    return out
 
 
 def _parse_effect_line(text: str, line_no: int) -> EffectSpec | None:
@@ -99,7 +136,7 @@ def parse_docstring(
     raw_docstring: str | None,
     doc_start_line: int = 1,
 ) -> ParsedDocstring:
-    """Parse summary and optional Why/Invariant/Effects/Dispatches tags from a Python docstring.
+    """Parse summary, documented Args, and optional Why/Invariant/Effects/Dispatches tags from Python docstring.
 
     Never fabricates a summary when absent, and preserves other Google docstring sections
     without raising errors.
@@ -132,6 +169,8 @@ def parse_docstring(
     notes: list[NoteRecord] = []
     effects: list[EffectSpec] = []
     dispatches: list[DispatchSpec] = []
+    doc_params: list[str] = []
+    invalid_effects: list[tuple[int, str]] = []
 
     i = 0
     total = len(lines)
@@ -139,6 +178,30 @@ def parse_docstring(
         line_no, line = lines[i]
         if not line or line.startswith(" "):
             i += 1
+            continue
+
+        # Parse Google `Args:` / `Arguments:` / `Parameters:` section for param mismatch checking
+        if _ARGS_SECTION_RE.match(line):
+            j = i + 1
+            base_indent: int | None = None
+            while j < total:
+                _, next_line = lines[j]
+                if not next_line:
+                    j += 1
+                    continue
+                if not next_line.startswith(" "):
+                    break
+                cur_indent = len(next_line) - len(next_line.lstrip(" "))
+                if base_indent is None:
+                    base_indent = cur_indent
+                if cur_indent <= base_indent:
+                    pm = _GOOGLE_PARAM_RE.match(next_line.strip())
+                    if pm:
+                        pname = pm.group(1)
+                        if pname not in doc_params:
+                            doc_params.append(pname)
+                j += 1
+            i = j
             continue
 
         match = _TAG_LINE_RE.match(line)
@@ -168,6 +231,8 @@ def parse_docstring(
                     eff = _parse_effect_line(cont_text, cont_no)
                     if eff is not None:
                         effects.append(eff)
+                    else:
+                        invalid_effects.append((cont_no, cont_text))
                 else:
                     disp = _parse_dispatch_line(cont_text, cont_no)
                     if disp is not None:
@@ -182,6 +247,8 @@ def parse_docstring(
                     eff = _parse_effect_line(full_text, line_no)
                     if eff is not None:
                         effects.append(eff)
+                    else:
+                        invalid_effects.append((line_no, full_text))
                 elif tag == "Dispatches":
                     disp = _parse_dispatch_line(full_text, line_no)
                     if disp is not None:
@@ -195,4 +262,193 @@ def parse_docstring(
         notes=tuple(notes),
         effects=tuple(effects),
         dispatches=tuple(dispatches),
+        documented_params=tuple(doc_params),
+        invalid_effects=tuple(invalid_effects),
     )
+
+
+def parse_tsdoc(
+    node_id: str,
+    raw_comment: str | None,
+    doc_start_line: int = 1,
+) -> ParsedDocstring:
+    """Parse summary, @param names, and @why/@invariant/@effects/@dispatches from TSDoc `/** ... */`.
+
+    Preserves all other TSDoc/JSDoc tags (@returns, @throws, @deprecated, etc.) without error.
+    """
+    if not raw_comment or not raw_comment.strip():
+        return ParsedDocstring(
+            summary="",
+            summary_source="none",
+            notes=(),
+            effects=(),
+            dispatches=(),
+        )
+
+    lines = _strip_tsdoc_with_lines(raw_comment, doc_start_line)
+
+    summary = ""
+    summary_source = "none"
+    for _, line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if summary:
+                break
+            continue
+        if stripped.startswith("@"):
+            break
+        summary = stripped
+        summary_source = "docstring"
+        break
+
+    notes: list[NoteRecord] = []
+    effects: list[EffectSpec] = []
+    dispatches: list[DispatchSpec] = []
+    doc_params: list[str] = []
+    invalid_effects: list[tuple[int, str]] = []
+
+    i = 0
+    total = len(lines)
+    while i < total:
+        line_no, line = lines[i]
+        stripped = line.strip()
+        tm = _TSDOC_TAG_RE.match(stripped)
+        if not tm:
+            i += 1
+            continue
+
+        raw_tag = tm.group(1).lower()
+        rest = tm.group(2).strip()
+        continuations: list[tuple[int, str]] = []
+
+        j = i + 1
+        while j < total:
+            next_no, next_line = lines[j]
+            ns = next_line.strip()
+            if not ns or ns.startswith("@"):
+                break
+            continuations.append((next_no, ns))
+            j += 1
+
+        if raw_tag == "param":
+            pm = _TSDOC_PARAM_RE.match(rest)
+            if pm:
+                pname = pm.group(1)
+                if pname not in doc_params:
+                    doc_params.append(pname)
+        elif raw_tag in TAG_CANONICAL:
+            tag = TAG_CANONICAL[raw_tag]
+            if tag in ("Effects", "Dispatches") and not rest and continuations:
+                for cont_no, cont_text in continuations:
+                    notes.append(NoteRecord(node_id=node_id, tag=tag, text=cont_text, line=cont_no))
+                    if tag == "Effects":
+                        eff = _parse_effect_line(cont_text, cont_no)
+                        if eff is not None:
+                            effects.append(eff)
+                        else:
+                            invalid_effects.append((cont_no, cont_text))
+                    else:
+                        disp = _parse_dispatch_line(cont_text, cont_no)
+                        if disp is not None:
+                            dispatches.append(disp)
+            else:
+                parts = [rest] if rest else []
+                parts.extend(c_text for _, c_text in continuations)
+                full_text = " ".join(p for p in parts if p).strip()
+                if full_text:
+                    notes.append(NoteRecord(node_id=node_id, tag=tag, text=full_text, line=line_no))
+                    if tag == "Effects":
+                        eff = _parse_effect_line(full_text, line_no)
+                        if eff is not None:
+                            effects.append(eff)
+                        else:
+                            invalid_effects.append((line_no, full_text))
+                    elif tag == "Dispatches":
+                        disp = _parse_dispatch_line(full_text, line_no)
+                        if disp is not None:
+                            dispatches.append(disp)
+
+        i = j
+
+    return ParsedDocstring(
+        summary=summary,
+        summary_source=summary_source,
+        notes=tuple(notes),
+        effects=tuple(effects),
+        dispatches=tuple(dispatches),
+        documented_params=tuple(doc_params),
+        invalid_effects=tuple(invalid_effects),
+    )
+
+
+def diagnose_callable_notes(
+    node_id: str,
+    parsed: ParsedDocstring,
+    actual_params: Sequence[str],
+    detected_effect_actions: Sequence[str],
+    line_start: int,
+) -> tuple[NoteDiagnostic, ...]:
+    """Compute Section 4.4 note staleness & consistency diagnostics for one callable.
+
+    Checks:
+    - `args_mismatch`: documented param in `Args:`/`@param` absent from callable signature;
+    - `invalid_effect`: `Effects` line violates `<action> <target>` grammar;
+    - `missing_effects`: AST detected external write (`write`/`file`/`process`/`http`) while
+      no `Effects` tag is written;
+    - `unverified_effects` (info): `Effects` declared in note but not statically detected in AST.
+    """
+    diags: list[NoteDiagnostic] = []
+
+    actual_set = {p.lstrip("*").lstrip(".") for p in actual_params if p}
+    for doc_p in parsed.documented_params:
+        if doc_p not in actual_set:
+            diags.append(
+                NoteDiagnostic(
+                    node_id=node_id,
+                    kind="args_mismatch",
+                    severity="warning",
+                    message=f"备注参数 '{doc_p}' 不在函数签名参数中",
+                    line=line_start,
+                )
+            )
+
+    for inv_line, inv_raw in parsed.invalid_effects:
+        diags.append(
+            NoteDiagnostic(
+                node_id=node_id,
+                kind="invalid_effect",
+                severity="warning",
+                message=f"Effects 格式无效：{inv_raw}（需为 <read|write|file|process|http> <目标>）",
+                line=inv_line,
+            )
+        )
+
+    detected_writes = sorted(
+        {a for a in detected_effect_actions if a in ("write", "file", "process", "http")}
+    )
+
+    if detected_writes and not parsed.effects:
+        diags.append(
+            NoteDiagnostic(
+                node_id=node_id,
+                kind="missing_effects",
+                severity="warning",
+                message=f"代码中检出外部写入/副作用（{', '.join(detected_writes)}），但未填写 Effects 备注",
+                line=line_start,
+            )
+        )
+
+    detected_all = set(detected_effect_actions)
+    for eff in parsed.effects:
+        if eff.action not in detected_all:
+            diags.append(
+                NoteDiagnostic(
+                    node_id=node_id,
+                    kind="unverified_effects",
+                    severity="info",
+                    message=f"Effects 已写 '{eff.raw}'，代码中未静态检出（仅供参考）",
+                    line=eff.line,
+                )
+            )
+
+    return tuple(diags)

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import builtins
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from codekeel.config import CodeKeelConfig
-from codekeel.extract.notes import ParsedDocstring, parse_docstring
+from codekeel.extract.notes import (
+    ParsedDocstring,
+    diagnose_callable_notes,
+    parse_docstring,
+)
 from codekeel.extract.python import CallFact, FileFacts, ImportFact, SymbolFact
 from codekeel.index.schema import (
     EdgeRecord,
@@ -208,6 +212,7 @@ class ResolvedRepo:
     unresolved: tuple[UnresolvedRecord, ...]
     notes: tuple[NoteRecord, ...]
     files: tuple[FileRecord, ...]
+    parsed_docs: dict[str, ParsedDocstring] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -298,6 +303,7 @@ class _PythonRepoResolver:
             unresolved=tuple(self.unresolved),
             notes=tuple(self.notes),
             files=tuple(self.files),
+            parsed_docs=dict(self.parsed_docs),
         )
 
     def _build_module_map(self) -> None:
@@ -2141,6 +2147,15 @@ class _PythonRepoResolver:
                                 via="Effects",
                             )
                         )
+                    else:
+                        self.notes.append(
+                            NoteRecord(
+                                node_id=node_id,
+                                tag="diag:unknown_effect_object",
+                                text=f"Effects 引用的对象 '{eff.target}' 未在 codekeel.yaml objects 中登记",
+                                line=eff.line,
+                            )
+                        )
 
             for disp in parsed.dispatches:
                 for raw_target in disp.targets:
@@ -2159,39 +2174,72 @@ class _PythonRepoResolver:
                         )
 
         # 2. Direct code references to configured object aliases (e.g. sqlite3.connect("state.sqlite3"))
-        if not self.alias_to_object:
-            return
-        for rel_path, facts in self.facts_by_path.items():
-            seen: set[tuple[str, str, str, int]] = set()
-            for hint in facts.object_hints:
-                matched_alias: str | None = None
-                matched_obj: str | None = None
-                if hint.literal in self.alias_to_object:
-                    matched_alias = hint.literal
-                    matched_obj = self.alias_to_object[hint.literal]
-                else:
-                    for alias, obj_name in self.alias_to_object.items():
-                        if hint.literal.endswith("/" + alias) or hint.literal.endswith("\\" + alias):
-                            matched_alias = alias
-                            matched_obj = obj_name
-                            break
-                if matched_obj is None or matched_alias is None:
-                    continue
-                src_id = rel_path if hint.scope_qualname is None else f"{rel_path}::{hint.scope_qualname}"
-                dst_id = f"object:{matched_obj}"
-                key = (src_id, dst_id, hint.action, hint.line)
-                if key in seen:
-                    continue
-                seen.add(key)
-                self.edges.append(
-                    EdgeRecord(
-                        src=src_id,
-                        dst=dst_id,
-                        kind=hint.action,
-                        confidence=CONFIDENCE_INFERRED,
-                        path=rel_path,
-                        line=hint.line,
-                        via=matched_alias,
+        alias_write_nodes: set[str] = set()
+        if self.alias_to_object:
+            for rel_path, facts in self.facts_by_path.items():
+                seen: set[tuple[str, str, str, int]] = set()
+                for hint in facts.object_hints:
+                    matched_alias: str | None = None
+                    matched_obj: str | None = None
+                    if hint.literal in self.alias_to_object:
+                        matched_alias = hint.literal
+                        matched_obj = self.alias_to_object[hint.literal]
+                    else:
+                        for alias, obj_name in self.alias_to_object.items():
+                            if hint.literal.endswith("/" + alias) or hint.literal.endswith("\\" + alias):
+                                matched_alias = alias
+                                matched_obj = obj_name
+                                break
+                    if matched_obj is None or matched_alias is None:
+                        continue
+                    src_id = rel_path if hint.scope_qualname is None else f"{rel_path}::{hint.scope_qualname}"
+                    dst_id = f"object:{matched_obj}"
+                    key = (src_id, dst_id, hint.action, hint.line)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if hint.action == "write":
+                        alias_write_nodes.add(src_id)
+                    self.edges.append(
+                        EdgeRecord(
+                            src=src_id,
+                            dst=dst_id,
+                            kind=hint.action,
+                            confidence=CONFIDENCE_INFERRED,
+                            path=rel_path,
+                            line=hint.line,
+                            via=matched_alias,
+                        )
+                    )
+
+        # 3. Note staleness & consistency diagnostics (Section 4.4)
+        for node_id, sym in self.node_symbol.items():
+            if sym.kind not in ("function", "method"):
+                continue
+            parsed = self.parsed_docs.get(node_id)
+            if parsed is None:
+                continue
+            actual_params = [
+                p.name
+                for p in sym.params
+                if not (sym.kind == "method" and p.name in ("self", "cls"))
+            ]
+            detected = set(sym.detected_effects)
+            if node_id in alias_write_nodes:
+                detected.add("write")
+            for diag in diagnose_callable_notes(
+                node_id,
+                parsed,
+                actual_params=actual_params,
+                detected_effect_actions=sorted(detected),
+                line_start=sym.line_start,
+            ):
+                self.notes.append(
+                    NoteRecord(
+                        node_id=node_id,
+                        tag=f"diag:{diag.kind}",
+                        text=diag.message,
+                        line=diag.line,
                     )
                 )
 

@@ -141,9 +141,10 @@ def _is_abstract_or_protocol_in_facts(conn: sqlite3.Connection, cls_node: NodeRe
     if row is None:
         return False
     try:
-        facts = json.loads(row["facts_json"])
+        raw = json.loads(row["facts_json"])
     except (TypeError, json.JSONDecodeError):
         return False
+    facts = raw.get("facts", raw) if isinstance(raw, dict) else raw
     qualname = cls_node.id.split("::", 1)[1]
     for sym in facts.get("symbols", ()):
         if sym.get("qualname") == qualname:
@@ -158,7 +159,9 @@ def is_port_class(
     parents: dict[str, str | None],
     levels: dict[str, int],
 ) -> bool:
-    """Return True if `cls_node` is a Port (subsystem role == '端口', Protocol, ABC, or implemented)."""
+    """Return True if `cls_node` is a Port (TS kind=='port', role=='端口', Protocol/ABC, or implemented)."""
+    if cls_node.kind == "port":
+        return True
     if cls_node.kind != "class":
         return False
     sub_id = _node_subsystem(cls_node.id, parents, levels, config, cls_node.path)
@@ -289,10 +292,10 @@ def compute_impact(
             ):
                 _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "direct")
 
-    # Rule 2: Port class or Port method -> all implementers AND all callers of Port / Port method
+    # Rule 2: Port class/interface or Port method -> all implementers AND all callers of Port / Port method
     port_cls_id: str | None = None
     is_port_target = False
-    if target.kind == "class" and is_port_class(conn, config, target, parents, levels):
+    if target.kind in ("class", "port") and is_port_class(conn, config, target, parents, levels):
         port_cls_id = target.id
         is_port_target = True
     elif target.kind == "method" and target.parent in nodes_by_id:
@@ -307,7 +310,7 @@ def compute_impact(
         for edge in all_edges:
             if edge["dst"] == port_cls_id and edge["kind"] in ("implement", "inherit"):
                 impl_class_ids.add(edge["src"])
-                if target.kind == "class":
+                if target.kind in ("class", "port"):
                     _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "port_implementer")
 
         if target.kind == "method":
@@ -353,17 +356,28 @@ def compute_impact(
                 if edge["dst"] in port_method_ids and edge["src"] != port_cls_id:
                     _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "port_method_caller")
 
-    # Rule 3: Class / Type -> all functions/methods with `use_type` edges to `t`
-    if target.kind in ("class", "type", "interface"):
+    # Rule 3: Class / Type / Port -> all functions/methods with `use_type` edges to `t`
+    if target.kind in ("class", "type", "port", "interface"):
         for edge in all_edges:
             if edge["dst"] == target.id and edge["kind"] == "use_type" and edge["src"] != target.id:
                 _add_site(edge["src"], edge["path"], edge["line"], "use_type", "type_user")
 
-    # Rule 4: `http:...` endpoint node -> all consumer locations
+    # Rule 4: `http:...` endpoint node -> all consumer locations;
+    #         also if target is a backend handler providing `http:...` endpoints -> include all consumers!
     if target.id.startswith("http:") or target.kind == "http":
         for edge in all_edges:
             if edge["dst"] == target.id and edge["kind"] == "consume":
                 _add_site(edge["src"], edge["path"], edge["line"], "consume", "http_consumer")
+    else:
+        provided_http_ids = {
+            edge["dst"]
+            for edge in all_edges
+            if edge["src"] == target.id and edge["kind"] == "provide"
+        }
+        if provided_http_ids:
+            for edge in all_edges:
+                if edge["dst"] in provided_http_ids and edge["kind"] == "consume":
+                    _add_site(edge["src"], edge["path"], edge["line"], "consume", "http_consumer")
 
     sorted_sites = tuple(
         sorted(sites_map.values(), key=lambda s: (s.subsystem, s.path, s.line, s.src))

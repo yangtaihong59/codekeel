@@ -18,6 +18,7 @@ from codekeel.view.cards import (
     render_l4,
 )
 from codekeel.view.impact import ImpactReport, compute_impact
+from codekeel.view.notes_cmd import notes_todo_query
 from codekeel.view.orient import (
     MatchResult,
     orient_query,
@@ -138,7 +139,7 @@ class CodeKeelQueryService:
             raise QueryError(f"节点 {target.id} 不是文件或文件内符号，无法展示 L3 文件卡片")
 
         # level == 4
-        if target.kind in ("function", "method", "class", "http"):
+        if target.kind in ("function", "method", "class", "const", "type", "port", "http"):
             return render_l4(ctx, target.id)
         raise QueryError(f"节点 {target.id} 不是函数或类，无法展示 L4 卡片")
 
@@ -155,6 +156,16 @@ class CodeKeelQueryService:
         with self._open() as ctx:
             return trace_query(ctx, node, direction=direction, depth=depth)
 
+    def notes_todo(
+        self,
+        *,
+        subsystem: str | None = None,
+        limit: int = 20,
+    ) -> QueryResult:
+        """List prioritized public symbols used across subsystems that lack a summary note."""
+        with self._open() as ctx:
+            return notes_todo_query(ctx, subsystem=subsystem, limit=limit)
+
 
 __all__ = [
     "CodeKeelQueryService",
@@ -164,6 +175,7 @@ __all__ = [
     "QueryError",
     "QueryResult",
     "compute_impact",
+    "notes_todo_query",
     "open_fresh_index",
     "resolve_target",
 ]

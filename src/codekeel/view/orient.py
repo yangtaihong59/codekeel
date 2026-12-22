@@ -53,6 +53,8 @@ _KIND_LABEL: dict[str, str] = {
     "subsystem": "L2 子系统",
     "file": "L3 文件",
     "class": "L4 类",
+    "type": "L4 契约类型",
+    "port": "L4 端口",
     "function": "L4 函数",
     "method": "L4 方法",
     "const": "L4 常量",
@@ -64,6 +66,8 @@ _KIND_SORT_RANK: dict[str, int] = {
     "subsystem": 0,
     "file": 1,
     "class": 2,
+    "port": 2,
+    "type": 2,
     "function": 3,
     "const": 3,
     "method": 4,
@@ -196,7 +200,7 @@ def _file_child_symbol_names(
 ) -> dict[str, str]:
     by_file: dict[str, list[str]] = {}
     for n in nodes.values():
-        if n.kind in ("function", "class", "method", "const") and n.path:
+        if n.kind in ("function", "class", "method", "const", "type", "port") and n.path:
             by_file.setdefault(n.path, []).append(n.name)
             if n.id in aliases_by_node:
                 by_file[n.path].extend(aliases_by_node[n.id])
@@ -211,7 +215,7 @@ def _node_search_fields(
 ) -> tuple[str, str, str]:
     """Return `(primary_name_text, path_text, detail_text)` all lowercased for search."""
     alias_txt = " ".join(aliases_by_node.get(n.id, ()))
-    if n.kind in ("function", "method", "class", "const"):
+    if n.kind in ("function", "method", "class", "const", "type", "port", "http"):
         primary = f"{n.name} {_qualname(n)} {alias_txt}".lower()
         path_txt = n.path.lower()
         detail = f"{n.signature} {n.summary}".lower()
@@ -256,7 +260,7 @@ def _partial_keyword_fallback(
     searchable = [
         n
         for n in nodes.values()
-        if n.kind in ("file", "subsystem", "class", "function", "method", "const")
+        if n.kind in ("file", "subsystem", "class", "type", "port", "function", "method", "const", "http")
     ]
     if not searchable:
         return ()
@@ -409,11 +413,11 @@ def resolve_target(
         return MatchResult(query=q, tier=1, matches=_rank_matches(conn, tier1))
 
     # ------------------------------------------------------------------
-    # Tier 2: Exact function/class/method/const name (or qualname) OR exact subsystem name
+    # Tier 2: Exact symbol/type/port/const name (or qualname) OR exact subsystem name
     # ------------------------------------------------------------------
     tier2: list[NodeRecord] = []
     for n in nodes.values():
-        if n.kind in ("function", "method", "class", "const"):
+        if n.kind in ("function", "method", "class", "type", "port", "const"):
             if n.name == q or _qualname(n) == q:
                 tier2.append(n)
         elif n.kind == "subsystem" and (n.id == q or n.name == q):
@@ -450,11 +454,11 @@ def resolve_target(
         )
 
     # ------------------------------------------------------------------
-    # Tier 4: Name prefix (symbols, constants & subsystems)
+    # Tier 4: Name prefix (symbols, types, ports, constants & subsystems)
     # ------------------------------------------------------------------
     tier4: list[NodeRecord] = []
     for n in nodes.values():
-        if n.kind in ("function", "method", "class", "const"):
+        if n.kind in ("function", "method", "class", "type", "port", "const"):
             if n.name.lower().startswith(q_lower) or _qualname(n).lower().startswith(q_lower):
                 tier4.append(n)
         elif n.kind == "subsystem" and (
@@ -476,7 +480,7 @@ def resolve_target(
     tier5: list[NodeRecord] = []
     if tokens:
         for n in nodes.values():
-            if n.kind in ("function", "method", "class", "const", "file", "subsystem"):
+            if n.kind in ("function", "method", "class", "type", "port", "const", "http", "file", "subsystem"):
                 primary, path_txt, detail = _node_search_fields(n, config, file_syms, aliases_by_node)
                 haystack = f"{primary} {path_txt} {detail}"
                 if all(tok in haystack or _singularize(tok) in haystack for tok in tokens):
@@ -668,7 +672,7 @@ def render_candidates(
 
 def render_node_card(ctx: IndexContext, node: NodeRecord) -> QueryResult:
     """Dispatch a resolved single node to its natural card level (L4/L3/L2/L1)."""
-    if node.kind in ("function", "method", "class", "const", "http"):
+    if node.kind in ("function", "method", "class", "type", "port", "const", "http"):
         return render_l4(ctx, node.id)
     if node.kind == "file":
         return render_l3(ctx, node.id)
