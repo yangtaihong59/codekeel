@@ -6,7 +6,7 @@ import ast
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -568,80 +568,53 @@ def _path_matches_provider(consumer_path: str, provider_path: str, is_catchall: 
     return all(ps == "{}" or ps == cs for ps, cs in zip(p_segs, c_segs, strict=False))
 
 
-def resolve_http_interfaces(
-    repo_root: Path,
-    config: CodeKeelConfig,
-    py_http_facts: Mapping[str, HttpFacts],
-    py_nodes: dict[str, NodeRecord],
-    py_edges: tuple[EdgeRecord, ...],
-    ts_facts_by_path: dict[str, TSFileFacts],
-    ts_nodes: dict[str, NodeRecord],
-    all_parsed_docs: dict[str, ParsedDocstring],
-) -> ResolvedHttpGraph:
-    """Build cross-language `http:<METHOD> <path>` nodes, `provide`/`consume` edges, and blind spots."""
-    # 1. Gather providers: OpenAPI preferred when present, plus Python FastAPI/Starlette routes
-    openapi_providers = _extract_openapi_providers(repo_root, config, py_nodes)
-    py_providers = _python_route_providers(py_http_facts, py_nodes, py_edges)
+def _http_node_id(method: str, norm_path: str) -> str:
+    return f"http:{method} {norm_path}"
 
+
+def _merge_providers(
+    openapi_providers: list[HttpProvider], py_providers: list[HttpProvider]
+) -> dict[str, list[HttpProvider]]:
+    """Providers per HTTP node id. OpenAPI wins; Python routes then only supply a missing handler."""
     providers_by_id: dict[str, list[HttpProvider]] = {}
-    # OpenAPI takes precedence for matching (method, norm_path), while Python routes supply handler links
-    openapi_keys = {(p.method, p.norm_path) for p in openapi_providers}
     for p in openapi_providers:
-        hid = f"http:{p.method} {p.norm_path}"
-        providers_by_id.setdefault(hid, []).append(p)
+        providers_by_id.setdefault(_http_node_id(p.method, p.norm_path), []).append(p)
+    openapi_ids = set(providers_by_id)
     for p in py_providers:
-        hid = f"http:{p.method} {p.norm_path}"
-        if (p.method, p.norm_path) in openapi_keys:
-            # Enrich OpenAPI provider with concrete Python handler if OpenAPI had no handler_id
-            existing = providers_by_id[hid]
-            if existing and not existing[0].handler_id and p.handler_id:
-                providers_by_id[hid] = [
-                    HttpProvider(
-                        method=existing[0].method,
-                        norm_path=existing[0].norm_path,
-                        is_catchall=existing[0].is_catchall or p.is_catchall,
-                        handler_id=p.handler_id,
-                        file_path=p.file_path,
-                        line=p.line,
-                        source="openapi",
-                        summary=existing[0].summary,
-                    )
-                ]
-        else:
-            providers_by_id.setdefault(hid, []).append(p)
+        http_id = _http_node_id(p.method, p.norm_path)
+        if http_id not in openapi_ids:
+            providers_by_id.setdefault(http_id, []).append(p)
+            continue
+        documented = providers_by_id[http_id][0]
+        if not documented.handler_id and p.handler_id:
+            providers_by_id[http_id] = [
+                replace(
+                    documented,
+                    is_catchall=documented.is_catchall or p.is_catchall,
+                    handler_id=p.handler_id,
+                    file_path=p.file_path,
+                    line=p.line,
+                    source="openapi",
+                )
+            ]
+    return providers_by_id
 
-    # 2. Gather consumers from TS `fetch(...)`, configured `http_clients`, and `@effects http ...` / `Effects: http ...`
-    configured_clients = set(config.http_clients)
-    configured_leaves = {c.rsplit(".", 1)[-1] for c in configured_clients}
 
+def _ts_http_consumers(
+    config: CodeKeelConfig, ts_facts_by_path: Mapping[str, TSFileFacts], ts_nodes: Mapping[str, NodeRecord]
+) -> tuple[list[HttpConsumer], list[UnresolvedRecord]]:
+    """`fetch(...)` and configured `http_clients` calls; a URL that is not static is a blind spot."""
+    configured_leaves = {c.rsplit(".", 1)[-1] for c in config.http_clients}
     consumers: list[HttpConsumer] = []
     unresolved: list[UnresolvedRecord] = []
-
     for rel_path, tsf in ts_facts_by_path.items():
         for hc in tsf.http_calls:
-            matches_client = hc.is_builtin_fetch or (
-                hc.callee in configured_clients or hc.callee.rsplit(".", 1)[-1] in configured_leaves
-            )
-            if not matches_client:
+            if not hc.is_builtin_fetch and hc.callee.rsplit(".", 1)[-1] not in configured_leaves:
                 continue
-            caller_id = (
-                f"{rel_path}::{hc.scope_qualname}"
-                if (hc.scope_qualname and f"{rel_path}::{hc.scope_qualname}" in ts_nodes)
-                else rel_path
-            )
-            if hc.is_dynamic or hc.url_template is None:
-                unresolved.append(
-                    UnresolvedRecord(
-                        src=caller_id,
-                        called_name=hc.callee,
-                        path=rel_path,
-                        line=hc.line,
-                        reason="动态",
-                        candidates="[]",
-                    )
-                )
-                continue
-            norm, _ = normalize_http_path(hc.url_template)
+            caller_id = _scope_node(rel_path, hc.scope_qualname, ts_nodes)
+            norm = None
+            if not hc.is_dynamic and hc.url_template is not None:
+                norm, _ = normalize_http_path(hc.url_template)
             if norm is None:
                 unresolved.append(
                     UnresolvedRecord(
@@ -662,20 +635,20 @@ def resolve_http_interfaces(
                     file_path=rel_path,
                     line=hc.line,
                     confidence="确定",
-                    via=hc.callee if not hc.is_builtin_fetch else "",
+                    via="" if hc.is_builtin_fetch else hc.callee,
                 )
             )
+    return consumers, unresolved
 
-    py_consumers, py_unres = _python_http_consumers(py_http_facts, py_nodes)
-    consumers.extend(py_consumers)
-    unresolved.extend(py_unres)
 
-    # Also honor explicit `Effects: http <METHOD> <path>` / `@effects http <METHOD> <path>`
-    all_nodes_known = set(py_nodes) | set(ts_nodes)
-    for node_id, parsed in all_parsed_docs.items():
-        if node_id not in all_nodes_known:
+def _declared_http_consumers(
+    parsed_docs: Mapping[str, ParsedDocstring], known_nodes: set[str]
+) -> list[HttpConsumer]:
+    """`Effects: http <METHOD> <path>` / `@effects http <METHOD> <path>` written by the author."""
+    consumers: list[HttpConsumer] = []
+    for node_id, parsed in parsed_docs.items():
+        if node_id not in known_nodes:
             continue
-        file_path = node_id.split("::", 1)[0] if "::" in node_id else node_id
         for eff in parsed.effects:
             if eff.action != "http":
                 continue
@@ -690,26 +663,145 @@ def resolve_http_interfaces(
                     method=parts[0].upper(),
                     norm_path=norm,
                     caller_id=node_id,
-                    file_path=file_path,
+                    file_path=node_id.split("::", 1)[0],
                     line=eff.line,
                     confidence="声明",
                     via="Effects",
                 )
             )
+    return consumers
 
-    # 3. Materialize HTTP nodes & edges while preserving L0..L3 parent-chain edge conservation
-    nodes: list[NodeRecord] = []
-    edges: list[EdgeRecord] = []
-    notes: list[NoteRecord] = []
-    created_http_nodes: set[str] = set()
-    need_external_http_hierarchy = False
 
-    def _ensure_external_http_hierarchy() -> None:
-        nonlocal need_external_http_hierarchy
-        if need_external_http_hierarchy:
+class _HttpGraphBuilder:
+    """Accumulates `http:<METHOD> <path>` nodes with their `provide` and `consume` edges."""
+
+    def __init__(self, providers_by_id: dict[str, list[HttpProvider]], py_nodes: Mapping[str, NodeRecord]) -> None:
+        self.providers_by_id = providers_by_id
+        self.py_nodes = py_nodes
+        self.nodes: list[NodeRecord] = []
+        self.edges: list[EdgeRecord] = []
+        self.notes: list[NoteRecord] = []
+        self.http_ids: set[str] = set()
+        self.seen_consume: set[tuple[str, str, int]] = set()
+        self.has_external_hierarchy = False
+
+    def add_provider(self, http_id: str) -> None:
+        providers = self.providers_by_id[http_id]
+        primary = providers[0]
+        in_repo = primary.file_path in self.py_nodes
+        if not in_repo:
+            self._ensure_external_hierarchy()
+        file_id = primary.file_path if in_repo else "http:external"
+        self._add_http_node(
+            http_id,
+            file_id,
+            primary.line,
+            primary.summary,
+            "docstring" if primary.summary else "none",
+        )
+        seen_provide: set[tuple[str, int]] = set()
+        for p in providers:
+            if p.handler_id not in self.py_nodes or (p.handler_id, p.line) in seen_provide:
+                continue
+            seen_provide.add((p.handler_id, p.line))
+            self.edges.append(
+                EdgeRecord(
+                    src=p.handler_id,
+                    dst=http_id,
+                    kind="provide",
+                    confidence="确定",
+                    path=p.file_path,
+                    line=p.line,
+                    via=p.source,
+                )
+            )
+
+    def add_consumer(self, c: HttpConsumer) -> None:
+        """Link to the exact path if known, else the one best parameterized provider, else external."""
+        target_id = _http_node_id(c.method, c.norm_path)
+        confidence = c.confidence
+        via = c.via
+        if target_id not in self.http_ids:
+            param_id = self._best_parameterized_provider(c)
+            if param_id is not None:
+                target_id = param_id
+                confidence = "推断" if confidence == "确定" else confidence
+                via = f"{via} (param_match)" if via else "param_match"
+            else:
+                self._add_unmatched_node(target_id, c)
+
+        key = (c.caller_id, target_id, c.line)
+        if key in self.seen_consume:
             return
-        need_external_http_hierarchy = True
-        nodes.extend(
+        self.seen_consume.add(key)
+        self.edges.append(
+            EdgeRecord(
+                src=c.caller_id,
+                dst=target_id,
+                kind="consume",
+                confidence=confidence,
+                path=c.file_path,
+                line=c.line,
+                via=via,
+            )
+        )
+
+    def _best_parameterized_provider(self, c: HttpConsumer) -> str | None:
+        """The matching provider with the most literal segments (catch-alls last); None if tied."""
+        scored: list[tuple[int, str]] = []
+        for http_id, providers in self.providers_by_id.items():
+            p = providers[0]
+            if p.method == c.method and _path_matches_provider(c.norm_path, p.norm_path, p.is_catchall):
+                literals = sum(1 for seg in p.norm_path.split("/") if seg and seg != "{}")
+                scored.append((literals + (0 if p.is_catchall else 100), http_id))
+        if not scored:
+            return None
+        top_score = max(score for score, _ in scored)
+        top_ids = [http_id for score, http_id in scored if score == top_score]
+        return top_ids[0] if len(top_ids) == 1 else None
+
+    def _add_unmatched_node(self, http_id: str, c: HttpConsumer) -> None:
+        self._ensure_external_hierarchy()
+        self._add_http_node(
+            http_id, "http:external", 0, "未找到仓内提供方的 HTTP 请求（可能指向外部服务）", "none"
+        )
+        self.notes.append(
+            NoteRecord(
+                node_id=http_id,
+                tag="http_unmatched",
+                text=f"HTTP 请求 {c.method} {c.norm_path} 未匹配到仓内提供方（可能指向外部服务）",
+                line=c.line,
+            )
+        )
+
+    def _add_http_node(self, http_id: str, file_id: str, line: int, summary: str, summary_source: str) -> None:
+        label = http_id.removeprefix("http:")
+        self.nodes.append(
+            NodeRecord(
+                id=http_id,
+                parent=file_id,
+                level=3,
+                kind="http",
+                lang="http",
+                path=file_id,
+                line_start=line,
+                line_end=line,
+                name=label,
+                signature=label,
+                is_public=1,
+                is_planned=0,
+                summary=summary,
+                summary_source=summary_source,
+            )
+        )
+        self.http_ids.add(http_id)
+
+    def _ensure_external_hierarchy(self) -> None:
+        """Interfaces without a repo file still need an L0..L2 parent chain."""
+        if self.has_external_hierarchy:
+            return
+        self.has_external_hierarchy = True
+        self.nodes.extend(
             [
                 NodeRecord(
                     id="zone:http",
@@ -762,133 +854,36 @@ def resolve_http_interfaces(
             ]
         )
 
-    # Emit provider-backed HTTP nodes and `provide` edges
-    for http_id, plist in sorted(providers_by_id.items()):
-        primary = plist[0]
-        parent_file = primary.file_path if primary.file_path in py_nodes else None
-        if parent_file is None:
-            _ensure_external_http_hierarchy()
-            parent_file = "http:external"
-        nodes.append(
-            NodeRecord(
-                id=http_id,
-                parent=parent_file,
-                level=3,
-                kind="http",
-                lang="http",
-                path=primary.file_path if primary.file_path in py_nodes else "http:external",
-                line_start=primary.line,
-                line_end=primary.line,
-                name=f"{primary.method} {primary.norm_path}",
-                signature=f"{primary.method} {primary.norm_path}",
-                is_public=1,
-                is_planned=0,
-                summary=primary.summary,
-                summary_source="docstring" if primary.summary else "none",
-            )
-        )
-        created_http_nodes.add(http_id)
-        seen_provide: set[tuple[str, int]] = set()
-        for p in plist:
-            if p.handler_id and p.handler_id in py_nodes:
-                pkey = (p.handler_id, p.line)
-                if pkey not in seen_provide:
-                    seen_provide.add(pkey)
-                    edges.append(
-                        EdgeRecord(
-                            src=p.handler_id,
-                            dst=http_id,
-                            kind="provide",
-                            confidence="确定",
-                            path=p.file_path,
-                            line=p.line,
-                            via=p.source,
-                        )
-                    )
 
-    # Match consumers to provider HTTP nodes (exact -> parameterized/catchall -> unmatched external)
-    seen_consume: set[tuple[str, str, int]] = set()
-    for c in consumers:
-        exact_id = f"http:{c.method} {c.norm_path}"
-        target_id: str | None = None
-        conf = c.confidence
-        via = c.via
+def resolve_http_interfaces(
+    repo_root: Path,
+    config: CodeKeelConfig,
+    py_http_facts: Mapping[str, HttpFacts],
+    py_nodes: dict[str, NodeRecord],
+    py_edges: tuple[EdgeRecord, ...],
+    ts_facts_by_path: dict[str, TSFileFacts],
+    ts_nodes: dict[str, NodeRecord],
+    all_parsed_docs: dict[str, ParsedDocstring],
+) -> ResolvedHttpGraph:
+    """Build cross-language `http:<METHOD> <path>` nodes, `provide`/`consume` edges, and blind spots."""
+    providers_by_id = _merge_providers(
+        _extract_openapi_providers(repo_root, config, py_nodes),
+        _python_route_providers(py_http_facts, py_nodes, py_edges),
+    )
+    ts_consumers, ts_unresolved = _ts_http_consumers(config, ts_facts_by_path, ts_nodes)
+    py_consumers, py_unresolved = _python_http_consumers(py_http_facts, py_nodes)
+    declared_consumers = _declared_http_consumers(all_parsed_docs, set(py_nodes) | set(ts_nodes))
 
-        if exact_id in created_http_nodes:
-            target_id = exact_id
-        else:
-            # Try parameterized/catchall provider match with same HTTP method
-            param_matches: list[tuple[int, str]] = []
-            for pid, plist in providers_by_id.items():
-                p0 = plist[0]
-                if p0.method != c.method:
-                    continue
-                if _path_matches_provider(c.norm_path, p0.norm_path, p0.is_catchall):
-                    # Prefer non-catchall and more literal segments
-                    lit_score = (0 if p0.is_catchall else 100) + sum(
-                        1 for seg in p0.norm_path.split("/") if seg and seg != "{}"
-                    )
-                    param_matches.append((lit_score, pid))
-            if param_matches:
-                param_matches.sort(key=lambda x: (-x[0], x[1]))
-                top_score = param_matches[0][0]
-                top_ids = [pid for sc, pid in param_matches if sc == top_score]
-                if len(top_ids) == 1:
-                    target_id = top_ids[0]
-                    if conf == "确定":
-                        conf = "推断"
-                    via = f"{via} (param_match)" if via else "param_match"
-
-        if target_id is None:
-            _ensure_external_http_hierarchy()
-            target_id = exact_id
-            if target_id not in created_http_nodes:
-                nodes.append(
-                    NodeRecord(
-                        id=target_id,
-                        parent="http:external",
-                        level=3,
-                        kind="http",
-                        lang="http",
-                        path="http:external",
-                        line_start=0,
-                        line_end=0,
-                        name=f"{c.method} {c.norm_path}",
-                        signature=f"{c.method} {c.norm_path}",
-                        is_public=1,
-                        is_planned=0,
-                        summary="未找到仓内提供方的 HTTP 请求（可能指向外部服务）",
-                        summary_source="none",
-                    )
-                )
-                created_http_nodes.add(target_id)
-                notes.append(
-                    NoteRecord(
-                        node_id=target_id,
-                        tag="http_unmatched",
-                        text=f"HTTP 请求 {c.method} {c.norm_path} 未匹配到仓内提供方（可能指向外部服务）",
-                        line=c.line,
-                    )
-                )
-
-        ckey = (c.caller_id, target_id, c.line)
-        if ckey not in seen_consume:
-            seen_consume.add(ckey)
-            edges.append(
-                EdgeRecord(
-                    src=c.caller_id,
-                    dst=target_id,
-                    kind="consume",
-                    confidence=conf,
-                    path=c.file_path,
-                    line=c.line,
-                    via=via,
-                )
-            )
+    graph = _HttpGraphBuilder(providers_by_id, py_nodes)
+    for http_id in sorted(providers_by_id):
+        graph.add_provider(http_id)
+    # Calls seen in code come first: a declared effect on the same line must not replace their edge.
+    for consumer in (*ts_consumers, *py_consumers, *declared_consumers):
+        graph.add_consumer(consumer)
 
     return ResolvedHttpGraph(
-        nodes=tuple(nodes),
-        edges=tuple(edges),
-        unresolved=tuple(unresolved),
-        notes=tuple(notes),
+        nodes=tuple(graph.nodes),
+        edges=tuple(graph.edges),
+        unresolved=(*ts_unresolved, *py_unresolved),
+        notes=tuple(graph.notes),
     )
