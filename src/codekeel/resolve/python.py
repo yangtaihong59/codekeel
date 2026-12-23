@@ -418,7 +418,7 @@ class _PythonRepoResolver:
                     line_start=0,
                     line_end=0,
                     name=sub.id,
-                    signature=f"{sub.role}:L{sub.layer}",
+                    signature=sub.position_label,
                     is_public=1,
                     is_planned=1 if sub.planned else 0,
                     summary=sub.claim,

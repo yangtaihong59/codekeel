@@ -39,7 +39,7 @@ def _build_starter_yaml_dict(repo_root: Path) -> dict[str, Any]:
     for sub_id, sub in sorted(auto_cfg.subsystems.items()):
         subsystems_dict[sub_id] = {
             "layer": sub.layer,
-            "role": sub.role,
+            "role": sub.role or None,
             "paths": list(sub.paths),
             "claim": f"TODO: 描述 {sub_id} 的职责",
             "home": [],

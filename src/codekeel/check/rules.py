@@ -171,8 +171,10 @@ def validate_yaml_k1(yaml_path: Path) -> list[CheckIssue]:
                     )
                 )
                 continue
+            # 显式 null 表示“尚未指定”，合法；漏写字段才是错误。
             role = spec.get("role")
-            if not isinstance(role, str) or role not in VALID_ROLES:
+            role_unspecified = "role" in spec and role is None
+            if not role_unspecified and (not isinstance(role, str) or role not in VALID_ROLES):
                 issues.append(
                     CheckIssue(
                         rule="K1",
@@ -196,7 +198,7 @@ def validate_yaml_k1(yaml_path: Path) -> list[CheckIssue]:
                         path=rel_name,
                     )
                 )
-            else:
+            elif spec["layer"] is not None:
                 try:
                     lnum = int(spec["layer"])
                 except (TypeError, ValueError):
@@ -716,6 +718,8 @@ def evaluate_rules(
             # Composition root is exempt from K5 layer-direction check (Section 7)
             if src_sub.role == "组合根":
                 continue
+            if src_sub.layer is None or dst_sub.layer is None:
+                continue
             if src_sub.layer < dst_sub.layer:
                 conf = str(e["confidence"])
                 is_type_only = e["kind"] in ("import_type", "use_type")
@@ -768,7 +772,7 @@ def evaluate_rules(
             if sub_id is None or sub_id not in config.subsystems:
                 continue
             sub_cfg = config.subsystems[sub_id]
-            forbid_pkgs = forbidden_by_layer.get(sub_cfg.layer, set())
+            forbid_pkgs = forbidden_by_layer.get(sub_cfg.layer, set()) if sub_cfg.layer is not None else set()
             if not forbid_pkgs:
                 continue
 
@@ -1090,6 +1094,8 @@ def _evaluate_planned_preflight(
                 continue
             target_sub = config.subsystems.get(target_sub_id)
             if target_sub is None:
+                continue
+            if sub.layer is None or target_sub.layer is None:
                 continue
             if sub.layer < target_sub.layer:
                 issues.append(

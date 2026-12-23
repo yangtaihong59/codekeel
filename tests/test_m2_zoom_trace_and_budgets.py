@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -199,7 +200,9 @@ def test_zoom_l0_to_l4_semantics_provenance_and_blind_spots(tmp_path: Path) -> N
     assert "\n调用方 999" not in l4_inj.text
 
 
-def test_auto_partitioned_marker_and_stale_warning_on_line_1(tmp_path: Path) -> None:
+def test_auto_partitioned_marker_and_stale_warning_on_line_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "alpha").mkdir()
     target_file = tmp_path / "alpha" / "mod.py"
     target_file.write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
@@ -220,18 +223,14 @@ def test_auto_partitioned_marker_and_stale_warning_on_line_1(tmp_path: Path) -> 
     assert stale_res.data["stale_count"] == 2
     assert stale_res.stale_warning == "警告：索引有 2 个文件过期"
 
-    # Also test automatic fallback when DB and cache dir are read-only (update fails)
-    db_path = IndexBuilder(tmp_path).db_path
-    cache_dir = db_path.parent
-    db_path.chmod(0o444)
-    cache_dir.chmod(0o555)
-    try:
-        fallback_res = CodeKeelQueryService(tmp_path, readonly_index=False).zoom(level=0)
-        assert fallback_res.text.splitlines()[0] == "警告：索引有 2 个文件过期"
-        assert fallback_res.data["stale_count"] == 2
-    finally:
-        cache_dir.chmod(0o755)
-        db_path.chmod(0o644)
+    # 自动更新失败时退回旧索引并给出过期提示。直接让 build 抛错，不靠 chmod：root 用户不受只读权限约束。
+    def _fail_build(self: IndexBuilder, *, force: bool = False) -> None:
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(IndexBuilder, "build", _fail_build)
+    fallback_res = CodeKeelQueryService(tmp_path, readonly_index=False).zoom(level=0)
+    assert fallback_res.text.splitlines()[0] == "警告：索引有 2 个文件过期"
+    assert fallback_res.data["stale_count"] == 2
 
 
 def test_per_level_byte_budgets_enforced_on_large_synthetic_fixture(tmp_path: Path) -> None:

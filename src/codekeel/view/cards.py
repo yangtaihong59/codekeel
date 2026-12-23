@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from codekeel.check.depth import compute_subsystem_depth
-from codekeel.config import CodeKeelConfig, load_config
+from codekeel.config import CodeKeelConfig, format_position, load_config
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.rollup import (
     RolledEdge,
@@ -255,11 +255,11 @@ def _short_symbol_label(node_id: str) -> str:
     return node_id
 
 
-def _subsystem_role_layer(config: CodeKeelConfig, sub_id: str) -> tuple[str, int]:
+def _subsystem_role_layer(config: CodeKeelConfig, sub_id: str) -> tuple[str, int | None]:
     sub = config.subsystems.get(sub_id)
     if sub is not None:
         return sub.role, sub.layer
-    return "领域", 0
+    return "", None
 
 
 def _build_prefix(stale_warning: str | None, header_lines: list[str]) -> list[str]:
@@ -549,7 +549,7 @@ def render_l1(ctx: IndexContext, zone_id: str | None = None) -> QueryResult:
                     homes.append(h)
         home_part = f" | 负责: {', '.join(homes)}" if homes else ""
         fcnt = file_count_by_sub.get(s.id, 0)
-        sub_lines.append(f"  {s.id}   [{role}，第 {layer} 层]   {fcnt} 个文件   {claim}{home_part}")
+        sub_lines.append(f"  {s.id}   [{format_position(role, layer)}]   {fcnt} 个文件   {claim}{home_part}")
         subs_data.append(
             {
                 "id": s.id,
@@ -832,7 +832,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
 
     auto_tag = " [自动划分]" if config.auto_partitioned else ""
     header_lines = [
-        f"{sub_id}   [{role}，第 {layer} 层]   {len(sub_files)} 个文件{auto_tag}",
+        f"{sub_id}   [{format_position(role, layer)}]   {len(sub_files)} 个文件{auto_tag}",
         f"职责    {claim}",
     ]
     if owns:
@@ -1158,7 +1158,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
         unres_lines.append(f"  另有 {len(common_unres)} 处常见名调用（{top_common}）")
 
     header_lines = [
-        f"{file_path}   [{sub_id}，{role}，第 {layer} 层]   {file_node.line_end} 行",
+        f"{file_path}   [{sub_id}，{format_position(role, layer)}]   {file_node.line_end} 行",
         f"含义    {format_summary(file_node.summary)}",
         f"位置    系统 > {zone_name} > {sub_id} > {file_path}",
     ]
@@ -1460,7 +1460,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     impact = compute_impact(conn, config, node)
 
     sig_line = sanitize_source_text(node.signature or node.name)
-    loc_line = f"{node.path}:{node.line_start}-{node.line_end}   [{role}，第 {layer} 层]"
+    loc_line = f"{node.path}:{node.line_start}-{node.line_end}   [{format_position(role, layer)}]"
     pos_parts = ["系统"]
     if zone_name:
         pos_parts.append(zone_name)
