@@ -1,4 +1,4 @@
-"""M5 tests: Baseline ratchet (.codekeel/baseline.json), 1-line-per-symbol lockfile, --since, CLI & MCP."""
+"""M5 tests: Baseline (.codekeel/baseline.json), 1-line-per-symbol lockfile, --since, CLI & MCP."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from codekeel.check import run_check
+from codekeel.check.runner import run_check
 from codekeel.mcp_server import CodeKeelMCPServer
 
 
@@ -28,7 +28,7 @@ def _git(repo: Path, *args: str) -> None:
     assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stderr}"
 
 
-def test_baseline_ratchet_line_shift_resilience_and_no_k1_k4_baselining(tmp_path: Path) -> None:
+def test_baseline_line_shift_resilience_and_no_k1_k4_baselining(tmp_path: Path) -> None:
     repo = tmp_path / "bl_repo"
     _write(
         repo,
@@ -90,9 +90,9 @@ subsystems:
     assert len(res3.data["new_errors"]) == 1
     assert "_priv2" in res3.data["new_errors"][0]["dst"]
 
-    # 5. Fix both -> baseline automatically prunes resolved entry (`只降不升`)!
+    # 5. Fix both -> `--write-baseline` prunes the resolved entry
     _write(repo, "src/app/u.py", "def run() -> int:\n    return 0\n")
-    res4, code4 = run_check(repo)
+    res4, code4 = run_check(repo, write_baseline_flag=True)
     assert code4 == 0
     assert res4.data["summary"]["baseline_pruned"] == 1
     assert json.loads(bl_file.read_text(encoding="utf-8"))["entries"] == []

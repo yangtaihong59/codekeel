@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codekeel.check import run_check
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.view.cards import (
     IndexContext,
@@ -178,6 +177,9 @@ class CodeKeelQueryService:
         subsystem: str | None = None,
     ) -> tuple[QueryResult, int]:
         """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, and depth checks."""
+        # `check` 建立在 `view.cards` 之上；写在函数内，`codekeel.view` 的导入才不会反过来依赖 `check`。
+        from codekeel.check.runner import run_check
+
         return run_check(
             self.repo_root,
             config_path=self.config_path,
