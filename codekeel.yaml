@@ -1,6 +1,6 @@
 # CodeKeel 自己的架构意图。只写“应该怎样”；实际依赖由工具提取。初稿，待作者审定。
 schema: codekeel.v2
-thesis: 让 AI 代理先看一张可信的代码连接图，再只读需要改的几段源码；不知道的地方必须明说。
+thesis: 让 AI 代理管好整个项目的架构：先看可信的代码连接图，再按架构经典给出的约束与建议动手；不知道的地方必须明说。
 
 library_groups:
   web: [fastapi, starlette, http]
@@ -95,7 +95,7 @@ subsystems:
   entry.web:
     layer: 4
     role: 接口
-    paths: [src/codekeel/repos.py, src/codekeel/serve.py, src/codekeel/web]
+    paths: [src/codekeel/repos.py, src/codekeel/graph_view.py, src/codekeel/serve.py, src/codekeel/web]
     claim: 登记多个仓库并限制可读路径，提供只读网页与接口。
     home: [仓库登记]
   entry.marglot:
