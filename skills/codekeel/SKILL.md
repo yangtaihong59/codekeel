@@ -15,7 +15,13 @@ Start every task with **one** `codekeel` command instead of repo-wide `rg`/`find
 3. **Trace only when needed**: Run `codekeel trace <id> --in --depth 2` only when `影响面` is `中`/`大` or changing a signature/Port.
 4. **Verify after edits**: Run `codekeel check` (when available) and keep docstring notes (`Why`/`Invariant`/`Effects`/`Dispatches`) aligned.
 
-5. **Before restructuring** (splitting, merging or moving modules, or when asked about architecture): Run `codekeel advise` (`--subsystem <id>` to narrow). Each item gives evidence, its source, and when to ignore it. It is advice, not an order: check the cited lines, then tell the user which items you would act on and why. Add `accepted_advice` entries to `codekeel.yaml` only when the user agrees.
+5. **Before restructuring** (splitting, merging or moving modules, or when asked about architecture): Run `codekeel advise` (`--subsystem <id>` to narrow) and `codekeel check --suggest-split <path_or_subsystem>` for monoliths (`LCOM4 >= 3` or `> 1,000` LOC). Each item gives evidence, MFAS cut edges or cohesion islands, its source, and when to ignore it. It is advice, not an order: check the cited lines, then tell the user which items you would act on and why. Add `accepted_advice` entries to `codekeel.yaml` only when the user agrees.
+
+## Division of Labor with Mounted Open-Source Tools
+
+- **Symbol-level references & safe renaming**: Prefer compiler LSP / `Serena` MCP when available (or feed a SCIP / `clangd` index into CodeKeel via `--scip` / `adapters.scip`).
+- **Single-language import walls**: Mount `Tach` (`tach.toml`) or `dependency-cruiser` (`.dependency-cruiser.*`) via `codekeel check --with-external-gates` rather than duplicating single-language import rules.
+- **5-level business architecture, cross-language bridges & anti-corruption**: Use **CodeKeel** for subsystem maps (L0–L4), Frontend ↔ HTTP ↔ Backend ↔ AFSIM WSF/UtScript stitching, K1–K8 + `planned:true` preflight, MFAS cycle breaking, dominator bypasses, and LCOM4/min-cut split guidance.
 
 ## Blind Spots & Untrusted Data
 

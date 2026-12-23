@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
-from codekeel.check.advice import run_advice
+from codekeel.check.advice import compute_split_suggestion, run_advice
 from codekeel.check.runner import run_check
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.view.cards import (
@@ -40,11 +41,17 @@ class CodeKeelQueryService:
         config_path: str | Path | None = None,
         db_path: str | Path | None = None,
         readonly_index: bool = False,
+        scip_paths: Sequence[str | Path] = (),
+        clangd_paths: Sequence[str | Path] = (),
+        compile_commands: str | Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.config_path = Path(config_path) if config_path is not None else None
         self.db_path = Path(db_path) if db_path is not None else None
         self.readonly_index = readonly_index
+        self.scip_paths = tuple(scip_paths)
+        self.clangd_paths = tuple(clangd_paths)
+        self.compile_commands = compile_commands
 
     def _open(self):
         return open_fresh_index(
@@ -52,6 +59,9 @@ class CodeKeelQueryService:
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            scip_paths=self.scip_paths,
+            clangd_paths=self.clangd_paths,
+            compile_commands=self.compile_commands,
         )
 
     def orient(self, query: str) -> QueryResult:
@@ -174,9 +184,11 @@ class CodeKeelQueryService:
         update_lock: bool = False,
         stats: bool = False,
         compare_split: str | None = None,
+        suggest_split: str | None = None,
+        with_external_gates: bool = False,
         subsystem: str | None = None,
     ) -> tuple[QueryResult, int]:
-        """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, and depth checks."""
+        """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, depth, min-cut split & external gates."""
         return run_check(
             self.repo_root,
             config_path=self.config_path,
@@ -187,8 +199,19 @@ class CodeKeelQueryService:
             update_lock_flag=update_lock,
             stats=stats,
             compare_split=compare_split,
+            suggest_split=suggest_split,
+            with_external_gates=with_external_gates,
+            scip_paths=self.scip_paths,
+            clangd_paths=self.clangd_paths,
+            compile_commands=self.compile_commands,
             subsystem=subsystem,
         )
+
+    def suggest_split(self, target: str) -> dict | None:
+        """Compute a rustworkx Min-Cut / Connected-Components split suggestion for a file or subsystem."""
+        with self._open() as ctx:
+            suggestion = compute_split_suggestion(ctx.conn, ctx.config, ctx.repo_root, target)
+            return suggestion.to_dict() if suggestion is not None else None
 
     def advise(self, *, subsystem: str | None = None) -> QueryResult:
         """按架构经典给出四条建议（A1–A4）；只提醒，不影响 check 的结果。"""

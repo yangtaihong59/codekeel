@@ -22,6 +22,7 @@ from codekeel.repos import (
     api_edge_drilldown,
     api_list_repos,
     api_resolve_link,
+    api_suggest_split,
     api_tree,
 )
 from codekeel.view import QueryError
@@ -31,6 +32,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 _STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/vendor/elk.bundled.js": ("vendor/elk.bundled.js", "application/javascript; charset=utf-8"),
     "/codekeel-core.js": ("codekeel-core.js", "application/javascript; charset=utf-8"),
     "/codekeel-graph.js": ("codekeel-graph.js", "application/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
@@ -176,6 +178,13 @@ def create_server(
 
                 if route == "/api/codekeel/advise":
                     self._send_json(HTTPStatus.OK, api_advise(registry, _q("repo")))
+                    return
+
+                if route == "/api/codekeel/suggest-split":
+                    target = _q("target") or ""
+                    if not target:
+                        raise QueryError("suggest-split 需要 target 参数")
+                    self._send_json(HTTPStatus.OK, api_suggest_split(registry, _q("repo"), target=target))
                     return
 
                 if route == "/api/codekeel/link":

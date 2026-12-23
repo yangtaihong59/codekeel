@@ -70,6 +70,10 @@
       panY: 24,
       showAll: false,
       showSupport: false,
+      layoutEngine: typeof global.ELK === 'function' ? 'elk' : 'compact',
+      layoutRenderToken: 0,
+      mfasHighlight: null,
+      splitSuggestions: new Map(),
       layout: null,
       destroyed: false,
     };
@@ -111,13 +115,17 @@
           '  </select>'
         : '',
       '  <button type="button" class="ck-status-pill ck-check-pill" title="查看 K1-K8 检查结果">检查中…</button>',
-      '  <button type="button" class="ck-status-pill ck-advice-pill" title="按架构经典给出的建议；只供参考，不算检查失败">建议…</button>',
+      '  <button type="button" class="ck-status-pill ck-advice-pill" title="架构防腐建议 (A1–A5)：MFAS 破环、Code Maat 热点、LCOM4 内聚；只供参考">架构防腐建议…</button>',
       '</div>',
       '<div class="ck-body">',
       '  <section class="ck-main-pane">',
       '    <div class="ck-subbar">',
       '      <div class="ck-breadcrumbs"></div>',
       '      <div class="ck-graph-controls" hidden>',
+      '        <select class="ck-select ck-layout-select" aria-label="布局引擎" title="选择图形布局引擎">',
+      '          <option value="elk">ELK 正交</option>',
+      '          <option value="compact">紧凑分层</option>',
+      '        </select>',
       '        <label class="ck-check"><input type="checkbox" class="ck-show-support"> 测试与工具</label>',
       '        <label class="ck-check"><input type="checkbox" class="ck-show-all"> 全部连接</label>',
       '        <button type="button" class="ck-btn ck-zoom-out" title="缩小">−</button>',
@@ -148,8 +156,17 @@
     const legendEl = container.querySelector('.ck-graph-legend');
     const showAllEl = container.querySelector('.ck-show-all');
     const showSupportEl = container.querySelector('.ck-show-support');
+    const layoutSelectEl = container.querySelector('.ck-layout-select');
     const drilldownEl = container.querySelector('.ck-drilldown-panel');
     const cardPaneEl = container.querySelector('.ck-card-pane');
+
+    if (layoutSelectEl) {
+      layoutSelectEl.value = state.layoutEngine;
+      layoutSelectEl.addEventListener('change', () => {
+        state.layoutEngine = layoutSelectEl.value;
+        void renderGraph();
+      });
+    }
 
     if (themeSelect) {
       themeSelect.value = state.theme;
@@ -252,12 +269,14 @@
 
     async function loadAdvice() {
       state.adviceData = null;
-      advicePill.textContent = '建议…';
+      state.mfasHighlight = null;
+      state.splitSuggestions.clear();
+      advicePill.textContent = '架构防腐建议…';
       const repo = state.repo;
       const data = await fetchJson('/advise' + qs({ repo }));
       if (state.destroyed || repo !== state.repo) return;
       state.adviceData = data;
-      advicePill.textContent = data.ok ? `建议：${data.advice.length} 条` : '建议：读取失败';
+      advicePill.textContent = data.ok ? `架构防腐建议：${data.advice.length} 条` : '架构防腐建议：读取失败';
     }
 
     async function loadTreeRoot() {
@@ -414,7 +433,7 @@
       treeScrollEl.innerHTML = renderTreeNodes(state.treeRoots);
     }
 
-    function renderGraph() {
+    async function renderGraph() {
       const g = state.graphData;
       legendEl.textContent = '';
       state.layout = null;
@@ -432,12 +451,19 @@
         graphWrapEl.innerHTML = '<div class="ck-empty">当前范围没有可展示的内容。</div>';
         return;
       }
-      const lay = global.CodeKeelGraph.layout(nodes, edges, { layers: g.layers });
+      const token = ++state.layoutRenderToken;
+      let lay;
+      if (state.view === 'graph' && state.layoutEngine === 'elk' && typeof global.CodeKeelGraph.layoutWithElk === 'function') {
+        lay = await global.CodeKeelGraph.layoutWithElk(nodes, edges, { layers: g.layers });
+        if (state.destroyed || token !== state.layoutRenderToken) return;
+      } else {
+        lay = global.CodeKeelGraph.layout(nodes, edges, { layers: g.layers });
+      }
       state.layout = lay;
       if (state.view === 'matrix') {
         graphWrapEl.innerHTML = global.CodeKeelGraph.renderMatrix(lay, nodes, edges);
       } else {
-        graphWrapEl.innerHTML = global.CodeKeelGraph.renderSvg(lay, nodes, state.selectedNode);
+        graphWrapEl.innerHTML = global.CodeKeelGraph.renderSvg(lay, nodes, state.selectedNode, state.mfasHighlight);
         fitGraph();
         applyFocus(null);
       }
@@ -454,6 +480,7 @@
       if (count('cycle')) parts.push(`<span class="is-odd"><i class="ck-key is-cycle"></i>互相依赖 ${count('cycle')} 处</span>`);
       if (count('upward')) parts.push(`<span class="is-odd"><i class="ck-key is-upward"></i>内层依赖外层 ${count('upward')} 处</span>`);
       if (state.view === 'graph') {
+        if (lay.engine === 'elk') parts.push('<span>布局：ELK 分层正交</span>');
         if (count('implied') && !state.showAll) {
           parts.push(`<span>另有 ${count('implied')} 条连接已收起（两端已有间接路径），选中节点时显示</span>`);
         }
@@ -665,7 +692,10 @@
 
     function renderAdvicePanel() {
       const data = state.adviceData;
-      if (!data) return;
+      if (!data) {
+        cardPaneEl.innerHTML = '<div class="ck-empty">正在计算架构防腐建议（A1–A5）…</div>';
+        return;
+      }
       if (!data.ok) {
         cardPaneEl.innerHTML = `<div class="ck-empty">${escHtml(data.error || '架构建议读取失败')}</div>`;
         return;
@@ -675,11 +705,56 @@
       const groups = [...byRule.values()].map((items) => {
         const rule = items[0];
         const cases = items
-          .map((a) => {
+          .map((a, idx) => {
             const links = a.about
               .map((id) => `<button type="button" class="ck-link-btn" data-card-node="${escHtml(id)}">${escHtml(id)}</button>`)
               .join(' ');
-            return `<li>${links}<div class="ck-advice-facts">${a.facts.map(escHtml).join('\n')}</div></li>`;
+            const meta = a.metadata || {};
+            const actionBtns = [];
+            if (a.rule === 'A2' && meta.mfas && Array.isArray(meta.mfas.edges) && meta.mfas.edges.length) {
+              const cutKeys = meta.mfas.edges.map((e) => `${e.src}=>${e.dst}`).join(',');
+              const cycleNodes = a.about.join(',');
+              const firstArc = meta.mfas.edges[0];
+              actionBtns.push(
+                `<button type="button" class="ck-btn ck-advice-action" data-highlight-mfas="${escHtml(cutKeys)}" ` +
+                  `data-cycle-nodes="${escHtml(cycleNodes)}" data-mfas-src="${escHtml(firstArc.src)}" data-mfas-dst="${escHtml(firstArc.dst)}">` +
+                  `在导图高亮 MFAS 破环边（${meta.mfas.edges.length} 条）</button>`
+              );
+            }
+            const splitTarget = meta.suggest_split_target || (a.rule === 'A5' ? a.about[0] : null);
+            if (splitTarget) {
+              actionBtns.push(
+                `<button type="button" class="ck-btn ck-advice-action" data-suggest-split="${escHtml(splitTarget)}" data-split-slot="${escHtml(a.rule + '-' + idx)}">` +
+                  `最小割拆分建议</button>`
+              );
+            }
+            const cachedSplit = splitTarget ? state.splitSuggestions.get(splitTarget) : null;
+            let splitHtml = '';
+            if (cachedSplit) {
+              if (cachedSplit.error) {
+                splitHtml = `<div class="ck-split-box">${escHtml(cachedSplit.error)}</div>`;
+              } else if (cachedSplit.suggestion) {
+                const s = cachedSplit.suggestion;
+                const methodText = s.method === 'connected_components' ? '连通分量零割' : 'Stoer-Wagner 最小割';
+                const partsHtml = (s.partitions || [])
+                  .map(
+                    (p) =>
+                      `<div class="ck-split-part"><strong>分区 ${p.index} (${escHtml(p.suggested_label)})</strong> ` +
+                      `<span class="ck-badge">L${p.line_range[0]}-L${p.line_range[1]}</span> ` +
+                      `<span class="ck-badge">${p.symbol_count} 符号</span>` +
+                      `<div class="ck-advice-facts">${escHtml((p.symbol_names || []).slice(0, 8).join('、'))}</div></div>`
+                  )
+                  .join('');
+                splitHtml =
+                  `<div class="ck-split-box">` +
+                  `<div class="ck-split-head">${escHtml(methodText)} · 跨分区割边 ${s.cross_cut_edges} 条 · LCOM4=${s.lcom4}</div>` +
+                  `${partsHtml}</div>`;
+              }
+            }
+            const actionsRow = actionBtns.length
+              ? `<div class="ck-advice-actions">${actionBtns.join(' ')}</div>`
+              : '';
+            return `<li>${links}<div class="ck-advice-facts">${a.facts.map(escHtml).join('\n')}</div>${actionsRow}${splitHtml}</li>`;
           })
           .join('');
         return [
@@ -690,6 +765,21 @@
           `<ul class="ck-advice-cases">${cases}</ul></div>`,
         ].join('');
       });
+
+      const bypasses = data.encapsulation_bypasses || [];
+      const bypassHtml = bypasses.length
+        ? `<div class="ck-card-section"><h4>支配树封装绕过（Lengauer-Tarjan，${bypasses.length}）</h4><ul class="ck-advice-cases">` +
+          bypasses
+            .slice(0, 8)
+            .map(
+              (b) =>
+                `<li><button type="button" class="ck-link-btn" data-card-node="${escHtml(b.subsystem)}">${escHtml(b.subsystem)}</button>` +
+                `<div class="ck-advice-facts">外部调用方 ${escHtml((b.bypass_callers || []).join('、'))} 绕过门面 ${escHtml(b.gateway)} 直接访问 ${escHtml(b.internal_target)}</div></li>`
+            )
+            .join('') +
+          '</ul></div>'
+        : '';
+
       const notes = [
         ...data.accepted.map((a) => `已接受：${a.rule} ${a.about.join('、')}；理由：${a.why}`),
         ...data.accepted_outdated.map((a) => `已接受但不再出现，可删去：${a.rule} ${a.about.join('、')}`),
@@ -697,12 +787,34 @@
       ];
       cardPaneEl.innerHTML = [
         '<div class="ck-card-header">',
-        `  <div class="ck-card-title">架构建议（${escHtml(state.repo)}）</div>`,
-        `  <div class="ck-card-sub">${data.advice.length} 条 · 只供参考，不算检查失败</div>`,
+        `  <div class="ck-card-title">架构防腐建议 A1–A5（${escHtml(state.repo)}）</div>`,
+        `  <div class="ck-card-sub">${data.advice.length} 条 · rustworkx MFAS / Code Maat / Emerge LCOM4 · 只供参考</div>`,
         '</div>',
-        groups.join('') || '<div class="ck-empty">没有新的建议。</div>',
+        groups.join('') || '<div class="ck-empty">没有新的架构防腐提醒。</div>',
+        bypassHtml,
         `<div class="ck-card-section ck-advice-facts">${notes.map(escHtml).join('\n')}</div>`,
       ].join('\n');
+    }
+
+    async function highlightMfasOnGraph(cutKeys, cycleNodes, firstSrc, firstDst) {
+      state.mfasHighlight = { cutEdges: cutKeys, cycleNodes };
+      state.view = 'graph';
+      updateViewButtons();
+      if (state.level !== 1 || state.scope !== null) {
+        await loadGraph(1, null);
+      } else {
+        await renderGraph();
+      }
+      if (firstSrc && firstDst) {
+        await loadEdgeDrilldown({ src: firstSrc, dst: firstDst });
+      }
+    }
+
+    async function loadSplitSuggestion(target) {
+      const data = await fetchJson('/suggest-split' + qs({ repo: state.repo, target }));
+      if (state.destroyed) return;
+      state.splitSuggestions.set(target, data.ok ? data : { error: data.error || '无法生成拆分建议' });
+      renderAdvicePanel();
     }
 
     // ------------------------------------------------------------------
@@ -786,6 +898,20 @@
         drilldownEl.hidden = true;
         state.selectedEdgeKey = null;
         applyFocus(null);
+        return;
+      }
+
+      const mfasBtn = t.closest('[data-highlight-mfas]');
+      if (mfasBtn && mfasBtn.dataset.highlightMfas) {
+        const cutKeys = mfasBtn.dataset.highlightMfas.split(',').filter(Boolean);
+        const cycleNodes = (mfasBtn.dataset.cycleNodes || '').split(',').filter(Boolean);
+        void highlightMfasOnGraph(cutKeys, cycleNodes, mfasBtn.dataset.mfasSrc || '', mfasBtn.dataset.mfasDst || '');
+        return;
+      }
+
+      const splitBtn = t.closest('[data-suggest-split]');
+      if (splitBtn && splitBtn.dataset.suggestSplit) {
+        void loadSplitSuggestion(splitBtn.dataset.suggestSplit);
         return;
       }
 

@@ -7,11 +7,15 @@ import json
 import sqlite3
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+from codekeel.adapters.compiler_index import (
+    discover_compiler_index_files,
+    merge_compiler_indexes,
+)
 from codekeel.config import (
     CodeKeelConfig,
     discover_source_files,
@@ -52,12 +56,20 @@ from codekeel.resolve.typescript import resolve_typescript_repo
 COMBINED_FACTS_VERSION = f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}:cpp{CPP_FACTS_VERSION}"
 
 
-def _facts_version(cfg: CodeKeelConfig) -> str:
-    # Configured HTTP clients decide which calls the Python extractor records, so facts cached
-    # under a different client list are as stale as facts from an older extractor.
-    if not cfg.http_clients:
-        return COMBINED_FACTS_VERSION
-    return f"{COMBINED_FACTS_VERSION}:http={','.join(sorted(set(cfg.http_clients)))}"
+def _facts_version(
+    cfg: CodeKeelConfig,
+    *,
+    compiler_files: Sequence[tuple[str, Path]] = (),
+) -> str:
+    # Configured HTTP clients and mounted compiler indexes affect the extracted/merged graph,
+    # so changing either invalidates cached index state cleanly.
+    parts = [COMBINED_FACTS_VERSION]
+    if cfg.http_clients:
+        parts.append(f"http={','.join(sorted(set(cfg.http_clients)))}")
+    if compiler_files:
+        digests = [f"{kind}:{p.name}:{_sha256_file(p)[:12]}" for kind, p in compiler_files]
+        parts.append("comp=" + ",".join(digests))
+    return ":".join(parts)
 
 
 @dataclass(frozen=True)
@@ -122,6 +134,9 @@ class IndexBuilder:
         extractor: Callable[[Path, str, str], FileFacts] | None = None,
         ts_extractor: Callable[[Path, str, str], TSFileFacts] | None = None,
         cpp_extractor: Callable[[Path, str, str], CppFileFacts] | None = None,
+        scip_paths: Sequence[str | Path] = (),
+        clangd_paths: Sequence[str | Path] = (),
+        compile_commands: str | Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.config_path = Path(config_path) if config_path is not None else None
@@ -129,6 +144,9 @@ class IndexBuilder:
         self._extractor = extractor
         self._ts_extractor = ts_extractor
         self._cpp_extractor = cpp_extractor
+        self._scip_paths = tuple(scip_paths)
+        self._clangd_paths = tuple(clangd_paths)
+        self._compile_commands = compile_commands
 
     def _scan_files(self) -> dict[str, str]:
         rel_paths = discover_source_files(self.repo_root, include_typescript=True, include_cpp=True)
@@ -169,7 +187,14 @@ class IndexBuilder:
         added = tuple(sorted(p for p in current_hashes if p not in stored_files))
         deleted = tuple(sorted(p for p in stored_files if p not in current_hashes))
         # An index written by another extractor version answers with that version's rules for every file.
-        outdated = meta.get("facts_version") != _facts_version(cfg)
+        compiler_files = discover_compiler_index_files(
+            self.repo_root,
+            cfg,
+            scip_paths=self._scip_paths,
+            clangd_paths=self._clangd_paths,
+            compile_commands=self._compile_commands,
+        )
+        outdated = meta.get("facts_version") != _facts_version(cfg, compiler_files=compiler_files)
         modified = tuple(
             sorted(
                 p
@@ -267,7 +292,14 @@ class IndexBuilder:
             sys.stderr.write(msg + "\n")
 
         cached_facts: dict[str, tuple[str, str]] = {}
-        facts_version = _facts_version(cfg)
+        compiler_files = discover_compiler_index_files(
+            self.repo_root,
+            cfg,
+            scip_paths=self._scip_paths,
+            clangd_paths=self._clangd_paths,
+            compile_commands=self._compile_commands,
+        )
+        facts_version = _facts_version(cfg, compiler_files=compiler_files)
         version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
         # Facts cached by an older extractor are stale even when the file SHA is unchanged.
         force = force or version_row is None or version_row[0] != facts_version
@@ -367,6 +399,21 @@ class IndexBuilder:
             cpp_scope_to_node_id = cpp_resolved.scope_to_node_id
             cpp_class_by_qual = cpp_resolved.class_by_qual
             cpp_class_by_short = cpp_resolved.class_by_short
+
+        # 2c. Merge compiler-grade SCIP / clangd symbol & reference indexes (`confidence='确定'`)
+        compiler_merge = merge_compiler_indexes(
+            self.repo_root,
+            cfg,
+            merged_nodes_by_id,
+            merged_edges,
+            scip_paths=self._scip_paths,
+            clangd_paths=self._clangd_paths,
+            compile_commands=self._compile_commands,
+        )
+        for n in compiler_merge.nodes_added:
+            if n.id not in merged_nodes_by_id:
+                merged_nodes_by_id[n.id] = n
+        merged_edges.extend(compiler_merge.edges_added)
 
         # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
         py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
@@ -486,6 +533,7 @@ class IndexBuilder:
                     ("facts_version", facts_version),
                     ("config_sha", cfg.config_sha),
                     ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
+                    ("compiler_sources", json.dumps(list(compiler_merge.sources_used), ensure_ascii=False)),
                 ],
             )
 

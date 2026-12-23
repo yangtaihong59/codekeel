@@ -109,7 +109,20 @@ class FlowConfig:
     steps: tuple[str, ...]
 
 
-ADVICE_RULES: tuple[str, ...] = ("A1", "A2", "A3", "A4")
+ADVICE_RULES: tuple[str, ...] = ("A1", "A2", "A3", "A4", "A5")
+
+
+@dataclass(frozen=True)
+class AdaptersConfig:
+    """Optional `adapters:` stanza mounting external open-source indexers and boundary linters."""
+
+    scip: tuple[str, ...] = ()
+    clangd: tuple[str, ...] = ()
+    compile_commands: str | None = None
+    tach: bool = False
+    tach_config: str | None = None
+    dependency_cruiser: bool = False
+    dependency_cruiser_config: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +150,7 @@ class CodeKeelConfig:
     http_clients: tuple[str, ...] = ()
     openapi: str | None = None
     wsf_bridge: bool | None = None
+    adapters: AdaptersConfig = field(default_factory=AdaptersConfig)
     auto_partitioned: bool = False
     config_sha: str = ""
     config_path: str | None = None
@@ -173,6 +187,46 @@ def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
 
 def _zone_from_subsystem_id(sub_id: str) -> str:
     return sub_id.split(".", 1)[0] if "." in sub_id else sub_id
+
+
+def _parse_adapters(raw: Any) -> AdaptersConfig:
+    if raw is None:
+        return AdaptersConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("'adapters' must be a mapping")
+
+    def _path_tuple(val: Any, name: str) -> tuple[str, ...]:
+        if val is None:
+            return ()
+        if isinstance(val, str):
+            norm = normalize_rel_path(val)
+            return (norm,) if norm else ()
+        if isinstance(val, list) and all(isinstance(x, str) for x in val):
+            return tuple(n for x in val if (n := normalize_rel_path(x)))
+        raise ConfigError(f"Field '{name}' must be a path string or list of path strings")
+
+    scip = _path_tuple(raw.get("scip"), "adapters.scip")
+    clangd = _path_tuple(raw.get("clangd"), "adapters.clangd")
+    cc_raw = raw.get("compile_commands")
+    compile_commands = normalize_rel_path(str(cc_raw)) if isinstance(cc_raw, str) and cc_raw.strip() else None
+
+    tach_raw = raw.get("tach")
+    tach = bool(tach_raw) if tach_raw is not None else False
+    tach_config = normalize_rel_path(tach_raw) if isinstance(tach_raw, str) and tach_raw.strip() else None
+
+    dc_raw = raw.get("dependency_cruiser")
+    dependency_cruiser = bool(dc_raw) if dc_raw is not None else False
+    dependency_cruiser_config = normalize_rel_path(dc_raw) if isinstance(dc_raw, str) and dc_raw.strip() else None
+
+    return AdaptersConfig(
+        scip=scip,
+        clangd=clangd,
+        compile_commands=compile_commands,
+        tach=tach,
+        tach_config=tach_config,
+        dependency_cruiser=dependency_cruiser,
+        dependency_cruiser_config=dependency_cruiser_config,
+    )
 
 
 def _parse_accepted_advice(raw: Any) -> tuple[AcceptedAdvice, ...]:
@@ -342,6 +396,7 @@ def parse_config_dict(
         http_clients=http_clients,
         openapi=openapi,
         wsf_bridge=wsf_bridge,
+        adapters=_parse_adapters(data.get("adapters")),
         auto_partitioned=False,
         config_sha=config_sha,
         config_path=config_path,

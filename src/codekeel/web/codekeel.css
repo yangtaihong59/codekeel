@@ -170,6 +170,11 @@
 .ck-advice-cases { margin: 0; padding: 0; list-style: none; }
 .ck-advice-cases li { padding: 6px 0; border-top: 1px solid var(--ck-border); }
 .ck-advice-facts { color: var(--ck-muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ck-advice-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.ck-advice-action { padding: 2px 8px; font-size: 11.5px; border-color: var(--ck-accent); color: var(--ck-accent); }
+.ck-split-box { margin-top: 8px; padding: 7px 9px; border-radius: 5px; background: var(--ck-surface); border: 1px solid var(--ck-border); }
+.ck-split-head { font-size: 11.5px; font-weight: 600; color: var(--ck-accent); margin-bottom: 5px; }
+.ck-split-part { padding: 4px 0; border-top: 1px dashed var(--ck-border); font-size: 11.5px; }
 .ck-status-pill.is-ok { color: var(--ck-ok); }
 .ck-status-pill.is-err { color: var(--ck-err); border-color: var(--ck-err); }
 
@@ -374,6 +379,7 @@
 .ck-node-box { fill: var(--ck-elev); stroke: var(--ck-border); stroke-width: 1.2; }
 .ck-node:hover .ck-node-box { stroke: var(--ck-text); }
 .ck-node.is-selected .ck-node-box { stroke: var(--ck-text); stroke-width: 2; }
+.ck-node.is-cycle-member .ck-node-box { stroke: var(--ck-err); stroke-width: 1.8; }
 .ck-node.is-planned .ck-node-box { stroke-dasharray: 6 4; }
 .ck-node.is-external .ck-node-box { fill: var(--ck-bg); }
 .ck-node-title { fill: var(--ck-text); font-family: var(--ck-font-mono); font-size: 12.5px; font-weight: 600; }
@@ -396,6 +402,9 @@
 .ck-svg .ck-edge.is-out .ck-edge-line { opacity: 1; marker-end: url(#ck-arrow-out); }
 .ck-svg .ck-edge.is-in .ck-edge-line { opacity: 1; marker-end: url(#ck-arrow-in); }
 .ck-svg .ck-edge:is(:hover, .is-picked) .ck-edge-line { opacity: 1; stroke-width: 3; }
+.ck-svg .ck-edge.is-mfas-cut { --ck-line: var(--ck-err); display: inline; }
+.ck-svg .ck-edge.is-mfas-cut .ck-edge-line { opacity: 1; stroke-width: 3.4; stroke-dasharray: 7 4; marker-end: url(#ck-arrow-warn); }
+.ck-svg .ck-edge.is-mfas-cut .at-dst { display: inline; }
 
 .ck-arrow-main path { fill: var(--ck-edge-certain); }
 .ck-arrow-warn path { fill: var(--ck-err); }

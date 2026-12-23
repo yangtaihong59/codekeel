@@ -422,82 +422,93 @@ class _CppRepoResolver:
     ) -> str | None:
         """Resolve a C++ class/type name strictly within C++ visibility rules.
 
-        Requires the target class to be in `from_file`, in its transitive `#include` closure,
-        explicitly forward-declared in `from_file` (or its includes), or explicitly namespace-qualified
-        (`ns::Class`). Never resolves an unqualified template parameter (`NodeType`) to an unrelated
-        class in an unincluded namespace/module.
+        For unqualified bare names (`Data`, `Configuration`), strictly scopes lookup to:
+        1. `from_file` and its `#include` closure (checking enclosing namespace prefixes first),
+        2. Namespace-scoped forward declarations visible in `from_file` or its `#include` closure.
+        Never falls back to repo-wide short-name or unrelated global-namespace matches when an
+        unqualified name is not in the file's `#include` closure or matching namespace forward decl.
         """
         name = raw_name.strip().lstrip(":")
         if not name:
             return None
 
-        # Candidate search order: active_ns::name, exact qualname, short name
-        cands: list[str] = []
-        matched_by_short_only = False
+        direct_incs = self.file_includes.get(from_file, set())
+        trans_incs = self._transitive_includes(from_file)
+
+        def _pick_in_closure(cands: list[str]) -> str | None:
+            if not cands:
+                return None
+            same_file = [c for c in cands if self.class_file.get(c) == from_file]
+            if len(same_file) == 1:
+                return same_file[0]
+            if direct_incs:
+                in_direct = [c for c in cands if self.class_file.get(c) in direct_incs]
+                if len(in_direct) == 1:
+                    return in_direct[0]
+            if trans_incs:
+                in_trans = [c for c in cands if self.class_file.get(c) in trans_incs]
+                if len(in_trans) == 1:
+                    return in_trans[0]
+                if len(in_trans) > 1:
+                    sub = self.file_subsystem.get(from_file, "")
+                    same_sub_t = [
+                        c for c in in_trans if self.file_subsystem.get(self.class_file.get(c, ""), "") == sub
+                    ]
+                    if len(same_sub_t) == 1:
+                        return same_sub_t[0]
+                    hdrs_t = [
+                        c for c in (same_sub_t or in_trans) if self.facts_by_path[self.class_file[c]].is_header
+                    ]
+                    if len(hdrs_t) == 1:
+                        return hdrs_t[0]
+            return None
+
+        # Build enclosing namespace lookup sequence (innermost -> outermost -> global)
+        qualified_probes: list[str] = []
         if active_ns and "::" not in name:
             parts = active_ns.split("::")
             for k in range(len(parts), 0, -1):
-                q = "::".join(parts[:k]) + "::" + name
-                if q in self.class_by_qual:
-                    cands = self.class_by_qual[q]
-                    break
-        if not cands and name in self.class_by_qual:
-            cands = self.class_by_qual[name]
-        if not cands and "::" not in name and name in self.class_by_short:
-            cands = self.class_by_short[name]
-            matched_by_short_only = True
-        if not cands:
-            return None
+                qualified_probes.append("::".join(parts[:k]) + "::" + name)
+        qualified_probes.append(name)
 
-        # Visibility filter: same file -> direct include -> transitive include -> forward-declared
-        same_file = [c for c in cands if self.class_file.get(c) == from_file]
-        if len(same_file) == 1:
-            return same_file[0]
+        # 1. Search strictly inside `from_file` + `#include` closure first (namespace-scoped)
+        for qname in qualified_probes:
+            cands = self.class_by_qual.get(qname)
+            if cands:
+                hit = _pick_in_closure(cands)
+                if hit is not None:
+                    return hit
 
-        direct_incs = self.file_includes.get(from_file, set())
-        if direct_incs:
-            in_direct = [c for c in cands if self.class_file.get(c) in direct_incs]
-            if len(in_direct) == 1:
-                return in_direct[0]
+        if "::" not in name and name in self.class_by_short:
+            # Allow short-name match ONLY inside the `#include` closure (e.g. `using namespace` in header)
+            hit = _pick_in_closure(self.class_by_short[name])
+            if hit is not None:
+                return hit
 
-        trans_incs = self._transitive_includes(from_file)
-        if trans_incs:
-            in_trans = [c for c in cands if self.class_file.get(c) in trans_incs]
-            if len(in_trans) == 1:
-                return in_trans[0]
-            if len(in_trans) > 1:
-                # Prefer same subsystem or header inside transitive includes
-                sub = self.file_subsystem.get(from_file, "")
-                same_sub_t = [c for c in in_trans if self.file_subsystem.get(self.class_file.get(c, ""), "") == sub]
-                if len(same_sub_t) == 1:
-                    return same_sub_t[0]
-                hdrs_t = [c for c in (same_sub_t or in_trans) if self.facts_by_path[self.class_file[c]].is_header]
-                if len(hdrs_t) == 1:
-                    return hdrs_t[0]
-                return None
-
-        # Explicitly forward-declared in this file or an included header (e.g. `class WsfTrack;`)
+        # 2. Explicitly forward-declared in `from_file` or its `#include` closure:
+        #    match the innermost namespace prefix that actually has a forward declaration,
+        #    preventing `namespace wkf::bm { struct Configuration; }` from matching `::Configuration`.
         fwds = self._visible_forward_decls(from_file)
-        is_fwd = name in fwds or (bool(active_ns) and f"{active_ns}::{name}" in fwds)
-        if is_fwd:
-            # Prefer matching namespace (or global namespace for global forward decls)
-            ns_ok = [
-                c
-                for c in cands
-                if (not matched_by_short_only)
-                or self.class_ns.get(c, "") in ("", active_ns)
-            ]
-            if len(ns_ok) == 1:
-                return ns_ok[0]
-            hdrs_f = [c for c in ns_ok if self.facts_by_path[self.class_file[c]].is_header]
-            if len(hdrs_f) == 1:
-                return hdrs_f[0]
+        for qname in qualified_probes:
+            if qname not in fwds:
+                continue
+            cands = self.class_by_qual.get(qname, [])
+            if len(cands) == 1:
+                return cands[0]
+            if len(cands) > 1:
+                hdrs_f = [c for c in cands if self.facts_by_path[self.class_file[c]].is_header]
+                if len(hdrs_f) == 1:
+                    return hdrs_f[0]
+            # Forward declaration was explicitly scoped to `qname` (e.g. `wkf::bm::Configuration`)
+            # and no definition with that qualified name exists — stop instead of falling back to global!
             return None
 
-        # Explicit namespace-qualified name (e.g. `ut::OrbitalState`, `wsf::cyber::Attack`):
-        # allow unique repo match even if an intermediate include was via external/generated header.
-        if "::" in name and len(cands) == 1:
-            return cands[0]
+        # 3. Explicit namespace-qualified name (e.g. `ut::OrbitalState`, `wsf::cyber::Attack`):
+        #    allow unique repo match even if an intermediate include was via external/generated header.
+        if "::" in name:
+            cands = self.class_by_qual.get(name, [])
+            if len(cands) == 1:
+                return cands[0]
 
         return None
 

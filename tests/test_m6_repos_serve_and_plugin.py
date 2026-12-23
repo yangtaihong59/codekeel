@@ -264,11 +264,13 @@ def test_frontend_js_syntax_and_marglot_plugin_static_invariants(tmp_path: Path)
     fake_marglot = tmp_path / "marglot_root"
     fake_marglot.mkdir()
     written = install_marglot_assets(fake_marglot)
-    assert len(written) == 4
+    assert len(written) == 6
+    assert (fake_marglot / "static" / "shell" / "apps" / "codekeel-elk.js").is_file()
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel-graph.js").is_file()
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel-core.js").is_file()
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel.js").is_file()
     assert (fake_marglot / "static" / "codekeel.css").is_file()
+    assert (fake_marglot / "static" / "codekeel-favicon.svg").is_file()
 
 
 def test_web_check_reports_the_same_result_as_the_cli(tmp_path: Path) -> None:

@@ -17,7 +17,15 @@ except ImportError:  # pragma: no cover - optional dependency [ts]
     _ts_lang = None  # type: ignore[assignment]
     HAS_TREE_SITTER = False
 
-TS_FACTS_VERSION = "2"
+TS_FACTS_VERSION = "3"
+
+# TS 5.x grammar constructs not yet supported by tree-sitter-typescript 0.23.x:
+# 1) Inline `import("...").Type` in generic/indexed/array type positions
+# 2) `export type * [as ns] from "..."`
+_TS_INLINE_IMPORT_TYPE_RE = re.compile(
+    r"""(?<!typeof\s)\bimport\(\s*(["'])([^"']+)\1\s*\)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"""
+)
+_TS_EXPORT_TYPE_STAR_RE = re.compile(r"""(\bexport\s+)(type)(\s+\*)""")
 
 _UPPER_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
 _HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
@@ -1371,6 +1379,49 @@ class _TSModuleExtractor:
         )
 
 
+def _normalize_ts5_type_constructs(
+    source: str,
+) -> tuple[str, list[TSImportFact], set[int]]:
+    """Normalize valid TS 5.x `import("...").Type` and `export type *` for tree-sitter-typescript 0.23.
+
+    Preserves exact line numbers and character lengths so every extracted line number remains
+    identical to the original source, while capturing inline `import_type` dependencies and
+    `export type *` type-only flags.
+    """
+    inline_imports: list[TSImportFact] = []
+    type_only_star_lines: set[int] = set()
+
+    def _replace_inline_import(match: re.Match[str]) -> str:
+        module = match.group(2)
+        sym_name = match.group(3)
+        line = source.count("\n", 0, match.start()) + 1
+        inline_imports.append(
+            TSImportFact(
+                module=module,
+                name=sym_name,
+                local_name=sym_name,
+                is_type_only=True,
+                is_namespace=False,
+                line=line,
+            )
+        )
+        prefix_len = match.start(3) - match.start(0)
+        # Preserve any newlines inside the `import(...)` call so line numbers never shift
+        prefix_raw = source[match.start(0) : match.start(3)]
+        blanked = "".join("\n" if ch == "\n" else " " for ch in prefix_raw)
+        assert len(blanked) == prefix_len
+        return blanked + sym_name
+
+    def _replace_export_type_star(match: re.Match[str]) -> str:
+        line = source.count("\n", 0, match.start()) + 1
+        type_only_star_lines.add(line)
+        return match.group(1) + (" " * len(match.group(2))) + match.group(3)
+
+    normalized = _TS_INLINE_IMPORT_TYPE_RE.sub(_replace_inline_import, source)
+    normalized = _TS_EXPORT_TYPE_STAR_RE.sub(_replace_export_type_star, normalized)
+    return normalized, inline_imports, type_only_star_lines
+
+
 def extract_typescript_source(source: str, rel_path: str, sha: str) -> TSFileFacts:
     """Parse TypeScript/TSX source string via tree-sitter and return TSFileFacts."""
     line_count = len(source.splitlines())
@@ -1388,8 +1439,43 @@ def extract_typescript_source(source: str, rel_path: str, sha: str) -> TSFileFac
     tree = parser.parse(src_bytes)
     parse_error = _first_error(tree.root_node, src_bytes)
 
+    extra_inline_imports: list[TSImportFact] = []
+    type_only_star_lines: set[int] = set()
+    if parse_error is not None:
+        normalized, extra_inline_imports, type_only_star_lines = _normalize_ts5_type_constructs(source)
+        if normalized != source:
+            norm_bytes = normalized.encode("utf-8")
+            norm_tree = parser.parse(norm_bytes)
+            norm_err = _first_error(norm_tree.root_node, norm_bytes)
+            if norm_err is None:
+                src_bytes = norm_bytes
+                tree = norm_tree
+                parse_error = None
+
     extractor = _TSModuleExtractor(src_bytes, rel_path)
     extractor.extract(tree.root_node)
+
+    # Merge any inline `import("...").Type` imports (deduplicated) and mark `export type *` lines
+    imports_out = list(extractor.imports)
+    seen_imps = {(i.module, i.name, i.local_name, i.line) for i in imports_out}
+    for imp in extra_inline_imports:
+        key = (imp.module, imp.name, imp.local_name, imp.line)
+        if key not in seen_imps:
+            seen_imps.add(key)
+            imports_out.append(imp)
+
+    reexports_out = [
+        TSReexportFact(
+            module=r.module,
+            name=r.name,
+            as_name=r.as_name,
+            is_type_only=True if r.line in type_only_star_lines else r.is_type_only,
+            is_star=r.is_star,
+            is_namespace=r.is_namespace,
+            line=r.line,
+        )
+        for r in extractor.reexports
+    ]
 
     return TSFileFacts(
         path=rel_path,
@@ -1400,8 +1486,8 @@ def extract_typescript_source(source: str, rel_path: str, sha: str) -> TSFileFac
         module_doc=extractor.module_doc,
         module_doc_line=extractor.module_doc_line,
         symbols=tuple(extractor.symbols),
-        imports=tuple(extractor.imports),
-        reexports=tuple(extractor.reexports),
+        imports=tuple(imports_out),
+        reexports=tuple(reexports_out),
         local_exports=tuple(extractor.local_exports),
         calls=tuple(extractor.calls),
         type_refs=tuple(extractor.type_refs),

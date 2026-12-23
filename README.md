@@ -61,10 +61,25 @@ codekeel check     # 按 8 条规则检查，如依赖方向、循环导入、�
 ## 听听架构经典怎么说
 
 ```bash
-codekeel advise
+codekeel advise                              # A1–A5 架构防腐建议（MFAS 破环、Code Maat 热点、Emerge LCOM4）
+codekeel check --suggest-split <文件或子系统>  # rustworkx 最小割 / 连通分量高内聚拆分方案
+codekeel check --with-external-gates         # 联合运行 Tach / dependency-cruiser 单语言边界门禁
+codekeel --scip index.scip orient <符号>      # 挂载 SCIP / clangd 编译器级索引（confidence=确定）
 ```
 
-列出四类值得留意的地方：模块太浅、子系统互相依赖、总是一起改却分在两处、很多人依赖的部分经常变。每条都写明事实与位置、出自哪本书、什么情况下可以不听。它只是提醒，不会让检查失败；决定不改的，把理由写进 `codekeel.yaml` 的 `accepted_advice`，以后就不再重复。
+列出五类值得留意的地方：模块太浅（A1）、子系统互相依赖（A2，由 `rustworkx` 精确计算最小反馈弧集 MFAS 定位真正破环切口）、总是一起改却分在两处（A3）、很多人依赖的逻辑热点经常变（A4，经 Code Maat 复杂度过滤纯数据表）、职责混杂（A5，Emerge LCOM4 内部孤岛检测）。每条都写明事实与位置、出自哪本书、什么情况下可以不听。它只是提醒，不会让检查失败；决定不改的，把理由写进 `codekeel.yaml` 的 `accepted_advice`，以后就不再重复。
+
+## 两层定位与工具分工
+
+CodeKeel 采用**上层核心价值 + 下层挂载成熟开源引擎**的两层架构：
+
+- **上层（CodeKeel 核心）**：业务架构防腐与坏味道治理（K1–K8、`planned:true` 预检、A1–A5 建议）、跨语言与领域桥接（Frontend ↔ HTTP ↔ Backend ↔ AFSIM WSF/UtScript C++）、五层子系统蓝图与双视图网页 / Marglot 插件。
+- **下层（`src/codekeel/adapters/` 挂载引擎）**：
+  - `rustworkx`：强连通分量、最小反馈弧集（MFAS）、Lengauer–Tarjan 支配树封装绕过、个性化 PageRank 排序、Stoer–Wagner 最小割拆分；
+  - `SCIP` / `clangd`：可选挂载编译器级精确索引（`adapters.scip` / `adapters.clangd` / `--scip` / `--compile-commands`）；
+  - `Tach` / `dependency-cruiser`：可选挂载单语言导入墙门禁（`--with-external-gates`）；
+  - `elkjs`：网页端离线分层正交图布局。
+- **协作分工**：符号级精确跳转与重命名优先交给编译器 LSP / `Serena`；单语言导入墙可交给 `Tach` / `dependency-cruiser`；跨语言全局架构地图、业务边界守护与反腐建议交给 `CodeKeel`。
 
 ## 接入 AI 代理
 

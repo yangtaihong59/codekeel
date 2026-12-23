@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
+from codekeel.adapters.graph_engine import personalized_pagerank
 from codekeel.config import CodeKeelConfig, normalize_rel_path
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.index.schema import NodeRecord
@@ -81,22 +82,77 @@ def _qualname(node: NodeRecord) -> str:
     return node.name
 
 
+_PPR_EDGE_WEIGHTS: dict[str, float] = {
+    "call": 1.0,
+    "implement": 0.9,
+    "inherit": 0.9,
+    "provide": 0.9,
+    "consume": 0.9,
+    "register": 0.8,
+    "use_type": 0.6,
+    "import": 0.4,
+    "reexport": 0.4,
+}
+
+
+def _compute_local_ppr(
+    conn: sqlite3.Connection,
+    seed_nodes: list[NodeRecord],
+) -> dict[str, float]:
+    """Compute Aider-style Personalized PageRank via `rustworkx` over the 1-hop/2-hop neighborhood."""
+    if not seed_nodes:
+        return {}
+    seeds: dict[str, float] = {}
+    query_ids: set[str] = set()
+    for idx, n in enumerate(seed_nodes[:24]):
+        weight = 1.0 / (1.0 + 0.35 * idx)
+        seeds[n.id] = max(seeds.get(n.id, 0.0), weight)
+        query_ids.add(n.id)
+        if n.path and n.path != n.id:
+            query_ids.add(n.path)
+
+    if not query_ids:
+        return {}
+    id_list = sorted(query_ids)[:120]
+    placeholders = ",".join("?" for _ in id_list)
+    rows = conn.execute(
+        f"""
+        SELECT src, dst, kind FROM edges
+        WHERE (src IN ({placeholders}) OR dst IN ({placeholders}))
+          AND kind IN ('call', 'implement', 'inherit', 'provide', 'consume', 'register', 'use_type', 'import', 'reexport')
+        LIMIT 2500
+        """,
+        (*id_list, *id_list),
+    ).fetchall()
+    if not rows:
+        return {}
+
+    weighted_edges: list[tuple[str, str, float]] = []
+    for r in rows:
+        w = _PPR_EDGE_WEIGHTS.get(str(r["kind"]), 0.4)
+        weighted_edges.append((str(r["src"]), str(r["dst"]), w))
+    return personalized_pagerank(weighted_edges, seeds, alpha=0.85, reverse_weight_ratio=0.35)
+
+
 def _rank_matches(
     conn: sqlite3.Connection,
     matches: list[NodeRecord],
     *,
     prefer_non_test: bool = False,
+    use_ppr: bool = False,
 ) -> tuple[NodeRecord, ...]:
     use_counts = production_use_counts(conn, matches)
     dedup: dict[str, NodeRecord] = {}
     for n in matches:
         dedup[n.id] = n
+    unique_matches = list(dedup.values())
+    ppr_scores = _compute_local_ppr(conn, unique_matches) if (use_ppr and len(unique_matches) > 1) else {}
     ordered = sorted(
-        dedup.values(),
+        unique_matches,
         key=lambda n: (
             1 if (prefer_non_test and is_test_file(n.path)) else 0,
             -n.is_public,
-            -use_counts.get(n.id, 0),
+            -(use_counts.get(n.id, 0) + round(ppr_scores.get(n.id, 0.0) * 10.0, 4)),
             KIND_SORT_RANK.get(n.kind, 9),
             n.id,
         ),
@@ -274,18 +330,43 @@ def resolve_target(
         ]
         return MatchResult(query=q, tier=4, matches=(tier4[0], *_rank_matches(conn, others)))
     if tier4:
-        return MatchResult(query=q, tier=4, matches=_rank_matches(conn, tier4, prefer_non_test=prefer_non_test))
+        return MatchResult(
+            query=q,
+            tier=4,
+            matches=_rank_matches(conn, tier4, prefer_non_test=prefer_non_test, use_ppr=True),
+        )
 
     # ------------------------------------------------------------------
-    # Tier 5: Keyword search. Evidence of relevance, never of identity: callers must present
-    #         even a single hit as a candidate.
+    # Tier 5: Keyword search blended with Personalized PageRank structural centrality.
+    #         Evidence of relevance, never of identity: callers must present even a single hit as a candidate.
     # ------------------------------------------------------------------
     found = search_keywords(conn, config, nodes, q, aliases_by_node)
+    ranked_t5 = found.nodes
+    if len(ranked_t5) > 1:
+        ppr = _compute_local_ppr(conn, list(ranked_t5[:MAX_CANDIDATES * 2]))
+        if ppr:
+            # Blend lexical rank with Aider-style Personalized PageRank without demoting non-test over test
+            max_ppr = max((ppr.get(n.id, 0.0) for n in ranked_t5[:MAX_CANDIDATES * 2]), default=0.0) or 1.0
+            top_slice = list(ranked_t5[: MAX_CANDIDATES * 2])
+            tail_slice = list(ranked_t5[MAX_CANDIDATES * 2 :])
+            lex_pos = {item.id: idx for idx, item in enumerate(top_slice)}
+            top_slice.sort(
+                key=lambda item: (
+                    1 if (prefer_non_test and is_test_file(item.path)) else 0,
+                    round(
+                        0.72 * (lex_pos[item.id] / max(1, len(top_slice)))
+                        - 0.28 * (ppr.get(item.id, 0.0) / max_ppr),
+                        6,
+                    ),
+                    item.id,
+                )
+            )
+            ranked_t5 = (*top_slice, *tail_slice)
     return MatchResult(
         query=q,
-        tier=5 if found.nodes else 0,
-        matches=found.nodes,
-        partial_fallback=found.partial and bool(found.nodes),
+        tier=5 if ranked_t5 else 0,
+        matches=ranked_t5,
+        partial_fallback=found.partial and bool(ranked_t5),
         hits=found.hits,
     )
 
@@ -527,6 +608,14 @@ def orient_query(ctx: IndexContext, query: str) -> QueryResult:
         result = render_l2(ctx, node.id, namesakes=[n.id for n in match_result.namesakes])
     else:
         result = render_node_card(ctx, node)
+    ppr_scores = _compute_local_ppr(ctx.conn, [node])
+    if ppr_scores:
+        ppr_neighbors = [
+            {"id": nid, "score": round(score, 4)}
+            for nid, score in sorted(ppr_scores.items(), key=lambda x: (-x[1], x[0]))
+            if nid != node.id
+        ][:8]
+        result.data["ppr_related"] = ppr_neighbors
     result.data["query"] = query
     result.data["matched_tier"] = match_result.tier
     return result

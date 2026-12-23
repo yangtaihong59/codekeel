@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from codekeel.adapters.external_gates import run_external_gates
+from codekeel.adapters.graph_engine import SplitSuggestion
+from codekeel.check.advice import compute_split_suggestion
 from codekeel.check.baseline import (
     BASELINABLE_RULES,
     LockDiff,
@@ -22,7 +26,7 @@ from codekeel.check.history import (
     compute_since_stale_notes,
     compute_split_comparison,
 )
-from codekeel.check.model import CheckIssue
+from codekeel.check.model import CheckIssue, RuleGap
 from codekeel.check.render import CheckReport, render_check_report, render_k1_failure
 from codekeel.check.rules import (
     GAPS_AFTER_K1_FAILURE,
@@ -50,6 +54,11 @@ def run_check(
     update_lock_flag: bool = False,
     stats: bool = False,
     compare_split: str | None = None,
+    suggest_split: str | None = None,
+    with_external_gates: bool = False,
+    scip_paths: Sequence[str | Path] = (),
+    clangd_paths: Sequence[str | Path] = (),
+    compile_commands: str | Path | None = None,
     subsystem: str | None = None,
 ) -> tuple[QueryResult, int]:
     """Run CodeKeel M5 checks and return `(QueryResult, exit_code)` (`0` pass, `1` new error)."""
@@ -70,6 +79,9 @@ def run_check(
             config_path=config_path,
             db_path=db_path,
             readonly_index=readonly_index,
+            scip_paths=scip_paths,
+            clangd_paths=clangd_paths,
+            compile_commands=compile_commands,
         )
     except ConfigError as exc:
         k1 = CheckIssue(
@@ -87,6 +99,26 @@ def run_check(
         all_issues = evaluate_rules(ctx.conn, ctx.config, root)
         file_paths = [str(row["path"]) for row in ctx.conn.execute("SELECT path FROM files")]
         rule_gaps = find_rule_gaps(ctx.config, file_paths)
+
+        external_gates_run: list[str] = []
+        if with_external_gates:
+            ext_res = run_external_gates(root, ctx.config)
+            all_issues.extend(
+                CheckIssue(
+                    rule=f.rule,
+                    code=f.code,
+                    severity=f.severity,
+                    src=f.src,
+                    dst=f.dst,
+                    message=f.message,
+                    path=f.path,
+                    line=f.line,
+                    confidence=f.confidence,
+                )
+                for f in ext_res.issues
+            )
+            rule_gaps.extend(RuleGap(rule=g.rule, status=g.status, reason=g.reason) for g in ext_res.gaps)
+            external_gates_run = list(ext_res.gates_run)
 
         # Baseline handling (K5..K8 only, by (rule, src, dst) triple — zero line numbers)
         bl_path = default_baseline_path(root)
@@ -157,6 +189,10 @@ def run_check(
                 sorted(ctx.config.subsystems),
             )
 
+        split_suggestion: SplitSuggestion | None = None
+        if suggest_split:
+            split_suggestion = compute_split_suggestion(ctx.conn, ctx.config, root, suggest_split)
+
         report = CheckReport(
             issues=issues,
             rule_gaps=rule_gaps,
@@ -170,6 +206,8 @@ def run_check(
             note_diags=note_diags,
             depth_stats=depth_stats,
             split_cmp=split_cmp,
+            split_suggestion=split_suggestion,
+            external_gates_run=tuple(external_gates_run),
             stale_warning=ctx.stale_warning,
             stale_count=ctx.stale_count,
         )

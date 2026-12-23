@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from codekeel.adapters.graph_engine import SplitSuggestion
 from codekeel.check.baseline import BASELINABLE_RULES, LockDiff
 from codekeel.check.history import StaleNotePrompt
 from codekeel.check.model import CheckIssue, RuleGap
@@ -36,6 +37,8 @@ class CheckReport:
     split_cmp: SplitComparison | None
     stale_warning: str | None
     stale_count: int
+    split_suggestion: SplitSuggestion | None = None
+    external_gates_run: tuple[str, ...] = ()
 
     @property
     def new_errors(self) -> list[CheckIssue]:
@@ -124,6 +127,7 @@ def render_check_report(report: CheckReport) -> QueryResult:
             *_since_section(report),
             *_depth_section(report.depth_stats),
             *_split_section(report.split_cmp),
+            *_split_suggestion_section(report.split_suggestion),
         ],
         suffix_lines=[
             "下一步  修复新增错误后重新运行 codekeel check" if report.exit_code else "结论  已生效的规则未发现新增错误"
@@ -153,6 +157,8 @@ def render_check_report(report: CheckReport) -> QueryResult:
         "note_diagnostics": report.note_diags,
         "depth_stats": [d.to_dict() for d in report.depth_stats],
         "split_comparison": report.split_cmp.to_dict() if report.split_cmp is not None else None,
+        "split_suggestion": report.split_suggestion.to_dict() if report.split_suggestion is not None else None,
+        "external_gates_run": list(report.external_gates_run),
         "provenance": SOURCE_DATA_NOTICE,
         "stale_count": report.stale_count,
         "stale_warning": report.stale_warning,
@@ -319,6 +325,34 @@ def _split_section(split_cmp: SplitComparison | None) -> list[TruncatableSection
             header=f"拆分前后对比（{split_cmp.scope}，第 8.4 节）",
             items=cmp_items,
             follow_up="codekeel check --stats",
+            priority=4,
+            item_unit="项",
+        )
+    ]
+
+
+def _split_suggestion_section(suggestion: SplitSuggestion | None) -> list[TruncatableSection]:
+    if suggestion is None:
+        return []
+    method_label = "连通分量零割拆分" if suggestion.method == "connected_components" else "Stoer-Wagner 最小割拆分"
+    items = [
+        f"  目标        {suggestion.target}（{suggestion.symbol_count} 个符号，LCOM4 = {suggestion.lcom4}，{method_label}）",
+        f"  跨分区割边  {suggestion.cross_cut_edges} 条（权重 {suggestion.cross_cut_weight:.1f}）",
+    ]
+    for part in suggestion.partitions:
+        preview = "、".join(part.symbol_names[:6]) + (
+            f" 等 {len(part.symbol_names)} 个" if len(part.symbol_names) > 6 else ""
+        )
+        items.append(
+            f"  分区 {part.index} [{part.suggested_label}]  L{part.line_min}-L{part.line_max}  "
+            f"内部边 {part.internal_edges}  符号: {preview}"
+        )
+    return [
+        TruncatableSection(
+            key="split_suggestion",
+            header=f"模块最小割拆分建议（rustworkx，共 {len(suggestion.partitions)} 个高内聚分区）",
+            items=items,
+            follow_up=f"codekeel check --suggest-split {suggestion.target} --json",
             priority=4,
             item_unit="项",
         )

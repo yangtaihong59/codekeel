@@ -144,6 +144,19 @@ def _add_common_options(parser: argparse.ArgumentParser, *, is_subparser: bool) 
         help="不自动写入或重建索引，仅以只读方式查询现有 index.db",
     )
     parser.add_argument(
+        "--scip",
+        dest="scip",
+        action="append",
+        default=argparse.SUPPRESS if is_subparser else [],
+        help="可选挂载 SCIP 编译器级索引文件（.scip 或 .scip.json，可多次传入）",
+    )
+    parser.add_argument(
+        "--compile-commands",
+        dest="compile_commands",
+        default=str_default,
+        help="可选 C/C++ compile_commands.json 所在目录或路径（发现配套 clangd/SCIP 索引）",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         default=bool_default,
@@ -203,6 +216,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="与指定 git 提交对比拆分前后的接口负担、透传率与跨文件连接（第 8.4 节）",
     )
+    p_check.add_argument(
+        "--suggest-split",
+        dest="suggest_split",
+        default=None,
+        help="使用 rustworkx 最小割 / 连通分量为指定大文件或子系统生成高内聚拆分方案",
+    )
+    p_check.add_argument(
+        "--with-external-gates",
+        dest="with_external_gates",
+        action="store_true",
+        help="同时运行已配置/检测到的外部单语言边界门禁（Tach / dependency-cruiser）并合并报告",
+    )
     p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split 配合筛选单个子系统")
 
     # advise
@@ -250,6 +275,8 @@ def _make_service(args: argparse.Namespace) -> CodeKeelQueryService:
         config_path=args.config,
         db_path=args.db_path,
         readonly_index=bool(args.readonly_index),
+        scip_paths=tuple(getattr(args, "scip", ()) or ()),
+        compile_commands=getattr(args, "compile_commands", None),
     )
 
 
@@ -325,6 +352,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 update_lock=bool(args.update_lock),
                 stats=bool(args.stats),
                 compare_split=args.compare_split,
+                suggest_split=args.suggest_split,
+                with_external_gates=bool(args.with_external_gates),
                 subsystem=args.subsystem,
             )
             if args.json:

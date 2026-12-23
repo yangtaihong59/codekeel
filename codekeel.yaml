@@ -48,6 +48,12 @@ subsystems:
     paths: [src/codekeel/index/schema.py]
     claim: 定义节点、连接等固定数据结构及索引表，是各层交接的唯一格式。
     home: [索引格式, 节点, 连接]
+  adapters.graph:
+    layer: 0
+    role: 适配
+    paths: [src/codekeel/adapters/__init__.py, src/codekeel/adapters/graph_engine.py]
+    claim: 挂载 rustworkx 高性能图计算内核（最小反馈弧集、支配树、个性化 PageRank、最小割拆分）。
+    home: [图计算内核, 最小反馈弧集, 支配树]
 
   extract:
     layer: 1
@@ -55,6 +61,13 @@ subsystems:
     paths: [src/codekeel/extract]
     claim: 只看单个文件，把源码变成可缓存的事实；不判断跨文件关系。
     home: [单文件事实, 函数备注]
+    may_use: [base.config, base.store]
+  adapters.compiler:
+    layer: 1
+    role: 适配
+    paths: [src/codekeel/adapters/compiler_index.py]
+    claim: 挂载 SCIP 与 clangd 编译器级索引导入器，提供确定可信度的符号与跨文件引用。
+    home: [SCIP 索引, clangd 索引]
     may_use: [base.config, base.store]
 
   graph.resolve:
@@ -95,6 +108,12 @@ subsystems:
     paths: [src/codekeel/service.py]
     claim: 各入口共用的查询服务，把请求交给对应的卡片或检查。
     home: [查询服务]
+  adapters.gates:
+    layer: 3
+    role: 适配
+    paths: [src/codekeel/adapters/external_gates.py]
+    claim: 挂载 Tach 与 dependency-cruiser 等单语言边界门禁，将结果归一化汇入 check 报告。
+    home: [外部边界门禁]
 
   entry.cli:
     layer: 4

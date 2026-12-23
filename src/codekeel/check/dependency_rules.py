@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from codekeel.adapters.graph_engine import strongly_connected_components
 from codekeel.check.model import DEPENDENCY_KINDS, IMPORT_KINDS, CheckIssue, RuleContext
 from codekeel.view.impact import is_test_file
 
@@ -254,55 +255,8 @@ def check_write_in_read(ctx: RuleContext) -> Iterator[CheckIssue]:
 
 
 def strongly_connected(graph: dict[str, set[str]]) -> list[list[str]]:
-    """Deterministic iterative Tarjan SCC returning sorted components of size >= 2."""
-    index_counter = 0
-    indices: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    sccs: list[list[str]] = []
-
-    all_nodes = sorted(set(graph.keys()) | {dst for dsts in graph.values() for dst in dsts})
-    for start in all_nodes:
-        if start in indices:
-            continue
-        call_stack: list[tuple[str, list[str], int]] = [(start, sorted(graph.get(start, ())), 0)]
-        indices[start] = lowlink[start] = index_counter
-        index_counter += 1
-        stack.append(start)
-        on_stack.add(start)
-
-        while call_stack:
-            v, nbrs, idx = call_stack[-1]
-            if idx < len(nbrs):
-                call_stack[-1] = (v, nbrs, idx + 1)
-                w = nbrs[idx]
-                if w not in indices:
-                    indices[w] = lowlink[w] = index_counter
-                    index_counter += 1
-                    stack.append(w)
-                    on_stack.add(w)
-                    call_stack.append((w, sorted(graph.get(w, ())), 0))
-                elif w in on_stack:
-                    lowlink[v] = min(lowlink[v], indices[w])
-            else:
-                call_stack.pop()
-                if call_stack:
-                    parent = call_stack[-1][0]
-                    lowlink[parent] = min(lowlink[parent], lowlink[v])
-                if lowlink[v] == indices[v]:
-                    comp: list[str] = []
-                    while True:
-                        w = stack.pop()
-                        on_stack.remove(w)
-                        comp.append(w)
-                        if w == v:
-                            break
-                    if len(comp) >= 2:
-                        sccs.append(sorted(comp))
-
-    sccs.sort(key=lambda c: tuple(c))
-    return sccs
+    """Return sorted strongly connected components of size >= 2 via mounted `rustworkx` engine."""
+    return strongly_connected_components(graph)
 
 
 @dataclass(frozen=True)

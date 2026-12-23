@@ -13,7 +13,7 @@
   const GAP_Y = 40;
   const BAND_GAP = 14;
   const BAND_PAD = 13;
-  const GUTTER = 118; // 左侧层名
+  const GUTTER = 148; // 左侧层名
   const MAX_PER_ROW = 7;
 
   const edgeKey = (e) => `${e.src}=>${e.dst}`;
@@ -338,12 +338,149 @@
       width: maxX + shift + BAND_PAD,
       height: Math.max(0, y - BAND_GAP),
       titled,
+      engine: 'compact',
+      orthogonal: false,
       bands: outBands,
       nodes: new Map(nodes.map((n) => [n.id, { x: item.get(n.id).cx - NODE_W / 2, y: item.get(n.id).y, cx: item.get(n.id).cx }])),
       order: best.flat().filter((it) => !it.lane).map((it) => it.id),
       edges: routeEdges(usable, kinds, lanes, item, rowOf),
       crossings: bestCross,
     };
+  }
+
+  /**
+   * Mount Slot D: Offline `elkjs` layered orthogonal layout (`BRANDES_KOEPF` + `LAYER_SWEEP` +
+   * native layer partitioning). Gracefully falls back to synchronous `layout()` if ELK is absent.
+   */
+  async function layoutWithElk(nodes, edges, options) {
+    const opts = options || {};
+    const ElkCtor = opts.ELK || (typeof global !== 'undefined' && global.ELK);
+    const base = layout(nodes, edges, opts);
+    if (typeof ElkCtor !== 'function' || !nodes.length) {
+      return base;
+    }
+
+    const known = new Set(nodes.map((n) => n.id));
+    const usable = edges.filter((e) => known.has(e.src) && known.has(e.dst) && e.src !== e.dst);
+    const bands = makeBands(nodes, usable, opts.layers);
+    const bandOf = new Map();
+    bands.forEach((b, i) => b.nodes.forEach((n) => bandOf.set(n.id, i)));
+    const kindByKey = new Map(base.edges.map((r) => [r.key, r.kind]));
+    const titled = bands.some((b) => b.title);
+
+    // Feed non-implied edges into ELK so crossing minimization optimizes the primary architectural spine
+    const primaryEdges = usable.filter((e) => kindByKey.get(edgeKey(e)) !== 'implied');
+    const elkGraph = {
+      id: 'codekeel-root',
+      layoutOptions: {
+        'elk.algorithm': 'layered',
+        'elk.direction': 'DOWN',
+        'elk.edgeRouting': 'ORTHOGONAL',
+        'elk.partitioning.activate': bands.length > 1 ? 'true' : 'false',
+        'elk.spacing.nodeNode': String(GAP_X),
+        'elk.spacing.edgeNode': '18',
+        'elk.spacing.edgeEdge': '12',
+        'elk.layered.spacing.nodeNodeBetweenLayers': String(GAP_Y + 14),
+        'elk.layered.spacing.edgeNodeBetweenLayers': '20',
+        'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
+        'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
+        'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+      },
+      children: nodes.map((n) => ({
+        id: n.id,
+        width: NODE_W,
+        height: NODE_H,
+        layoutOptions:
+          bands.length > 1 ? { 'elk.partitioning.partition': String(bandOf.get(n.id) || 0) } : {},
+      })),
+      edges: primaryEdges.map((e) => ({
+        id: edgeKey(e),
+        sources: [e.src],
+        targets: [e.dst],
+      })),
+    };
+
+    try {
+      const elk = new ElkCtor();
+      const laid = await elk.layout(elkGraph);
+      const shiftX = titled ? GUTTER : BAND_PAD;
+      const shiftY = BAND_PAD;
+
+      const nodePos = new Map();
+      let maxX = 0;
+      let maxY = 0;
+      for (const ch of laid.children || []) {
+        const x = (ch.x || 0) + shiftX;
+        const y = (ch.y || 0) + shiftY;
+        nodePos.set(ch.id, { x, y, cx: x + NODE_W / 2 });
+        maxX = Math.max(maxX, x + NODE_W);
+        maxY = Math.max(maxY, y + NODE_H);
+      }
+
+      // Compute clean horizontal band containers from ELK's partitioned node coordinates
+      const outBands = [];
+      for (let bi = 0; bi < bands.length; bi++) {
+        const b = bands[bi];
+        const ys = b.nodes.map((n) => nodePos.get(n.id)).filter(Boolean);
+        if (!ys.length) continue;
+        const y0 = Math.min(...ys.map((p) => p.y)) - BAND_PAD;
+        const y1 = Math.max(...ys.map((p) => p.y + NODE_H)) + BAND_PAD;
+        outBands.push({ title: b.title, sub: b.sub, outer: Boolean(b.outer), y0, y1 });
+      }
+
+      const elkSectionByKey = new Map();
+      for (const ee of laid.edges || []) {
+        if (ee.sections && ee.sections.length) {
+          const sec = ee.sections[0];
+          const pts = [
+            [sec.startPoint.x + shiftX, sec.startPoint.y + shiftY],
+            ...(sec.bendPoints || []).map((bp) => [bp.x + shiftX, bp.y + shiftY]),
+            [sec.endPoint.x + shiftX, sec.endPoint.y + shiftY],
+          ];
+          for (const pt of pts) {
+            maxX = Math.max(maxX, pt[0] + 12);
+            maxY = Math.max(maxY, pt[1] + 12);
+          }
+          elkSectionByKey.set(ee.id, pts);
+        }
+      }
+
+      const outEdges = usable.map((e) => {
+        const key = edgeKey(e);
+        const kind = kindByKey.get(key) || 'main';
+        const elkPts = elkSectionByKey.get(key);
+        if (elkPts && elkPts.length >= 2) {
+          return { edge: e, key, kind, points: elkPts, orthogonal: true };
+        }
+        // Implied edges: clean direct connector between ELK-placed endpoints
+        const s = nodePos.get(e.src);
+        const t = nodePos.get(e.dst);
+        const down = s.y <= t.y;
+        const pts = down
+          ? [[s.cx, s.y + NODE_H], [t.cx, t.y]]
+          : [[s.cx, s.y], [t.cx, t.y + NODE_H]];
+        return { edge: e, key, kind, points: pts, orthogonal: false };
+      });
+
+      const order = [...nodePos.entries()]
+        .sort((a, b) => a[1].y - b[1].y || a[1].x - b[1].x || a[0].localeCompare(b[0]))
+        .map(([id]) => id);
+
+      return {
+        width: Math.max(maxX + BAND_PAD, (laid.width || 0) + shiftX + BAND_PAD),
+        height: Math.max(maxY + BAND_PAD, (laid.height || 0) + shiftY * 2),
+        titled,
+        engine: 'elk',
+        orthogonal: true,
+        bands: outBands,
+        nodes: nodePos,
+        order,
+        edges: outEdges,
+        crossings: base.crossings,
+      };
+    } catch (_err) {
+      return base;
+    }
   }
 
   /** 端口沿节点边缘排开；线段在行间用竖直切线的曲线连接。 */
@@ -388,7 +525,33 @@
     });
   }
 
-  function pathOf(points) {
+  function pathOfOrthogonal(points, radius) {
+    if (points.length <= 2) {
+      return `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)} L ${points[points.length - 1][0].toFixed(1)} ${points[points.length - 1][1].toFixed(1)}`;
+    }
+    const r = radius == null ? 6 : radius;
+    let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
+    for (let i = 1; i < points.length - 1; i++) {
+      const [px, py] = points[i - 1];
+      const [cx, cy] = points[i];
+      const [nx, ny] = points[i + 1];
+      const d1 = Math.hypot(cx - px, cy - py);
+      const d2 = Math.hypot(nx - cx, ny - cy);
+      if (d1 < 1 || d2 < 1) continue;
+      const rad = Math.min(r, d1 / 2, d2 / 2);
+      const bx = cx - ((cx - px) / d1) * rad;
+      const by = cy - ((cy - py) / d1) * rad;
+      const ax = cx + ((nx - cx) / d2) * rad;
+      const ay = cy + ((ny - cy) / d2) * rad;
+      d += ` L ${bx.toFixed(1)} ${by.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)}, ${ax.toFixed(1)} ${ay.toFixed(1)}`;
+    }
+    const last = points[points.length - 1];
+    d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
+    return d;
+  }
+
+  function pathOf(points, orthogonal) {
+    if (orthogonal) return pathOfOrthogonal(points, 6);
     let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`;
     for (let i = 1; i < points.length; i++) {
       const [x0, y0] = points[i - 1];
@@ -460,30 +623,42 @@
 
   const MARKERS = ['main', 'warn', 'out', 'in'];
 
-  function renderSvg(lay, nodes, selectedId) {
+  function renderSvg(lay, nodes, selectedId, highlight) {
+    const hl = highlight || {};
+    const mfasEdgeSet = new Set(hl.cutEdges || []);
+    const cycleNodeSet = new Set(hl.cycleNodes || []);
     const bands = lay.bands
       .filter((b) => b.title)
-      .map(
-        (b) =>
+      .map((b) => {
+        const titleLines = wrapText(b.title, 10.5, 2);
+        const cy = (b.y0 + b.y1) / 2;
+        const baseY = cy - ((titleLines.length - 1) * 7.5) - (b.sub ? 8 : 0);
+        const titleSvg = titleLines
+          .map((t, i) => `<text class="ck-band-title" x="14" y="${(baseY + i * 15).toFixed(1)}">${esc(t)}</text>`)
+          .join('');
+        const subY = baseY + titleLines.length * 15 + 2;
+        return (
           `<g class="ck-band${b.outer ? ' is-outer' : ''}">` +
           `<rect class="ck-band-box" x="0" y="${b.y0}" width="${lay.width}" height="${b.y1 - b.y0}"></rect>` +
-          `<text class="ck-band-title" x="16" y="${(b.y0 + b.y1) / 2 - (b.sub ? 8 : 0)}">${esc(b.title)}</text>` +
-          (b.sub ? `<text class="ck-band-sub" x="16" y="${(b.y0 + b.y1) / 2 + 11}">${esc(b.sub)}</text>` : '') +
+          titleSvg +
+          (b.sub ? `<text class="ck-band-sub" x="14" y="${subY.toFixed(1)}">${esc(b.sub)}</text>` : '') +
           '</g>'
-      )
+        );
+      })
       .join('');
 
     const edges = lay.edges
       .map((r) => {
         const sure = ((r.edge.by_confidence || {})['确定'] || 0) > 0;
-        const d = pathOf(r.points);
+        const d = pathOf(r.points, Boolean(r.orthogonal));
         const width = Math.min(3, 1.1 + 0.28 * Math.log2(r.edge.width || 1));
         const pillW = 14 + 7 * String(r.edge.width).length;
+        const isMfasCut = mfasEdgeSet.has(r.key);
         return (
-          `<g class="ck-edge is-${r.kind}${sure ? '' : ' is-soft'}" data-edge-src="${esc(r.edge.src)}" data-edge-dst="${esc(r.edge.dst)}">` +
-          `<title>${esc(`${r.edge.src} → ${r.edge.dst}：${r.edge.width} 处连接，点击查看`)}</title>` +
+          `<g class="ck-edge is-${r.kind}${sure ? '' : ' is-soft'}${isMfasCut ? ' is-mfas-cut' : ''}" data-edge-src="${esc(r.edge.src)}" data-edge-dst="${esc(r.edge.dst)}">` +
+          `<title>${esc(`${r.edge.src} → ${r.edge.dst}：${r.edge.width} 处连接${isMfasCut ? '（MFAS 最小破环切口）' : ''}，点击查看`)}</title>` +
           `<path class="ck-edge-hit" d="${d}"></path>` +
-          `<path class="ck-edge-line" d="${d}" stroke-width="${width.toFixed(2)}"></path>` +
+          `<path class="ck-edge-line" d="${d}" stroke-width="${(isMfasCut ? 3.2 : width).toFixed(2)}"></path>` +
           countPill('at-src', r.points[0], r.points[1], pillW, r.edge.width) +
           countPill('at-dst', r.points[r.points.length - 1], r.points[r.points.length - 2], pillW, r.edge.width) +
           '</g>'
@@ -498,6 +673,7 @@
         if (n.is_planned) cls.push('is-planned');
         if (n.is_external) cls.push('is-external');
         if (selectedId === n.id) cls.push('is-selected');
+        if (cycleNodeSet.has(n.id)) cls.push('is-cycle-member');
         const title = shortName(n.name || n.id, n.issue_count ? 21 : 25);
         const lines = wrapText(n.summary || (n.child_count ? `${n.child_count} 个${n.level === 0 ? '子系统' : n.level === 1 ? '文件' : '函数或类'}` : ''), 17, 2);
         const badge = n.issue_count
@@ -559,7 +735,7 @@
     return `<div class="ck-dsm-scroll"><table class="ck-dsm"><thead><tr><th class="ck-dsm-corner">行使用列</th>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
 
-  const api = { layout, renderSvg, renderMatrix, wrapText, NODE_W, NODE_H };
+  const api = { layout, layoutWithElk, renderSvg, renderMatrix, wrapText, NODE_W, NODE_H };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else global.CodeKeelGraph = api;
 })(typeof window !== 'undefined' ? window : globalThis);

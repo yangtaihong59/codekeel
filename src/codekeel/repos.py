@@ -468,6 +468,18 @@ def api_advise(registry: RepoRegistry, repo_name: str | None) -> dict[str, Any]:
     return {"ok": True, "repo": entry.name, **registry.query_service(entry).advise().data}
 
 
+def api_suggest_split(registry: RepoRegistry, repo_name: str | None, *, target: str) -> dict[str, Any]:
+    """返回基于 rustworkx 最小割 / 连通分量的模块拆分建议（只读）。"""
+    entry = registry.resolve_repo(repo_name)
+    suggestion = registry.query_service(entry).suggest_split(target)
+    return {
+        "ok": True,
+        "repo": entry.name,
+        "target": target,
+        "suggestion": suggestion,
+    }
+
+
 def api_resolve_link(
     registry: RepoRegistry,
     *,

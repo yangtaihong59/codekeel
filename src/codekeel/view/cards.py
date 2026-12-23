@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from codekeel.adapters.graph_engine import analyze_dominators
 from codekeel.config import CodeKeelConfig, format_position, load_config
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.depth import compute_subsystem_depth
@@ -88,13 +89,23 @@ def open_fresh_index(
     config_path: str | Path | None = None,
     db_path: str | Path | None = None,
     readonly_index: bool = False,
+    scip_paths: Sequence[str | Path] = (),
+    clangd_paths: Sequence[str | Path] = (),
+    compile_commands: str | Path | None = None,
 ) -> Iterator[IndexContext]:
     """Check index freshness, incrementally update when possible, and yield a read-only IndexContext."""
     root = Path(repo_root).resolve()
     if not root.exists() or not root.is_dir():
         raise QueryError(f"仓库路径不存在或不是目录：{root}")
 
-    builder = IndexBuilder(root, config_path=config_path, db_path=db_path)
+    builder = IndexBuilder(
+        root,
+        config_path=config_path,
+        db_path=db_path,
+        scip_paths=scip_paths,
+        clangd_paths=clangd_paths,
+        compile_commands=compile_commands,
+    )
     try:
         staleness = builder.check_staleness()
     except Exception as exc:
@@ -806,6 +817,30 @@ def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) 
         for e in internal_file_edges
     ]
 
+    # Lengauer-Tarjan dominator tree & encapsulation bypass analysis (rustworkx)
+    ext_callers_by_file: dict[str, list[str]] = {}
+    for e in all_edges:
+        if e["kind"] not in use_kinds:
+            continue
+        dst_file = e["dst"].split("::", 1)[0]
+        src_file = e["path"] or e["src"].split("::", 1)[0]
+        if dst_file in sub_file_set and src_file not in sub_file_set and not is_test_file(src_file):
+            ext_callers_by_file.setdefault(dst_file, []).append(src_file)
+    dom_analysis = analyze_dominators(
+        [f.path for f in sub_files if not is_test_file(f.path)],
+        [(e.src, e.dst) for e in internal_file_edges],
+        ext_callers_by_file,
+    )
+    dom_lines: list[str] = []
+    for gw, privs in list(dom_analysis.dominated_subgraphs.items())[:4]:
+        priv_names = ", ".join(Path(p).name for p in privs[:4]) + ("…" if len(privs) > 4 else "")
+        dom_lines.append(f"  门面支配  {Path(gw).name} 独占支配 {len(privs)} 个内部文件：{priv_names}")
+    for bp in dom_analysis.bypasses[:3]:
+        callers = ", ".join(Path(c).name for c in bp.bypass_callers[:3])
+        dom_lines.append(
+            f"  封装绕过  {callers} 绕过门面 {Path(bp.gateway).name} 直接访问 {Path(bp.internal_target).name}"
+        )
+
     # File list inside subsystem
     file_lines = [
         f"  {f.path}   {f.line_end} 行   {format_summary(f.summary, max_bytes=80)}"
@@ -900,7 +935,7 @@ def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) 
         TruncatableSection(
             key="depth_facts",
             header="模块事实（接口负担 / 透传率 / 使用面）",
-            items=depth_lines,
+            items=[*depth_lines, *dom_lines],
             follow_up=f"codekeel check --stats --subsystem {sub_id}",
             priority=3,
             item_unit="项",
@@ -963,6 +998,7 @@ def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) 
             for e in internal_file_edges
         ],
         "depth_facts": depth_facts.to_dict(),
+        "dominators": dom_analysis.to_dict(),
         "files": [f.path for f in sub_files],
         "namesakes": list(namesakes),
         "blind_spots": {

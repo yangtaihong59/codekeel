@@ -19,6 +19,7 @@ from codekeel.repos import (
     api_edge_drilldown,
     api_list_repos,
     api_resolve_link,
+    api_suggest_split,
     api_tree,
 )
 from codekeel.view import QueryError
@@ -27,10 +28,12 @@ from codekeel.view.cards import load_all_nodes
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 MARGLOT_ASSET_MAP: tuple[tuple[str, str], ...] = (
+    ("vendor/elk.bundled.js", "static/shell/apps/codekeel-elk.js"),
     ("codekeel-graph.js", "static/shell/apps/codekeel-graph.js"),
     ("codekeel-core.js", "static/shell/apps/codekeel-core.js"),
     ("marglot-codekeel.js", "static/shell/apps/codekeel.js"),
     ("codekeel.css", "static/codekeel.css"),
+    ("favicon.svg", "static/codekeel-favicon.svg"),
 )
 
 # Strictly <= 256 UTF-8 bytes (Section 11.1)
@@ -130,6 +133,10 @@ def setup(ctx: Any) -> None:
         @app.get("/api/codekeel/advise")
         def get_advise(repo: str | None = None) -> dict[str, Any]:
             return _call(lambda: api_advise(_get_registry(), repo))
+
+        @app.get("/api/codekeel/suggest-split")
+        def get_suggest_split(target: str, repo: str | None = None) -> dict[str, Any]:
+            return _call(lambda: api_suggest_split(_get_registry(), repo, target=target))
 
         @app.get("/api/codekeel/link")
         def get_link(repo: str, subsystem: str, symbol: str | None = None) -> dict[str, Any]:
@@ -251,6 +258,7 @@ def setup(ctx: Any) -> None:
         query=("symbol",),
         resolve=resolve_link,
     )
+    ctx.add_script("static/shell/apps/codekeel-elk.js")
     ctx.add_script("static/shell/apps/codekeel-graph.js")
     ctx.add_script("static/shell/apps/codekeel-core.js")
     ctx.add_script("static/shell/apps/codekeel.js")

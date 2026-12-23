@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - optional dependency [cpp]
     _ts_cpp = None  # type: ignore[assignment]
     HAS_TREE_SITTER_CPP = False
 
-CPP_FACTS_VERSION = "2"
+CPP_FACTS_VERSION = "3"
 
 # Neutralize C++ visibility/Qt attribute macros with equal-length ASCII spaces so
 # tree-sitter-cpp parses `class WSF_EXPORT Foo : public Bar` cleanly while preserving
@@ -971,7 +971,8 @@ class _CppExtractor:
             if fwd_name_node is not None:
                 fwd_raw = _clean_ws(_node_text(fwd_name_node, self.src)).split("<", 1)[0].strip()
                 if fwd_raw:
-                    self.forward_decls.add(fwd_raw)
+                    # Scope forward declaration strictly to its enclosing namespace so a nested
+                    # `namespace wkf::bm { struct Configuration; }` never pollutes global lookup.
                     self.forward_decls.add(self._qualify(ns_stack, fwd_raw))
             return
 

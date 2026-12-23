@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6.0",
+    "rustworkx>=0.15",
 ]
 
 [project.scripts]
@@ -46,7 +47,7 @@ where = ["src"]
 namespaces = true
 
 [tool.setuptools.package-data]
-codekeel = ["web/*.js", "web/*.css", "web/*.html", "web/*.svg"]
+codekeel = ["web/*.js", "web/*.css", "web/*.html", "web/*.svg", "web/vendor/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
