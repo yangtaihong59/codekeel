@@ -86,6 +86,60 @@ def test_mfas_pinpoints_true_cycle_breaker_over_narrow_decoy() -> None:
     assert res.total_weight == 4
 
 
+def test_graph_engine_stdlib_fallback_matches_rustworkx(monkeypatch: pytest.MonkeyPatch) -> None:
+    import codekeel.adapters.graph_engine as ge
+
+    weighted = {
+        ("ir", "planners"): 7,
+        ("planners", "registry"): 1,
+        ("registry", "terrain"): 11,
+        ("ir", "tactics"): 5,
+        ("tactics", "terrain"): 6,
+        ("terrain", "ir"): 4,
+    }
+    rx_mfas = ge.minimum_feedback_arc_set(weighted)
+    rx_dom = ge.analyze_dominators(
+        ["gw.py", "priv.py", "leaked.py"],
+        [("gw.py", "priv.py"), ("gw.py", "leaked.py")],
+        {"gw.py": ["c1.py", "c2.py"], "leaked.py": ["sneaky.py"]},
+    )
+    rx_ppr = ge.personalized_pagerank([("hub", "leaf", 1.0), ("caller", "hub", 1.0)], {"hub": 1.0})
+    rx_lcom = ge.compute_lcom4_islands(["a1", "a2", "b1", "b2"], [("a1", "a2"), ("b1", "b2")])
+    syms = [SplitSymbolInfo(f"m.py::a{i}", f"a{i}", "function", i + 1, i + 2) for i in range(3)] + [
+        SplitSymbolInfo(f"m.py::b{i}", f"b{i}", "function", i + 10, i + 11) for i in range(3)
+    ]
+    split_edges = [
+        ("m.py::a0", "m.py::a1", 3.0),
+        ("m.py::a1", "m.py::a2", 3.0),
+        ("m.py::a2", "m.py::a0", 3.0),
+        ("m.py::b0", "m.py::b1", 3.0),
+        ("m.py::b1", "m.py::b2", 3.0),
+        ("m.py::b2", "m.py::b0", 3.0),
+        ("m.py::a0", "m.py::b0", 0.5),
+    ]
+    rx_split = ge.suggest_module_split("m.py", syms, split_edges)
+
+    monkeypatch.setattr(ge, "HAS_RUSTWORKX", False)
+    py_mfas = ge.minimum_feedback_arc_set(weighted)
+    py_dom = ge.analyze_dominators(
+        ["gw.py", "priv.py", "leaked.py"],
+        [("gw.py", "priv.py"), ("gw.py", "leaked.py")],
+        {"gw.py": ["c1.py", "c2.py"], "leaked.py": ["sneaky.py"]},
+    )
+    py_ppr = ge.personalized_pagerank([("hub", "leaf", 1.0), ("caller", "hub", 1.0)], {"hub": 1.0})
+    py_lcom = ge.compute_lcom4_islands(["a1", "a2", "b1", "b2"], [("a1", "a2"), ("b1", "b2")])
+    py_split = ge.suggest_module_split("m.py", syms, split_edges)
+
+    assert py_mfas == rx_mfas
+    assert py_dom == rx_dom
+    assert py_lcom == rx_lcom
+    assert py_split is not None and rx_split is not None
+    assert py_split.cross_cut_edges == rx_split.cross_cut_edges
+    assert len(py_split.partitions) == len(rx_split.partitions)
+    assert py_ppr["hub"] > py_ppr["leaf"] > 0
+    assert abs(py_ppr["hub"] - rx_ppr["hub"]) < 0.02
+
+
 def test_mfas_large_scc_heuristic_breaks_all_cycles() -> None:
     # 15-node ring + chords (> EXACT_MFAS_MAX_NODES=12) exercises Eades-Lin-Smyth + pruning
     nodes = [f"n{i:02d}" for i in range(15)]

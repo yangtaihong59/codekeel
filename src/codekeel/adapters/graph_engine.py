@@ -1,6 +1,7 @@
 """Mount Slot A: `rustworkx` high-performance graph kernel for architectural analysis.
 
-Powers five core graph capabilities:
+Powers five core graph capabilities (using `rustworkx` whenever installed, with an automatic
+pure-Python stdlib fallback so read-only host environments without `rustworkx` keep working):
 1. Strongly Connected Components (`rustworkx.strongly_connected_components`)
 2. Minimum Feedback Arc Set (`minimum_feedback_arc_set`) — exact branch-and-bound for SCCs <= 12
    nodes via `rustworkx.digraph_find_cycle`, Eades-Lin-Smyth greedy + minimal pruning for larger SCCs.
@@ -17,11 +18,297 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import rustworkx as rx
+try:
+    import rustworkx as rx
+
+    HAS_RUSTWORKX = True
+except ImportError:  # pragma: no cover - exercised explicitly via HAS_RUSTWORKX=False fallback tests
+    rx = None  # type: ignore[assignment]
+    HAS_RUSTWORKX = False
 
 VIRTUAL_ROOT = "__codekeel_virtual_entry_root__"
 EXACT_MFAS_MAX_NODES = 12
 EXACT_MFAS_MAX_EDGES = 64
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Stdlib Graph Fallbacks (used ONLY when `rustworkx` is absent)
+# ---------------------------------------------------------------------------
+
+
+def _py_strongly_connected_components(
+    all_nodes: list[str],
+    graph: Mapping[str, Iterable[str]],
+) -> list[list[str]]:
+    """Deterministic iterative Tarjan SCC returning sorted components of size >= 2."""
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    adj = {n: sorted({d for d in graph.get(n, ()) if d != n}) for n in all_nodes}
+    for start in all_nodes:
+        if start in indices:
+            continue
+        call_stack: list[tuple[str, list[str], int]] = [(start, adj[start], 0)]
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        stack.append(start)
+        on_stack.add(start)
+        while call_stack:
+            v, nbrs, idx = call_stack[-1]
+            if idx < len(nbrs):
+                call_stack[-1] = (v, nbrs, idx + 1)
+                w = nbrs[idx]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, adj[w], 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) >= 2:
+                        sccs.append(sorted(comp))
+    sccs.sort(key=tuple)
+    return sccs
+
+
+def _py_is_dag(nodes: list[str], adj: dict[str, set[str]]) -> bool:
+    in_deg = {n: 0 for n in nodes}
+    for u in nodes:
+        for v in adj.get(u, ()):
+            in_deg[v] = in_deg.get(v, 0) + 1
+    q = deque(n for n in nodes if in_deg[n] == 0)
+    visited = 0
+    while q:
+        u = q.popleft()
+        visited += 1
+        for v in adj.get(u, ()):
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                q.append(v)
+    return visited == len(nodes)
+
+
+def _py_shortest_cycle_edges(nodes: list[str], adj: dict[str, set[str]]) -> list[tuple[str, str]]:
+    """Find a shortest directed cycle in `adj` (empty list if DAG)."""
+    best: list[tuple[str, str]] = []
+    for start in nodes:
+        if not adj.get(start):
+            continue
+        parent: dict[str, str] = {}
+        q: deque[tuple[str, int]] = deque([(start, 0)])
+        while q:
+            cur, dist = q.popleft()
+            if best and dist + 1 >= len(best):
+                break
+            for nxt in sorted(adj.get(cur, ())):
+                if nxt == start:
+                    path = [cur]
+                    while path[-1] != start:
+                        path.append(parent[path[-1]])
+                    path.reverse()
+                    edges = [(path[i], path[i + 1]) for i in range(len(path) - 1)]
+                    edges.append((path[-1], start))
+                    if not best or len(edges) < len(best):
+                        best = edges
+                    q.clear()
+                    break
+                if nxt not in parent and nxt != start:
+                    parent[nxt] = cur
+                    q.append((nxt, dist + 1))
+        if len(best) == 2:
+            break
+    return best
+
+
+def _py_immediate_dominators(
+    root: str,
+    adj: dict[str, list[str]],
+) -> dict[str, str]:
+    """Cooper-Harvey-Kennedy iterative dominator algorithm (exact match to Lengauer-Tarjan)."""
+    # Compute reverse postorder from `root`
+    visited: set[str] = set()
+    postorder: list[str] = []
+    stack: list[tuple[str, int]] = [(root, 0)]
+    visited.add(root)
+    while stack:
+        u, idx = stack[-1]
+        nbrs = adj.get(u, [])
+        if idx < len(nbrs):
+            stack[-1] = (u, idx + 1)
+            v = nbrs[idx]
+            if v not in visited:
+                visited.add(v)
+                stack.append((v, 0))
+        else:
+            stack.pop()
+            postorder.append(u)
+
+    rpo = list(reversed(postorder))
+    rpo_num = {n: i for i, n in enumerate(rpo)}
+    preds: dict[str, list[str]] = {n: [] for n in rpo}
+    for u in rpo:
+        for v in adj.get(u, ()):
+            if v in rpo_num:
+                preds[v].append(u)
+
+    idom: dict[str, str] = {root: root}
+
+    def _intersect(b1: str, b2: str) -> str:
+        f1, f2 = b1, b2
+        while f1 != f2:
+            while rpo_num[f1] > rpo_num[f2]:
+                f1 = idom[f1]
+            while rpo_num[f2] > rpo_num[f1]:
+                f2 = idom[f2]
+        return f1
+
+    changed = True
+    while changed:
+        changed = False
+        for b in rpo[1:]:
+            processed = [p for p in preds[b] if p in idom]
+            if not processed:
+                continue
+            new_idom = processed[0]
+            for p in processed[1:]:
+                new_idom = _intersect(p, new_idom)
+            if idom.get(b) != new_idom:
+                idom[b] = new_idom
+                changed = True
+    return idom
+
+
+def _py_personalized_pagerank(
+    sorted_nodes: list[str],
+    edge_acc: dict[tuple[str, str], float],
+    valid_seeds: dict[str, float],
+    alpha: float,
+) -> dict[str, float]:
+    n = len(sorted_nodes)
+    seed_sum = sum(valid_seeds.values())
+    pers = {node: valid_seeds.get(node, 0.0) / seed_sum for node in sorted_nodes}
+    out_edges: dict[str, list[tuple[str, float]]] = {u: [] for u in sorted_nodes}
+    out_sum: dict[str, float] = {u: 0.0 for u in sorted_nodes}
+    for (u, v), w in edge_acc.items():
+        out_edges[u].append((v, w))
+        out_sum[u] += w
+
+    rank = dict(pers)
+    for _ in range(100):
+        next_rank = {u: (1.0 - alpha) * pers[u] for u in sorted_nodes}
+        dangling = sum(rank[u] for u in sorted_nodes if out_sum[u] == 0.0)
+        if dangling > 0.0:
+            for u in sorted_nodes:
+                next_rank[u] += alpha * dangling * pers[u]
+        for u in sorted_nodes:
+            tot = out_sum[u]
+            if tot > 0.0:
+                contrib = alpha * rank[u] / tot
+                for v, w in out_edges[u]:
+                    next_rank[v] += contrib * w
+        diff = sum(abs(next_rank[u] - rank[u]) for u in sorted_nodes)
+        rank = next_rank
+        if diff < 1e-6 * n:
+            break
+    return rank
+
+
+def _py_connected_components(
+    nodes: Sequence[str],
+    edges: Iterable[tuple[str, str]],
+) -> list[list[str]]:
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for u, v in edges:
+        if u in adj and v in adj and u != v:
+            adj[u].append(v)
+            adj[v].append(u)
+    visited: set[str] = set()
+    comps: list[list[str]] = []
+    for start in sorted(adj):
+        if start in visited:
+            continue
+        comp: list[str] = []
+        q = deque([start])
+        visited.add(start)
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        comps.append(sorted(comp))
+    return comps
+
+
+def _py_stoer_wagner_min_cut(
+    c_keys: list[str],
+    adj_in: dict[str, dict[str, float]],
+) -> tuple[float, set[str]] | None:
+    """Pure-Python Stoer-Wagner global minimum cut on an undirected weighted graph."""
+    if len(c_keys) < 2:
+        return None
+    active = set(c_keys)
+    merged: dict[str, set[str]] = {k: {k} for k in c_keys}
+    adj: dict[str, dict[str, float]] = {
+        k: {nbr: w for nbr, w in adj_in.get(k, {}).items() if nbr in active and w > 0}
+        for k in c_keys
+    }
+    best_cut = float("inf")
+    best_part: set[str] | None = None
+
+    while len(active) > 1:
+        start = min(active)
+        added = [start]
+        in_set = {start}
+        weights: dict[str, float] = {v: adj[start].get(v, 0.0) for v in active if v != start}
+        while len(added) < len(active):
+            nxt = max(sorted(weights), key=lambda v: weights[v])
+            added.append(nxt)
+            in_set.add(nxt)
+            weights.pop(nxt)
+            for nbr, w in adj[nxt].items():
+                if nbr in active and nbr not in in_set:
+                    weights[nbr] = weights.get(nbr, 0.0) + w
+        t = added[-1]
+        s = added[-2]
+        cut_of_phase = sum(adj[t].values())
+        if cut_of_phase < best_cut:
+            best_cut = cut_of_phase
+            best_part = set(merged[t])
+        # Merge t into s
+        merged[s] |= merged.pop(t)
+        for nbr, w in list(adj[t].items()):
+            if nbr == s:
+                continue
+            adj[s][nbr] = adj[s].get(nbr, 0.0) + w
+            adj[nbr][s] = adj[nbr].get(s, 0.0) + w
+            adj[nbr].pop(t, None)
+        adj[s].pop(t, None)
+        adj.pop(t, None)
+        active.remove(t)
+
+    if best_part is None:
+        return None
+    return best_cut, best_part
 
 
 # ---------------------------------------------------------------------------
@@ -30,10 +317,13 @@ EXACT_MFAS_MAX_EDGES = 64
 
 
 def strongly_connected_components(graph: Mapping[str, Iterable[str]]) -> list[list[str]]:
-    """Return sorted strongly connected components of size >= 2 using `rustworkx`."""
+    """Return sorted strongly connected components of size >= 2 using `rustworkx` (or stdlib fallback)."""
     all_nodes = sorted(set(graph.keys()) | {dst for dsts in graph.values() for dst in dsts})
     if not all_nodes:
         return []
+    if not HAS_RUSTWORKX:
+        return _py_strongly_connected_components(all_nodes, graph)
+
     digraph: rx.PyDiGraph[str, None] = rx.PyDiGraph()
     idx_of = {node: digraph.add_node(node) for node in all_nodes}
     for src, dsts in graph.items():
@@ -107,21 +397,18 @@ def _eades_lin_smyth_ordering(
         in_w[u].clear()
 
     while remaining:
-        # Peel sinks first (put on right)
         sinks = sorted(u for u in remaining if not out_w[u])
         if sinks:
             for u in sinks:
                 right.append(u)
                 _remove(u)
             continue
-        # Peel sources (put on left)
         sources = sorted(u for u in remaining if not in_w[u])
         if sources:
             for u in sources:
                 left.append(u)
                 _remove(u)
             continue
-        # Pick node maximizing (out_weight - in_weight), deterministic tie-break
         best = max(
             sorted(remaining),
             key=lambda u: (sum(out_w[u].values()) - sum(in_w[u].values()), -sum(in_w[u].values())),
@@ -138,6 +425,21 @@ def _prune_feedback_set(
     removed: set[tuple[str, str]],
 ) -> tuple[tuple[str, str], ...]:
     """Greedily restore any removed edge (heaviest first) if the graph stays acyclic."""
+    if not HAS_RUSTWORKX:
+        adj: dict[str, set[str]] = {n: set() for n in nodes}
+        for u, v in sorted(weighted_edges):
+            if (u, v) not in removed:
+                adj[u].add(v)
+        kept = set(removed)
+        for edge in sorted(removed, key=lambda e: (-weighted_edges[e], e)):
+            u, v = edge
+            adj[u].add(v)
+            if _py_is_dag(nodes, adj):
+                kept.remove(edge)
+            else:
+                adj[u].remove(v)
+        return tuple(sorted(kept))
+
     digraph: rx.PyDiGraph[str, int] = rx.PyDiGraph()
     idx_of = {n: digraph.add_node(n) for n in nodes}
     for (u, v), w in sorted(weighted_edges.items()):
@@ -164,7 +466,6 @@ def _shortest_cycle_edges(digraph: rx.PyDiGraph[str, int]) -> list[tuple[int, in
     if len(best) <= 2:
         return best
 
-    # Search shortest cycle through vertices of seed_cycle
     cycle_verts = sorted({u for u, _ in seed_cycle})
     for start in cycle_verts:
         parent: dict[int, int] = {}
@@ -175,7 +476,6 @@ def _shortest_cycle_edges(digraph: rx.PyDiGraph[str, int]) -> list[tuple[int, in
                 break
             for nxt in sorted(digraph.successor_indices(cur)):
                 if nxt == start:
-                    # Reconstruct cycle edges
                     path = [cur]
                     while path[-1] != start:
                         path.append(parent[path[-1]])
@@ -192,6 +492,98 @@ def _shortest_cycle_edges(digraph: rx.PyDiGraph[str, int]) -> list[tuple[int, in
         if len(best) <= 2:
             break
     return best
+
+
+def _mfas_python(
+    sorted_nodes: list[str],
+    clean_edges: dict[tuple[str, str], int],
+) -> FeedbackArcSetResult:
+    adj: dict[str, set[str]] = {n: set() for n in sorted_nodes}
+    for u, v in clean_edges:
+        adj[u].add(v)
+    if not sorted_nodes or _py_is_dag(sorted_nodes, adj):
+        return FeedbackArcSetResult(edges=(), total_weight=0, is_exact=True, breaks_all_cycles=True)
+
+    order = _eades_lin_smyth_ordering(sorted_nodes, clean_edges)
+    pos = {n: i for i, n in enumerate(order)}
+    heur_removed = {(u, v) for (u, v) in clean_edges if pos[u] > pos[v]}
+    best_edges = _prune_feedback_set(sorted_nodes, clean_edges, heur_removed)
+    best_weight = sum(clean_edges[e] for e in best_edges)
+    best_count = len(best_edges)
+
+    single_cuts: list[tuple[int, tuple[str, str]]] = []
+    for (u, v), w in sorted(clean_edges.items(), key=lambda item: (item[1], item[0])):
+        if w > best_weight:
+            break
+        adj[u].remove(v)
+        ok = _py_is_dag(sorted_nodes, adj)
+        adj[u].add(v)
+        if ok:
+            single_cuts.append((w, (u, v)))
+    if single_cuts:
+        single_cuts.sort(key=lambda item: (item[0], item[1]))
+        w0, e0 = single_cuts[0]
+        best_weight, best_count, best_edges = min(
+            (best_weight, best_count, best_edges),
+            (w0, 1, (e0,)),
+        )
+
+    is_exact = False
+    if len(sorted_nodes) <= EXACT_MFAS_MAX_NODES and len(clean_edges) <= EXACT_MFAS_MAX_EDGES:
+        min_edge_w = min(clean_edges.values())
+        if best_count == 1 and best_weight == min_edge_w:
+            is_exact = True
+        else:
+            node_budget = 25_000
+            steps = 0
+            exhausted = False
+
+            def _bnb(cur_removed: list[tuple[str, str]], cur_w: int) -> None:
+                nonlocal best_edges, best_weight, best_count, steps, exhausted
+                steps += 1
+                if steps > node_budget:
+                    exhausted = True
+                    return
+                if cur_w > best_weight or (cur_w == best_weight and len(cur_removed) >= best_count):
+                    return
+                cyc = _py_shortest_cycle_edges(sorted_nodes, adj)
+                if not cyc:
+                    cand = tuple(sorted(cur_removed))
+                    best_weight, best_count, best_edges = min(
+                        (best_weight, best_count, best_edges),
+                        (cur_w, len(cand), cand),
+                    )
+                    return
+                for u, v in sorted(cyc, key=lambda e: (clean_edges[e], e)):
+                    next_w = cur_w + clean_edges[(u, v)]
+                    if next_w > best_weight or (next_w == best_weight and len(cur_removed) + 1 >= best_count):
+                        continue
+                    adj[u].remove(v)
+                    cur_removed.append((u, v))
+                    _bnb(cur_removed, next_w)
+                    cur_removed.pop()
+                    adj[u].add(v)
+                    if exhausted:
+                        return
+
+            _bnb([], 0)
+            is_exact = not exhausted
+
+    cut_set = set(best_edges)
+    verify_adj: dict[str, set[str]] = {n: set() for n in sorted_nodes}
+    for u, v in clean_edges:
+        if (u, v) not in cut_set:
+            verify_adj[u].add(v)
+    arcs = tuple(
+        FeedbackArc(src=u, dst=v, weight=clean_edges[(u, v)])
+        for u, v in sorted(best_edges, key=lambda e: (clean_edges[e], e))
+    )
+    return FeedbackArcSetResult(
+        edges=arcs,
+        total_weight=sum(a.weight for a in arcs),
+        is_exact=is_exact,
+        breaks_all_cycles=_py_is_dag(sorted_nodes, verify_adj),
+    )
 
 
 def minimum_feedback_arc_set(
@@ -213,6 +605,9 @@ def minimum_feedback_arc_set(
         node_set.add(u)
         node_set.add(v)
     sorted_nodes = sorted(node_set)
+
+    if not HAS_RUSTWORKX:
+        return _mfas_python(sorted_nodes, clean_edges)
 
     digraph: rx.PyDiGraph[str, int] = rx.PyDiGraph()
     idx_of = {n: digraph.add_node(n) for n in sorted_nodes}
@@ -252,7 +647,6 @@ def minimum_feedback_arc_set(
 
     is_exact = False
     if len(sorted_nodes) <= EXACT_MFAS_MAX_NODES and len(clean_edges) <= EXACT_MFAS_MAX_EDGES:
-        # If best_weight == min edge weight and 1 edge already breaks all cycles, it is provably optimal!
         min_edge_w = min(clean_edges.values())
         if best_count == 1 and best_weight == min_edge_w:
             is_exact = True
@@ -278,7 +672,6 @@ def minimum_feedback_arc_set(
                         best_edges = cand
                     return
 
-                # Branch on cycle edges lightest first to tighten upper bound immediately
                 cyc_named = sorted(
                     ((digraph[u], digraph[v], u, v, clean_edges[(digraph[u], digraph[v])]) for u, v in cyc),
                     key=lambda item: (item[4], item[0], item[1]),
@@ -298,7 +691,6 @@ def minimum_feedback_arc_set(
             _bnb([], 0)
             is_exact = not exhausted
 
-    # Final verification that removing `best_edges` yields a true DAG
     verify: rx.PyDiGraph[str, int] = rx.PyDiGraph()
     v_idx_of = {n: verify.add_node(n) for n in sorted_nodes}
     cut_set = set(best_edges)
@@ -361,18 +753,30 @@ def _compute_idom_map(
     edges: Sequence[tuple[str, str]],
     entry_nodes: Sequence[str],
 ) -> dict[str, str]:
-    """Run Lengauer-Tarjan `rustworkx.immediate_dominators` from a virtual super-root."""
+    """Run Lengauer-Tarjan `rustworkx.immediate_dominators` (or stdlib fallback) from a virtual super-root."""
     unique_nodes = sorted(set(nodes))
     if not unique_nodes or not entry_nodes:
         return {}
+    node_set = set(unique_nodes)
+    valid_entries = sorted({e for e in entry_nodes if e in node_set})
+    if not valid_entries:
+        return {}
+
+    if not HAS_RUSTWORKX:
+        adj: dict[str, list[str]] = {VIRTUAL_ROOT: list(valid_entries), **{n: [] for n in unique_nodes}}
+        seen_e: set[tuple[str, str]] = set()
+        for u, v in edges:
+            if u != v and u in node_set and v in node_set and (u, v) not in seen_e:
+                seen_e.add((u, v))
+                adj[u].append(v)
+        raw = _py_immediate_dominators(VIRTUAL_ROOT, adj)
+        return {k: v for k, v in raw.items() if k != VIRTUAL_ROOT and v != VIRTUAL_ROOT}
+
     digraph: rx.PyDiGraph[str, None] = rx.PyDiGraph()
     root_idx = digraph.add_node(VIRTUAL_ROOT)
     idx_of = {n: digraph.add_node(n) for n in unique_nodes}
-    seen_entries: set[str] = set()
-    for ent in sorted(set(entry_nodes)):
-        if ent in idx_of and ent not in seen_entries:
-            seen_entries.add(ent)
-            digraph.add_edge(root_idx, idx_of[ent], None)
+    for ent in valid_entries:
+        digraph.add_edge(root_idx, idx_of[ent], None)
     seen_edges: set[tuple[str, str]] = set()
     for u, v in edges:
         if u != v and u in idx_of and v in idx_of and (u, v) not in seen_edges:
@@ -420,12 +824,7 @@ def analyze_dominators(
     *,
     entry_nodes: Sequence[str] | None = None,
 ) -> DominatorAnalysis:
-    """Compute Lengauer-Tarjan dominators & detect encapsulation bypasses.
-
-    A bypass occurs when an internal node `H` (called by another internal node) has a small set
-    of direct external callers, and removing `VIRTUAL_ROOT -> H` causes a gateway node `G`
-    (with strictly more external callers or acting as the enclosing entry) to strictly dominate `H`.
-    """
+    """Compute Lengauer-Tarjan dominators & detect encapsulation bypasses."""
     unique_nodes = sorted(set(nodes))
     node_set = set(unique_nodes)
     clean_edges = [(u, v) for u, v in internal_edges if u != v and u in node_set and v in node_set]
@@ -448,7 +847,6 @@ def analyze_dominators(
     idom = _compute_idom_map(unique_nodes, clean_edges, entries)
     subgraphs = _dominated_subgraphs_from_idom(idom)
 
-    # Encapsulation bypass check: only when multiple entries exist and internal edges exist
     bypasses: list[EncapsulationBypass] = []
     if len(entries) >= 2 and clean_edges and ext_map:
         internal_in: dict[str, set[str]] = {}
@@ -456,9 +854,8 @@ def analyze_dominators(
             internal_in.setdefault(v, set()).add(u)
         for target in sorted(ext_map):
             if target not in internal_in:
-                continue  # True entry-only file (nothing internal delegates to it)
+                continue
             target_ext_count = len(ext_map[target])
-            # Temporarily remove `target` as a direct entry and see if a gateway now dominates it
             alt_entries = [e for e in entries if e != target]
             if not alt_entries:
                 continue
@@ -466,13 +863,11 @@ def analyze_dominators(
             gw = alt_idom.get(target)
             if gw is None:
                 continue
-            # Walk up to the top-level gateway entry dominating `target`
             top_gw = gw
             seen_walk = {target, top_gw}
             while top_gw in alt_idom and alt_idom[top_gw] not in seen_walk:
                 top_gw = alt_idom[top_gw]
                 seen_walk.add(top_gw)
-            # Only flag when the gateway is a genuine higher-traffic facade (or at least equal entry)
             gw_ext_count = len(ext_map.get(top_gw, ()))
             if gw_ext_count >= max(1, target_ext_count) and target_ext_count <= 3:
                 bypasses.append(
@@ -503,11 +898,7 @@ def personalized_pagerank(
     alpha: float = 0.85,
     reverse_weight_ratio: float = 0.35,
 ) -> dict[str, float]:
-    """Compute Personalized PageRank seeded at `seeds` using `rustworkx.pagerank`.
-
-    Adds damped reverse edges (`reverse_weight_ratio`) so both callers and callees of seed
-    matches receive high-signal structural relevance scores.
-    """
+    """Compute Personalized PageRank seeded at `seeds` using `rustworkx.pagerank` (or stdlib fallback)."""
     valid_seeds = {k: float(v) for k, v in seeds.items() if float(v) > 0.0}
     if not valid_seeds:
         return {}
@@ -525,6 +916,9 @@ def personalized_pagerank(
             edge_acc[(v, u)] = edge_acc.get((v, u), 0.0) + rev
 
     sorted_nodes = sorted(node_set)
+    if not HAS_RUSTWORKX:
+        return _py_personalized_pagerank(sorted_nodes, edge_acc, valid_seeds, alpha)
+
     digraph: rx.PyDiGraph[str, float] = rx.PyDiGraph()
     idx_of = {n: digraph.add_node(n) for n in sorted_nodes}
     for (u, v), w in edge_acc.items():
@@ -607,12 +1001,7 @@ def compute_lcom4_islands(
     callables: Sequence[str],
     internal_links: Sequence[tuple[str, str]],
 ) -> list[list[str]]:
-    """Compute Emerge-style LCOM4 connected responsibility islands via `rustworkx.connected_components`.
-
-    `callables` are the method/function IDs being evaluated; `internal_links` may connect two
-    callables directly or connect a callable to a shared field/constant/helper token.
-    Returns connected islands containing >= 1 callable, sorted largest first.
-    """
+    """Compute Emerge-style LCOM4 connected responsibility islands via `rustworkx` (or stdlib fallback)."""
     callable_set = set(callables)
     if not callable_set:
         return []
@@ -621,6 +1010,13 @@ def compute_lcom4_islands(
         if u != v:
             all_nodes.add(u)
             all_nodes.add(v)
+
+    if not HAS_RUSTWORKX:
+        raw_comps = _py_connected_components(sorted(all_nodes), internal_links)
+        islands = [sorted(n for n in comp if n in callable_set) for comp in raw_comps]
+        islands = [grp for grp in islands if grp]
+        islands.sort(key=lambda grp: (-len(grp), grp[0]))
+        return islands
 
     ug: rx.PyGraph[str, float] = rx.PyGraph()
     idx_of = {n: ug.add_node(n) for n in sorted(all_nodes)}
@@ -633,7 +1029,7 @@ def compute_lcom4_islands(
             seen.add(pair)
             ug.add_edge(idx_of[u], idx_of[v], 1.0)
 
-    islands: list[list[str]] = []
+    islands = []
     for comp in rx.connected_components(ug):
         members = sorted(ug[idx] for idx in comp if ug[idx] in callable_set)
         if members:
@@ -646,17 +1042,10 @@ def _bisect_component_min_cut(
     members: list[str],
     edge_weights: dict[tuple[str, str], float],
 ) -> tuple[list[str], list[str]] | None:
-    """Bisect a connected component using `rustworkx.stoer_wagner_min_cut`.
-
-    To avoid trivial 1-node leaf cuts when a large component has dangling helpers, degree-1 leaves
-    are contracted into their unique neighbor before running Stoer-Wagner, then expanded back.
-    If the core is still small or produces an overly lopsided cut (< 2 nodes), falls back to
-    graph-distance balanced bisection along the min-cut boundary.
-    """
+    """Bisect a connected component using `rustworkx.stoer_wagner_min_cut` (or stdlib fallback)."""
     if len(members) < 4:
         return None
     member_set = set(members)
-    # Build contracted clusters: cluster_id -> list of original symbols
     clusters: dict[str, list[str]] = {m: [m] for m in sorted(members)}
     adj: dict[str, dict[str, float]] = {m: {} for m in sorted(members)}
     for (u, v), w in edge_weights.items():
@@ -664,7 +1053,6 @@ def _bisect_component_min_cut(
             adj[u][v] = adj[u].get(v, 0.0) + w
             adj[v][u] = adj[v].get(u, 0.0) + w
 
-    # Peel degree-1 leaves into their unique neighbor so Stoer-Wagner finds true module seams
     changed = True
     while changed and len(clusters) > 3:
         changed = False
@@ -681,31 +1069,34 @@ def _bisect_component_min_cut(
             changed = True
 
     if len(clusters) < 2:
-        # Star graph or single contracted hub: split evenly by declaration order
         ordered = sorted(members)
         mid = len(ordered) // 2
         return ordered[:mid], ordered[mid:]
 
-    ug: rx.PyGraph[str, float] = rx.PyGraph()
     c_keys = sorted(clusters)
-    idx_of = {c: ug.add_node(c) for c in c_keys}
-    for i, u in enumerate(c_keys):
-        for v in c_keys[i + 1 :]:
-            w = adj[u].get(v, 0.0)
-            if w > 0:
-                ug.add_edge(idx_of[u], idx_of[v], w)
+    if not HAS_RUSTWORKX:
+        py_res = _py_stoer_wagner_min_cut(c_keys, adj)
+        if py_res is None:
+            return None
+        _, side_a_keys = py_res
+    else:
+        ug: rx.PyGraph[str, float] = rx.PyGraph()
+        idx_of = {c: ug.add_node(c) for c in c_keys}
+        for i, u in enumerate(c_keys):
+            for v in c_keys[i + 1 :]:
+                w = adj[u].get(v, 0.0)
+                if w > 0:
+                    ug.add_edge(idx_of[u], idx_of[v], w)
+        cut_result = rx.stoer_wagner_min_cut(ug, weight_fn=lambda w: float(w))
+        if cut_result is None:
+            return None
+        _, part_indices = cut_result
+        side_a_keys = {ug[i] for i in part_indices}
 
-    cut_result = rx.stoer_wagner_min_cut(ug, weight_fn=lambda w: float(w))
-    if cut_result is None:
-        return None
-    _, part_indices = cut_result
-    side_a_keys = {ug[i] for i in part_indices}
     side_a = sorted(sym for k in side_a_keys for sym in clusters[k])
     side_b = sorted(sym for k in clusters if k not in side_a_keys for sym in clusters[k])
 
-    # Avoid degenerate 1-node split when graph has >= 6 symbols: peel the singleton and retry
     if min(len(side_a), len(side_b)) == 1 and len(members) >= 6:
-        # Balanced BFS split from farthest diameter endpoints on the undirected graph
         start = min(members)
 
         def _farthest(src: str) -> tuple[str, dict[str, int]]:
@@ -737,7 +1128,6 @@ def _bisect_component_min_cut(
 
 def _label_partition(infos: Sequence[SplitSymbolInfo], index: int) -> str:
     """Derive a concise human-readable label for a proposed split partition."""
-    # Prefer public classes/functions with longest shared prefix or representative name
     public = [s for s in infos if s.is_public] or list(infos)
     classes = [s for s in public if s.kind in ("class", "port", "type")]
     rep = classes[0] if classes else public[0]
@@ -751,11 +1141,7 @@ def suggest_module_split(
     *,
     max_parts: int = 3,
 ) -> SplitSuggestion | None:
-    """Propose 2..max_parts cohesive file splits minimizing cross-cut edges via `rustworkx`.
-
-    Uses `connected_components` when the symbol graph already fractures into independent islands
-    (0 cross-cut edges), and `stoer_wagner_min_cut` to bisect large cohesive monoliths.
-    """
+    """Propose 2..max_parts cohesive file splits minimizing cross-cut edges via `rustworkx` (or fallback)."""
     if len(symbols) < 4:
         return None
     sym_by_id = {s.id: s for s in symbols}
@@ -769,15 +1155,15 @@ def suggest_module_split(
         pair = (u, v) if u < v else (v, u)
         edge_weights[pair] = edge_weights.get(pair, 0.0) + float(w)
 
-    ug: rx.PyGraph[str, float] = rx.PyGraph()
-    idx_of = {sid: ug.add_node(sid) for sid in sym_ids}
-    for (u, v), w in edge_weights.items():
-        ug.add_edge(idx_of[u], idx_of[v], w)
+    if not HAS_RUSTWORKX:
+        components = _py_connected_components(sym_ids, edge_weights.keys())
+    else:
+        ug: rx.PyGraph[str, float] = rx.PyGraph()
+        idx_of = {sid: ug.add_node(sid) for sid in sym_ids}
+        for (u, v), w in edge_weights.items():
+            ug.add_edge(idx_of[u], idx_of[v], w)
+        components = [sorted(ug[i] for i in comp) for comp in rx.connected_components(ug)]
 
-    components = [
-        sorted(ug[i] for i in comp)
-        for comp in rx.connected_components(ug)
-    ]
     components.sort(key=lambda c: (-len(c), c[0]))
     non_trivial = [c for c in components if len(c) >= 2]
     lcom4 = len(components)
@@ -787,7 +1173,6 @@ def suggest_module_split(
     method: str
 
     if len(non_trivial) >= 2:
-        # Group disconnected islands into <= target_parts balanced buckets (0 cross-cut edges!)
         method = "connected_components"
         buckets: list[list[str]] = [[] for _ in range(min(target_parts, len(components)))]
         for comp in components:
@@ -795,10 +1180,8 @@ def suggest_module_split(
             buckets[smallest].extend(comp)
         groups = [sorted(b) for b in buckets if b]
     else:
-        # Single dominant connected component: bisect via Stoer-Wagner min-cut
         method = "stoer_wagner_min_cut"
         groups = [list(c) for c in components]
-        # Merge singletons into smallest group if we only have 1 large component + loose helpers
         if len(groups) > 1:
             main_comp = groups[0]
             rest = sorted(s for g in groups[1:] for s in g)
@@ -813,7 +1196,6 @@ def suggest_module_split(
             if bisected is None:
                 return None
             groups = [bisected[0], bisected[1]]
-            # Optional 3rd split if largest side is still very large (>= 12 symbols)
             if target_parts >= 3:
                 largest_idx = max(range(len(groups)), key=lambda i: len(groups[i]))
                 if len(groups[largest_idx]) >= 12:
