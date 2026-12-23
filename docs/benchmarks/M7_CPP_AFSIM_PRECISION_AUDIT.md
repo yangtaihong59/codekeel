@@ -1,6 +1,6 @@
 # CodeKeel (龙骨) M7 Real C++ & AFSIM 2.9 Precision Audit
 
-> **Scope & Safety**: 100% static read-only index built against the staged native **AFSIM 2.9** C++ source tree (`/home/user/文档/AFsim/shared-data/afsim-290-src`, 17,200 C/C++ files, 3,863,475 LOC) using `tree-sitter` 0.27.0 + `tree-sitter-cpp` 0.23.4. Zero files inside `afsim-mcp` or live service state were touched.
+> **Scope & Safety**: 100% static read-only index built against a local **AFSIM 2.9** C++ source tree (`<local-afsim-2.9-src>`, 17,200 C/C++ files, 3,863,475 LOC) using `tree-sitter` 0.27.0 + `tree-sitter-cpp` 0.23.4. Zero files inside `afsim-mcp` or live service state were touched.
 
 ---
 
@@ -69,7 +69,7 @@ All 8 targets pass `< 1 s` (`0.488–0.569 s`) with `status=ok`.
 
 ## 3. Stratified Manual Precision Audit (`N = 100` Resolved Edges + `15` Unresolved Sites)
 
-Deterministic stratified random sampling (`random.Random(20261224)`) was drawn across all C++ edge strata and AFSIM WSF/UtScript bridge `provide` edges. Every sampled edge was manually verified against both its exact source line and target definition line in `/home/user/文档/AFsim/shared-data/afsim-290-src`.
+Deterministic stratified random sampling (`random.Random(20261224)`) was drawn across all C++ edge strata and AFSIM WSF/UtScript bridge `provide` edges. Every sampled edge was manually verified against both its exact source line and target definition line in `<local-afsim-2.9-src>`.
 
 ### 3.1 Resolved Edges (`N = 100` Audited Sites)
 

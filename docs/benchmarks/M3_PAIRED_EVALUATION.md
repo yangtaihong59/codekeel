@@ -52,7 +52,7 @@ During Round-2 full execution (`216` planned runs), **`184/216` trials completed
   - Authored [codekeel_afsim_backend.yaml](codekeel_afsim_backend.yaml) (16 architectural subsystems) and [codekeel_marglot.yaml](codekeel_marglot.yaml) (8 architectural subsystems) strictly from each repo's oldest parent commit (`8ee3bfc3` for `afsim-backend`, `42322370` for `marglot`).
   - Verified programmatically via `git cat-file -e <parent>:<path>` that 100% of `paths` exist in every task's parent commit `C~1`. Passed externally via `--config` in Arm 3's CLI wrapper so `ws/` stayed 100% identical across all 3 arms.
 - **Controlled Agent Harness**:
-  - `/home/user/.local/bin/pi -p --mode json --no-session --no-context-files --no-mcp --no-skills --no-extensions --no-prompt-templates --model deepseek/deepseek-flash --thinking low`, `MAX_TOOL_CALLS = 60`, `WALL_CLOCK_S = 900s`.
+  - `pi -p --mode json --no-session --no-context-files --no-mcp --no-skills --no-extensions --no-prompt-templates --model deepseek/deepseek-flash --thinking low`, `MAX_TOOL_CALLS = 60`, `WALL_CLOCK_S = 900s`.
   - **Arm 1 (`grep_read`)**: Base prompt only (`context_tokens = 0`).
   - **Arm 2 (`static_manifest`)**: Base prompt + task-agnostic `C~1` directory tree & round-robin public signatures (`8,192 B` for `afsim-backend` ≈ `1,928` tokens; `3,072 B` for `marglot` ≈ `840` tokens — calibrated to Arm 3's measured per-repo upper bound).
   - **Arm 3 (`codekeel`)**: Base prompt + `skills/codekeel/SKILL.md` (`479` tokens) + `codekeel` CLI pointed at `C~1`'s `index.db` + parent `codekeel.yaml`.

@@ -39,7 +39,7 @@ from typing import Any
 EVAL_ROOT = Path(os.environ.get("M3_EVAL_ROOT", "/tmp/codekeel_m3_eval"))
 VENV = EVAL_ROOT / "venv"
 AGENT = os.environ.get("M3_AGENT", "pi")  # pi | agy
-PI_BIN = os.environ.get("M3_PI_BIN", "/home/user/.local/bin/pi")
+PI_BIN = os.environ.get("M3_PI_BIN", "pi")
 AGY_BIN = os.environ.get("M3_AGY_BIN", "agy-mihomo")
 MODEL = os.environ.get("M3_MODEL", "deepseek/deepseek-flash" if AGENT == "pi" else "gemini-4-neon-high")
 THINKING = "low" if AGENT == "pi" else MODEL.rsplit("-", 1)[-1]

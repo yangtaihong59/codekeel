@@ -1,6 +1,6 @@
 # CodeKeel (龙骨) M4 Real Full-Stack Accuracy Audit: TypeScript, Cross-Language HTTP & Notes
 
-> **Scope & Safety**: 100% read-only index built against live full-stack repository `/home/user/文档/AFsim/.worktrees/backend-node-and-campaign` (`backend/src` + `frontend/src` + tests) using an external temporary SQLite index (`/tmp/codekeel_m4_audit/index.db`) and temporary external `codekeel.yaml` (subsequently deleted). Zero files inside `afsim-mcp` or `.state/state.sqlite3` were touched or mutated.
+> **Scope & Safety**: 100% read-only index built against a local full-stack `afsim-mcp` checkout (`<local-afsim-mcp-repo>`, `backend/src` + `frontend/src` + tests) using an external temporary SQLite index (`/tmp/codekeel_m4_audit/index.db`) and temporary external `codekeel.yaml` (subsequently deleted). Zero files inside `afsim-mcp` or `.state/state.sqlite3` were touched or mutated.
 
 ---
 
