@@ -195,3 +195,30 @@ def test_index_written_by_an_older_extractor_is_reported_stale(repo: Path) -> No
     assert set(builder.check_staleness().modified) == set(_REPO)
     builder.build()
     assert builder.check_staleness().is_stale is False
+
+
+def test_routes_defined_inside_a_block_are_found(tmp_path: Path) -> None:
+    source = (
+        "import os\nfrom fastapi import FastAPI\n\napp = FastAPI()\n"
+        "if os.environ.get('DEBUG'):\n    @app.get('/debug')\n    def debug() -> str:\n        return 'ok'\n"
+    )
+    repo = _write_repo(tmp_path / "repo", {"pkg/app.py": source}, _CONFIG)
+    builder = IndexBuilder(repo)
+    builder.build()
+    assert _provides(builder.db_path) == {("pkg/app.py::debug", "http:GET /debug")}
+
+
+def test_request_matching_two_routes_equally_names_both(tmp_path: Path) -> None:
+    source = (
+        "from fastapi import FastAPI\n\napp = FastAPI()\n\n"
+        "@app.get('/{kind}/latest')\ndef by_kind(kind: str): ...\n\n"
+        "@app.get('/runs/{rid}')\ndef by_run(rid: str): ...\n"
+    )
+    client = "def load(api):\n    api.request_json('/runs/latest')\n"
+    files = {"pkg/app.py": source, "pkg/client.py": client}
+    repo = _write_repo(tmp_path / "repo", files, _CONFIG + "http_clients: [request_json]\n")
+    builder = IndexBuilder(repo)
+    builder.build()
+    with sqlite3.connect(builder.db_path) as conn:
+        (text,) = conn.execute("SELECT text FROM notes WHERE tag = 'http_unmatched'").fetchone()
+    assert "GET /runs/{}" in text and "GET /{}/latest" in text and "外部服务" not in text

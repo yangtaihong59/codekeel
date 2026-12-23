@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -362,25 +362,22 @@ class _HttpScopeVisitor:
         self.route_calls: list[RouteCallFact] = []
         self.client_calls: list[ClientCallFact] = []
 
-    def visit(self, stmts: list[ast.stmt], scope: str | None) -> None:
-        for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                qualname = f"{scope}.{stmt.name}" if scope else stmt.name
-                if not isinstance(stmt, ast.ClassDef):
-                    self._visit_decorators(stmt, qualname)
-                self.visit(stmt.body, qualname)
+    def visit(self, nodes: Iterable[ast.AST], scope: str | None) -> None:
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                qualname = f"{scope}.{node.name}" if scope else node.name
+                if not isinstance(node, ast.ClassDef):
+                    self._visit_decorators(node, qualname)
+                self.visit(node.body, qualname)
                 continue
-            for node in ast.walk(stmt):
-                if not isinstance(node, ast.Call):
-                    continue
-                callee = _dotted_ast(node.func)
-                if not callee:
-                    continue
+            callee = _dotted_ast(node.func) if isinstance(node, ast.Call) else None
+            if callee:
                 leaf = _leaf(callee)
                 if leaf == "Route":
                     self._visit_route_call(node, scope)
                 if leaf in self.client_leaves:
                     self._visit_client_call(node, callee, scope)
+            self.visit(ast.iter_child_nodes(node), scope)
 
     def _visit_decorators(self, func: ast.FunctionDef | ast.AsyncFunctionDef, qualname: str) -> None:
         for dec in func.decorator_list:
@@ -722,13 +719,13 @@ class _HttpGraphBuilder:
         confidence = c.confidence
         via = c.via
         if target_id not in self.http_ids:
-            param_id = self._best_parameterized_provider(c)
-            if param_id is not None:
-                target_id = param_id
+            matches = self._best_parameterized_providers(c)
+            if len(matches) == 1:
+                target_id = matches[0]
                 confidence = "推断" if confidence == "确定" else confidence
                 via = f"{via} (param_match)" if via else "param_match"
             else:
-                self._add_unmatched_node(target_id, c)
+                self._add_unmatched_node(target_id, c, matches)
 
         key = (c.caller_id, target_id, c.line)
         if key in self.seen_consume:
@@ -746,30 +743,30 @@ class _HttpGraphBuilder:
             )
         )
 
-    def _best_parameterized_provider(self, c: HttpConsumer) -> str | None:
-        """The matching provider with the most literal segments (catch-alls last); None if tied."""
+    def _best_parameterized_providers(self, c: HttpConsumer) -> list[str]:
+        """Matching providers with the most literal segments (catch-alls last); several if tied."""
         scored: list[tuple[int, str]] = []
         for http_id, providers in self.providers_by_id.items():
             p = providers[0]
             if p.method == c.method and _path_matches_provider(c.norm_path, p.norm_path, p.is_catchall):
                 literals = sum(1 for seg in p.norm_path.split("/") if seg and seg != "{}")
                 scored.append((literals + (0 if p.is_catchall else 100), http_id))
-        if not scored:
-            return None
-        top_score = max(score for score, _ in scored)
-        top_ids = [http_id for score, http_id in scored if score == top_score]
-        return top_ids[0] if len(top_ids) == 1 else None
+        top_score = max((score for score, _ in scored), default=0)
+        return sorted(http_id for score, http_id in scored if score == top_score)
 
-    def _add_unmatched_node(self, http_id: str, c: HttpConsumer) -> None:
+    def _add_unmatched_node(self, http_id: str, c: HttpConsumer, tied: list[str]) -> None:
         self._ensure_external_hierarchy()
-        self._add_http_node(
-            http_id, "http:external", 0, "未找到仓内提供方的 HTTP 请求（可能指向外部服务）", "none"
-        )
+        if tied:
+            names = "、".join(t.removeprefix("http:") for t in tied)
+            why = f"同时匹配多条仓内路由，无法判定是哪一条：{names}"
+        else:
+            why = "未匹配到仓内提供方（可能指向外部服务）"
+        self._add_http_node(http_id, "http:external", 0, f"HTTP 请求{why}", "none")
         self.notes.append(
             NoteRecord(
                 node_id=http_id,
                 tag="http_unmatched",
-                text=f"HTTP 请求 {c.method} {c.norm_path} 未匹配到仓内提供方（可能指向外部服务）",
+                text=f"HTTP 请求 {c.method} {c.norm_path} {why}",
                 line=c.line,
             )
         )

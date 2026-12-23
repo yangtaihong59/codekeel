@@ -241,7 +241,8 @@ class _LocalScope:
     var_class: dict[str, str | None] = field(default_factory=dict)  # None: conflicting or unknown types
     callable_vars: set[str] = field(default_factory=set)
     external_vars: set[str] = field(default_factory=set)
-    enclosing_class_id: str | None = None
+    enclosing_class_id: str | None = None  # whose bases `super()` searches
+    instance_class: dict[str, str] = field(default_factory=dict)  # `self`/`cls` -> class it stands for
 
     @property
     def src_id(self) -> str:
@@ -263,6 +264,8 @@ class _PythonRepoResolver:
         self.file_subsystem: dict[str, str] = {}
         # File path -> top-level symbol name -> node_id
         self.file_defs: dict[str, dict[str, str]] = {}
+        # File path -> top-level definitions whose name a later import binds again
+        self.reimported_defs: dict[str, dict[str, str]] = {}
         # File path -> qualname -> SymbolFact
         self.symbol_facts: dict[str, dict[str, SymbolFact]] = {}
         # node_id -> SymbolFact
@@ -275,6 +278,7 @@ class _PythonRepoResolver:
         self.class_bases: dict[str, list[str]] = {}
         # class_id -> whether an unknown/external non-benign base precedes a repo base
         self.class_has_unknown_base_prefix: dict[str, dict[str, bool]] = {}
+        self.classes_with_unknown_base: set[str] = set()
         # class_id -> resolved MRO (class_id followed by ancestor repo class_ids)
         self.class_mro: dict[str, list[str]] = {}
         # func_id -> resolved return class_id
@@ -314,6 +318,7 @@ class _PythonRepoResolver:
         self._build_module_map()
         self._build_object_lookup()
         self._build_nodes_and_symbol_tables()
+        self._find_reimported_definitions()
         self._resolve_imports_and_reexports()
         self._resolve_inheritance_and_mro()
         self._resolve_type_refs()
@@ -608,6 +613,24 @@ class _PythonRepoResolver:
             cls_id = f"{rel_path}::{sym.parent_qualname}"
             self.class_methods.setdefault(cls_id, {})[sym.name] = node_id
             self.all_methods_by_name.setdefault(sym.name, []).append(node_id)
+
+    def _find_reimported_definitions(self) -> None:
+        """`def f` followed by `from m import f`: the later line wins, unless its import is conditional.
+
+        Calls in the file therefore list both. Other files see the import when it leads into the
+        repository, and the definition otherwise (`try: from _speedups import f`).
+        """
+        for rel_path, facts in self.facts_by_path.items():
+            defs = self.file_defs[rel_path]
+            reimported = self.reimported_defs[rel_path] = {}
+            for imp in facts.imports:
+                name = imp.asname or imp.name
+                if imp.is_local or imp.is_type_only or not imp.is_from or name not in defs:
+                    continue
+                if imp.line > self.symbol_facts[rel_path][name].line_start:
+                    reimported[name] = defs[name]
+                    if self._resolve_module_path(rel_path, imp.module, imp.level) is not None:
+                        del defs[name]
 
     def _resolve_module_path(self, importer_path: str, module: str, level: int) -> str | None:
         if level > 0:
@@ -999,6 +1022,8 @@ class _PythonRepoResolver:
                         if short not in _BENIGN_EXTERNAL_BASES:
                             seen_unknown = True
 
+                if seen_unknown:
+                    self.classes_with_unknown_base.add(cls_id)
                 self.class_bases[cls_id] = resolved_bases
                 self.class_has_unknown_base_prefix[cls_id] = unknown_prefix_map
 
@@ -1204,6 +1229,11 @@ class _PythonRepoResolver:
                 enclosing_class_id = f"{rel_path}::{parent_sym.qualname}"
                 break
             cur_sym = parent_sym
+        for name in ("self", "cls"):
+            class_id = self._instance_class(rel_path, scope_qualname, name)
+            if class_id is not None:
+                scope.instance_class[name] = class_id
+        self_class_id = scope.instance_class.get("self")
 
         # Function-local imports
         for imp in facts.imports:
@@ -1238,7 +1268,7 @@ class _PythonRepoResolver:
 
         # Parameters
         for p in sym.params:
-            if p.name in ("self", "cls") and enclosing_class_id is not None:
+            if p.name in scope.instance_class:
                 continue
             if p.is_callable_type:
                 callable_vars.add(p.name)
@@ -1268,7 +1298,7 @@ class _PythonRepoResolver:
         # Local variable bindings, phase 1: bindings that do not depend on another local's type
         for vb in sym.var_bindings:
             head = vb.expr.split(".", 1)[0]
-            if vb.kind in ("call_result", "with_call", "alias") and head in local_names and head not in ("self", "cls"):
+            if vb.kind in ("call_result", "with_call", "alias") and head in local_names and head not in scope.instance_class:
                 deferred.append(vb)
             elif vb.kind == "callable":
                 callable_vars.add(vb.var_name)
@@ -1291,7 +1321,7 @@ class _PythonRepoResolver:
                 inferred = self._infer_call_expr_return_class(
                     rel_path,
                     vb.expr,
-                    enclosing_class_id=enclosing_class_id,
+                    self_class_id=self_class_id,
                     local_bindings=local_bindings,
                     local_dotted=local_dotted,
                     var_class={},
@@ -1299,10 +1329,10 @@ class _PythonRepoResolver:
                 if vb.kind == "with_call" and inferred is not None:
                     inferred = self._enter_result_class(inferred)
                 _set_var_class(vb.var_name, inferred)
-            elif vb.kind == "alias" and vb.expr.startswith("self.") and enclosing_class_id is not None:
+            elif vb.kind == "alias" and vb.expr.startswith("self.") and self_class_id is not None:
                 attr = vb.expr[5:]
-                cid = None if "." in attr else self._lookup_class_attr_type(enclosing_class_id, attr)
-                if cid is None and "." not in attr and self._is_class_callable_attr(enclosing_class_id, attr):
+                cid = None if "." in attr else self._lookup_class_attr_type(self_class_id, attr)
+                if cid is None and "." not in attr and self._is_class_callable_attr(self_class_id, attr):
                     callable_vars.add(vb.var_name)
                 _set_var_class(vb.var_name, cid)
             elif vb.kind == "alias":
@@ -1365,22 +1395,22 @@ class _PythonRepoResolver:
         rel_path: str,
         callee_expr: str,
         *,
-        enclosing_class_id: str | None,
+        self_class_id: str | None,
         local_bindings: dict[str, _Binding],
         local_dotted: dict[str, _Binding],
         var_class: dict[str, str | None],
     ) -> str | None:
         # 1. `self.make_writer`
-        if callee_expr.startswith("self.") and enclosing_class_id is not None:
+        if callee_expr.startswith("self.") and self_class_id is not None:
             rest = callee_expr[5:]
             if "." not in rest:
-                method_id, ambiguous = self._lookup_method_on_class(enclosing_class_id, rest)
+                method_id, ambiguous = self._lookup_method_on_class(self_class_id, rest)
                 if method_id and not ambiguous and method_id in self.func_return_class:
                     return self.func_return_class[method_id]
             else:
                 attr, meth = rest.split(".", 1)
                 if "." not in meth:
-                    attr_cls = self._lookup_class_attr_type(enclosing_class_id, attr)
+                    attr_cls = self._lookup_class_attr_type(self_class_id, attr)
                     if attr_cls:
                         method_id, ambiguous = self._lookup_method_on_class(attr_cls, meth)
                         if method_id and not ambiguous and method_id in self.func_return_class:
@@ -1458,24 +1488,23 @@ class _PythonRepoResolver:
             )
 
     def _resolve_nested_function(
-        self,
-        rel_path: str,
-        scope_qualname: str | None,
-        name: str,
-    ) -> str | None:
-        """Check enclosing function scopes (never class body scope) for nested functions."""
-        cur = scope_qualname
+        self, rel_path: str, scope_qualname: str | None, name: str
+    ) -> tuple[str | None, bool]:
+        """Nested function visible under `name`, and whether its scope also binds the name otherwise.
+
+        The nearest scope binding the name decides; class bodies are not enclosing scopes.
+        """
         sym_map = self.symbol_facts[rel_path]
-        while cur is not None:
-            sym = sym_map.get(cur)
-            if sym is None:
-                break
+        sym = sym_map.get(scope_qualname or "")
+        while sym is not None:
             if sym.kind != "class":
-                candidate = f"{cur}.{name}"
-                if candidate in sym_map:
-                    return f"{rel_path}::{candidate}"
-            cur = sym.parent_qualname
-        return None
+                rebound = self._binds_name(sym, name)
+                if f"{sym.qualname}.{name}" in sym_map:
+                    return f"{rel_path}::{sym.qualname}.{name}", rebound
+                if rebound:
+                    break
+            sym = sym_map.get(sym.parent_qualname or "")
+        return None, False
 
     def _is_param_or_local_var(
         self,
@@ -1492,14 +1521,33 @@ class _PythonRepoResolver:
             sym = sym_map.get(cur)
             if sym is None or sym.kind == "class":
                 return False
-            if (
-                name in sym.local_names
-                or any(p.name == name for p in sym.params)
-                or any(vb.var_name == name for vb in sym.var_bindings)
-            ):
+            if self._binds_name(sym, name):
                 return True
             cur = sym.parent_qualname
         return False
+
+    @staticmethod
+    def _binds_name(sym: SymbolFact, name: str) -> bool:
+        """True if `name` is a parameter or an assigned local of `sym` itself."""
+        return (
+            name in sym.local_names
+            or any(p.name == name for p in sym.params)
+            or any(vb.var_name == name for vb in sym.var_bindings)
+        )
+
+    def _instance_class(self, rel_path: str, scope_qualname: str | None, name: str) -> str | None:
+        """Class that `self` or `cls` stands for in a scope: the first parameter of the method binding it.
+
+        A nested function or static method with its own `self` parameter may receive any object.
+        """
+        sym_map = self.symbol_facts[rel_path]
+        sym = sym_map.get(scope_qualname or "")
+        while sym is not None and (sym.kind == "class" or not self._binds_name(sym, name)):
+            sym = sym_map.get(sym.parent_qualname or "")
+        if sym is None or sym.kind != "method" or not sym.params or sym.params[0].name != name:
+            return None
+        is_static = any(d.rsplit(".", 1)[-1] == "staticmethod" for d in sym.decorators)
+        return None if is_static or name in sym.local_names else f"{rel_path}::{sym.parent_qualname}"
 
     def _emit_call(self, scope: _LocalScope, call: CallFact, dst: str, confidence: str, via: str = "") -> None:
         self.edges.append(
@@ -1528,16 +1576,20 @@ class _PythonRepoResolver:
             )
         )
 
-    def _emit_unresolved_attr_fallback(self, scope: _LocalScope, call: CallFact) -> None:
+    def _emit_unresolved_attr_fallback(self, scope: _LocalScope, call: CallFact) -> bool:
+        """Report a call on an unknown receiver; False if its attribute name looks external."""
         attr = call.attr
         # 1. Candidate methods/functions in repo (候选 / 常见名), per Section 3.4
         candidates = self.all_methods_by_name.get(attr) or self.all_top_callables_by_name.get(attr)
         if candidates:
             reason = REASON_COMMON_NAME if attr in BUILTIN_COMMON_METHOD_NAMES else REASON_CANDIDATE
             self._emit_unresolved(scope, call, reason, candidates)
+            return True
         # 2. No repo method of that name: external, unless it is a callable-stored field -> 动态
-        elif attr in self.repo_callable_attrs:
+        if attr in self.repo_callable_attrs:
             self._emit_unresolved(scope, call, REASON_DYNAMIC)
+            return True
+        return False
 
     def _emit_method_call(
         self, scope: _LocalScope, call: CallFact, class_id: str, confidence: str, via: str = ""
@@ -1579,7 +1631,11 @@ class _PythonRepoResolver:
         if scope.enclosing_class_id is None:
             return
         method_id, ambiguous = self._lookup_method_on_class(scope.enclosing_class_id, call.attr, skip_self=True)
-        if method_id is not None and not ambiguous:
+        if method_id is None:  # defined by an external base
+            return
+        if ambiguous:
+            self._emit_unresolved(scope, call, REASON_CANDIDATE, [method_id])
+        else:
             self._emit_call(scope, call, method_id, CONFIDENCE_CERTAIN, "super")
 
     def _resolve_name_call(self, scope: _LocalScope, call: CallFact) -> None:
@@ -1587,22 +1643,34 @@ class _PythonRepoResolver:
         rel_path = scope.rel_path
         name = call.target
 
-        nested_id = self._resolve_nested_function(rel_path, scope.qualname, name)
-        if nested_id is not None:
-            self._emit_call(scope, call, nested_id, CONFIDENCE_CERTAIN)
-            return
-
+        nested_id, rebound = self._resolve_nested_function(rel_path, scope.qualname, name)
         if name in scope.local_bindings:
-            self._emit_imported_name_call(scope, call, scope.local_bindings[name])
+            rebound = nested_id == f"{scope.src_id}.{name}"  # defined and imported in the same function
+            if not rebound:
+                self._emit_imported_name_call(scope, call, scope.local_bindings[name])
+                return
+        if nested_id is not None:
+            if rebound:
+                self._emit_unresolved(scope, call, REASON_CANDIDATE, [nested_id])
+            else:
+                self._emit_call(scope, call, nested_id, CONFIDENCE_CERTAIN)
             return
 
-        if name == "cls" and scope.enclosing_class_id is not None and self._is_classmethod(scope):
-            self._emit_call(scope, call, scope.enclosing_class_id, CONFIDENCE_CERTAIN)
+        if name == "cls" and "cls" in scope.instance_class and self._is_classmethod(scope):
+            self._emit_call(scope, call, scope.instance_class["cls"], CONFIDENCE_CERTAIN)
             return
 
         # Parameter or local callable variable: never guess
         if name in scope.callable_vars or self._is_param_or_local_var(rel_path, scope.qualname, name):
             self._emit_unresolved(scope, call, REASON_DYNAMIC)
+            return
+
+        if name in self.reimported_defs[rel_path]:
+            imported = self.file_bindings_runtime[rel_path].get(name)
+            candidates = {self.reimported_defs[rel_path][name]}
+            if imported is not None and imported.kind == "symbol":
+                candidates.add(imported.target_id)
+            self._emit_unresolved(scope, call, REASON_CANDIDATE, sorted(candidates))
             return
 
         if name in self.file_defs[rel_path]:
@@ -1651,7 +1719,7 @@ class _PythonRepoResolver:
         returned_class = self._infer_call_expr_return_class(
             scope.rel_path,
             call.receiver,
-            enclosing_class_id=scope.enclosing_class_id,
+            self_class_id=scope.instance_class.get("self"),
             local_bindings=scope.local_bindings,
             local_dotted=scope.local_dotted,
             var_class=scope.var_class,
@@ -1664,19 +1732,22 @@ class _PythonRepoResolver:
         if receiver is None:
             self._emit_unresolved_attr_fallback(scope, call)
             return
-        if scope.enclosing_class_id is not None:
-            if receiver in ("self", "cls"):
-                self._resolve_self_call(scope, call, scope.enclosing_class_id)
+        head, *fields = receiver.split(".")
+        if head in scope.instance_class:
+            class_id = scope.instance_class[head]
+            if not fields:
+                self._resolve_self_call(scope, call, class_id)
                 return
-            if receiver.startswith("self."):
-                fields = receiver.split(".")[1:]
-                field_class = self._follow_attr_types(scope.enclosing_class_id, fields)
-                self._resolve_typed_receiver(scope, call, field_class)
+            if head == "self":
+                self._resolve_typed_receiver(scope, call, self._follow_attr_types(class_id, fields))
                 return
 
         # `import a.b; a.b.func()` or a module alias `mod.func()`
+        hidden = head not in scope.local_bindings and self._is_param_or_local_var(
+            scope.rel_path, scope.qualname, head
+        )
         for dotted_imports in (scope.local_dotted, self.file_dotted_imports_runtime[scope.rel_path]):
-            if receiver in dotted_imports:
+            if receiver in dotted_imports and not hidden:
                 binding = dotted_imports[receiver]
                 if binding.kind == "module":
                     self._emit_module_member_call(scope, call, binding.target_id)
@@ -1693,8 +1764,15 @@ class _PythonRepoResolver:
             self._emit_unresolved(scope, call, REASON_DYNAMIC)
         elif self._emit_method_call(scope, call, class_id, CONFIDENCE_CERTAIN):
             return
+        elif not self._may_inherit_externally(class_id):
+            # A mixin calling a method of the class it is mixed into, or a callable stored in a field.
+            if not self._emit_unresolved_attr_fallback(scope, call):
+                self._emit_unresolved(scope, call, REASON_DYNAMIC)
         elif call.attr in self.repo_callable_attrs:
             self._emit_unresolved(scope, call, REASON_DYNAMIC)
+
+    def _may_inherit_externally(self, class_id: str) -> bool:
+        return any(cid in self.classes_with_unknown_base for cid in self.class_mro.get(class_id, [class_id]))
 
     def _follow_attr_types(self, class_id: str, attrs: list[str]) -> str | None:
         cur: str | None = class_id
@@ -1870,8 +1948,8 @@ class _PythonRepoResolver:
         else:
             local = self._build_local_scope(rel_path, facts, scope)
             head, _, rest = expr.partition(".")
-            if head == "self" and local.enclosing_class_id is not None:
-                target_id = self._lookup_method_on_class(local.enclosing_class_id, rest)[0]
+            if head in local.instance_class:
+                target_id = self._lookup_method_on_class(local.instance_class[head], rest)[0]
             elif f"{rel_path}::{scope}.{expr}" in self.node_symbol:
                 target_id = f"{rel_path}::{scope}.{expr}"
             elif head not in local.local_bindings and self._is_param_or_local_var(rel_path, scope, head):

@@ -221,6 +221,11 @@ class IndexBuilder:
     def _rebuild(
         self, conn: sqlite3.Connection, current_hashes: dict[str, str], cfg: CodeKeelConfig, *, force: bool
     ) -> BuildResult:
+        """Extract changed files, resolve the whole repository and replace the stored graph.
+
+        Dispatches: py_parse_fn -> src/codekeel/extract/python.py::extract_python_file
+        Dispatches: ts_parse_fn -> src/codekeel/extract/typescript.py::extract_typescript_file
+        """
         py_parse_fn = self._extractor or partial(
             extract_python_file, http_clients=frozenset(cfg.http_clients)
         )
