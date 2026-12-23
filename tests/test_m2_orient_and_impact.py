@@ -270,11 +270,11 @@ def test_orient_five_tier_strict_priority(tmp_path: Path) -> None:
     assert r_fn.data["matched_tier"] == 2
     assert r_fn.data["name"] == "commit_batch"
 
-    # Tier 2b: exact subsystem name
+    # Tier 1: a subsystem ID is a complete node ID
     r_sub = svc.orient("persistence.storage")
     assert r_sub.status == "ok"
     assert r_sub.level == "L2"
-    assert r_sub.data["matched_tier"] == 2
+    assert r_sub.data["matched_tier"] == 1
     assert r_sub.data["id"] == "persistence.storage"
 
     # Tier 3a: registered `home` concept -> owning subsystem L2
@@ -301,21 +301,22 @@ def test_orient_five_tier_strict_priority(tmp_path: Path) -> None:
         "src/app/persistence/storage/commit.py::commit_preview",
     }
 
-    # Tier 5a: Chinese direct substring without spaces
+    # Tier 5a: Chinese direct substring without spaces; keyword hits are only ever candidates
     r_zh = svc.orient("原子写入主库")
-    assert r_zh.status == "ok"
+    assert r_zh.status == "ambiguous"
     assert r_zh.data["matched_tier"] == 5
-    assert r_zh.data["id"] == "src/app/persistence/storage/commit.py::commit_batch"
+    assert [c["id"] for c in r_zh.data["candidates"]] == [
+        "src/app/persistence/storage/commit.py::commit_batch"
+    ]
 
     # Tier 5b: Multi-keyword AND match across subsystem claim
     r_claim = svc.orient("主状态库 写入口")
-    assert r_claim.status == "ok"
-    assert r_claim.level == "L2"
+    assert r_claim.status == "ambiguous"
     assert r_claim.data["matched_tier"] == 5
-    assert r_claim.data["id"] == "persistence.storage"
+    assert [c["id"] for c in r_claim.data["candidates"]] == ["persistence.storage"]
 
-    # Tier 5 negative: if one keyword doesn't match, must return not_found
-    r_miss = svc.orient("原子写入主库 不存在的关键词")
+    # Tier 5 negative: nothing in the query matches, must return not_found
+    r_miss = svc.orient("邮件通知 不存在的关键词")
     assert r_miss.status == "not_found"
     assert r_miss.data["matched_tier"] == 0
 
@@ -569,21 +570,23 @@ def test_items() -> None:
     assert "pkg/cli.py" in res_const.text
     assert "tests/test_registry.py" in res_const.text
 
-    # 3. String-keyed registrations resolve directly at Tier 3
+    # 3. Handler registrations resolve directly at Tier 3
     res_tool = svc.orient("list_registered_items")
     assert res_tool.status == "ok"
     assert res_tool.data["matched_tier"] == 3
     assert res_tool.data["id"] == "pkg/registry.py::handle_list_items"
 
+    # A subcommand without a handler and a preset key name no callable: still searchable, but
+    # only as tier 5 candidates.
     res_cmd = svc.orient("briefs-cmd")
-    assert res_cmd.status == "ok"
-    assert res_cmd.data["matched_tier"] == 3
-    assert res_cmd.data["id"] == "pkg/cli.py::build_cli"
+    assert res_cmd.status == "ambiguous"
+    assert res_cmd.data["matched_tier"] == 5
+    assert res_cmd.data["candidates"][0]["id"] == "pkg/cli.py::build_cli"
 
     res_preset = svc.orient("alpha-sync")
-    assert res_preset.status == "ok"
-    assert res_preset.data["matched_tier"] == 3
-    assert res_preset.data["id"] == "pkg/registry.py::PRESETS"
+    assert res_preset.status == "ambiguous"
+    assert res_preset.data["matched_tier"] == 5
+    assert res_preset.data["candidates"][0]["id"] == "pkg/registry.py::PRESETS"
 
     # 4. L2 subsystem card includes path:Lstart-Lend on exports and includes consts
     res_l2 = svc.zoom("pkg", level=2)

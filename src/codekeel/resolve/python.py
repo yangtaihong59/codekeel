@@ -13,7 +13,13 @@ from codekeel.extract.notes import (
     diagnose_callable_notes,
     parse_docstring,
 )
-from codekeel.extract.python import CallFact, FileFacts, ImportFact, SymbolFact
+from codekeel.extract.python import (
+    CallFact,
+    FileFacts,
+    ImportFact,
+    RegisteredAliasFact,
+    SymbolFact,
+)
 from codekeel.index.schema import (
     EdgeRecord,
     FileRecord,
@@ -2089,43 +2095,58 @@ class _PythonRepoResolver:
                     )
                 )
 
-        # 2. Materialize string-keyed registration aliases into `notes(tag='registered_name')`.
-        seen_aliases: set[tuple[str, str]] = set()
+        # 2. Materialize string-keyed registration aliases into `notes(tag='registered_name')`, and strings
+        # merely held by a constant into `notes(tag='content')`. A registration whose target is not a
+        # repo callable or class is dropped: blaming the enclosing scope would misdirect a lookup.
+        seen_aliases: set[tuple[str, str, str]] = set()
         for rel_path, facts in self.facts_by_path.items():
             for alias_fact in facts.registered_aliases:
-                target_id: str | None = None
-                if alias_fact.target_expr:
-                    local_cand = f"{rel_path}::{alias_fact.target_expr}"
-                    if local_cand in self.valid_node_ids:
-                        target_id = local_cand
-                    else:
-                        tid, _ = self._resolve_expr_to_symbol(
-                            rel_path,
-                            alias_fact.target_expr,
-                            allow_type_only=False,
-                            local_bindings=None,
-                            local_dotted=None,
-                        )
-                        if tid and tid in self.valid_node_ids:
-                            target_id = tid
-                if target_id is None and alias_fact.scope_qualname:
-                    sc = f"{rel_path}::{alias_fact.scope_qualname}"
-                    if sc in self.valid_node_ids:
-                        target_id = sc
-                if target_id is None:
-                    target_id = rel_path
-                akey = (target_id, alias_fact.alias)
+                if alias_fact.kind == "content":
+                    tag, target_id = "content", f"{rel_path}::{alias_fact.scope_qualname}"
+                    if target_id not in self.valid_node_ids:
+                        continue
+                else:
+                    tag, target_id = "registered_name", self._resolve_registered_target(rel_path, facts, alias_fact)
+                    if target_id is None:
+                        continue
+                akey = (tag, target_id, alias_fact.alias)
                 if akey in seen_aliases:
                     continue
                 seen_aliases.add(akey)
-                self.notes.append(
-                    NoteRecord(
-                        node_id=target_id,
-                        tag="registered_name",
-                        text=alias_fact.alias,
-                        line=alias_fact.line,
-                    )
-                )
+                self.notes.append(NoteRecord(node_id=target_id, tag=tag, text=alias_fact.alias, line=alias_fact.line))
+
+    def _resolve_registered_target(
+        self, rel_path: str, facts: FileFacts, alias_fact: RegisteredAliasFact
+    ) -> str | None:
+        """Repo function, method or class that a registered string stands for, or None when unproven."""
+        expr = alias_fact.target_expr or ""
+        scope = alias_fact.scope_qualname
+        if alias_fact.kind == "decorator":
+            target_id: str | None = f"{rel_path}::{expr}"
+        else:
+            local_bindings, local_dotted, _, _, _, class_id = self._build_local_scope_info(rel_path, facts, scope)
+            head, _, rest = expr.partition(".")
+            if head == "self" and class_id is not None:
+                target_id = self._lookup_method_on_class(class_id, rest)[0]
+            elif f"{rel_path}::{scope}.{expr}" in self.node_symbol:
+                target_id = f"{rel_path}::{scope}.{expr}"
+            elif head not in local_bindings and self._is_param_or_local_var(rel_path, scope, head):
+                return None
+            else:
+                target_id = self._resolve_expr_to_symbol(
+                    rel_path,
+                    expr,
+                    allow_type_only=False,
+                    local_bindings=local_bindings,
+                    local_dotted=local_dotted,
+                )[0]
+        sym = self.node_symbol.get(target_id or "")
+        if sym is None or sym.kind not in ("function", "method", "class"):
+            return None
+        # `{"state": self.state}` stores a property's value, not the property.
+        if any(d.rsplit(".", 1)[-1] in ("property", "cached_property") for d in sym.decorators):
+            return None
+        return target_id if target_id in self.valid_node_ids else None
 
     def _resolve_doc_edges_and_object_hints(self) -> None:
         # 1. Docstring Effects & Dispatches

@@ -45,6 +45,14 @@ class ImpactReport:
     has_invariant: bool
     invariant_caveat: str
 
+    @property
+    def signature_test_file_count(self) -> int:
+        return sum(is_test_file(f) for f in self.signature_files)
+
+    @property
+    def signature_production_file_count(self) -> int:
+        return len(self.signature_files) - self.signature_test_file_count
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "target_id": self.target_id,
@@ -57,6 +65,8 @@ class ImpactReport:
             "signature_change": {
                 "call_site_count": len(self.signature_sites),
                 "file_count": len(self.signature_files),
+                "production_file_count": self.signature_production_file_count,
+                "test_file_count": self.signature_test_file_count,
                 "files": list(self.signature_files),
                 "subsystem_count": len(self.signature_subsystems),
                 "subsystems": list(self.signature_subsystems),
@@ -84,15 +94,79 @@ class ImpactReport:
 
 
 def is_test_file(rel_path: str) -> bool:
-    """Return True if `rel_path` matches common test file conventions (`tests/**`, `test_*.py`, `*_test.py`)."""
+    """Return True if `rel_path` follows a common Python or JavaScript/TypeScript test file convention."""
     if not rel_path:
         return False
     posix = PurePosixPath(rel_path)
     parts = posix.parts
-    if any(part in ("tests", "test") for part in parts[:-1]):
+    if any(part in ("tests", "test", "__tests__") for part in parts[:-1]):
         return True
     name = posix.name
-    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+    if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
+        return True
+    # `Panel.test.tsx`, `scene.spec.ts`
+    return len(posix.suffixes) >= 2 and posix.suffixes[-2] in (".test", ".spec")
+
+
+def find_unresolved_calls(
+    conn: sqlite3.Connection,
+    target_ids: set[str],
+    target_names: set[str],
+    *,
+    from_ids: set[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """List unresolved calls that may reach `target_ids`, plus every one made inside `from_ids`.
+
+    The L4 card and `trace` both count blind spots with this function: the card truncates its list
+    and sends the reader to `trace`, so the two must never disagree. Production code comes first
+    because a missed production call is what breaks a change.
+    """
+    found: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+    for row in conn.execute(
+        "SELECT src, called_name, path, line, reason, candidates FROM unresolved"
+    ).fetchall():
+        called_name = row["called_name"] or ""
+        if row["src"] not in from_ids and called_name.rsplit(".", 1)[-1] not in target_names:
+            try:
+                candidates = json.loads(row["candidates"]) if row["candidates"] else []
+            except (TypeError, json.JSONDecodeError):
+                candidates = []
+            if target_ids.isdisjoint(candidates):
+                continue
+        # Two identical calls on one line are one place to look at.
+        found[(row["src"], row["path"], int(row["line"]), called_name)] = {
+            "src": row["src"],
+            "called_name": called_name,
+            "path": row["path"],
+            "line": int(row["line"]),
+            "reason": row["reason"],
+        }
+    return sorted(
+        found.values(),
+        key=lambda u: (is_test_file(u["path"]), u["path"], u["line"], u["called_name"], u["src"]),
+    )
+
+
+def format_unresolved_site(call: dict[str, Any]) -> str:
+    """`path:line  enclosing function  call text` for one entry of `find_unresolved_calls`."""
+    _, separator, symbol = call["src"].partition("::")
+    enclosing = symbol.rsplit("::", 1)[-1] if separator else "模块顶层"
+    return f"{call['path']}:{call['line']}  {enclosing}  {call['called_name']}"
+
+
+def full_blind_spot_command(node_id: str, direction: str = "in", depth: int = 1) -> str:
+    """Command that lists every blind spot: only JSON written to a regular file is never clipped."""
+    flag = "" if direction == "both" else f" --{direction}"
+    return f"codekeel trace {node_id}{flag} --depth {depth} --json > /tmp/blind.json"
+
+
+def possible_callee_scope(
+    node: NodeRecord, parents: dict[str, str | None]
+) -> tuple[set[str], set[str]]:
+    """Node IDs and bare names through which an unresolved call may refer to `node`."""
+    ids = _descendant_ids(node.id, parents) if node.kind in ("subsystem", "file", "class") else {node.id}
+    names = {node.name} if node.kind in ("function", "method", "class") else set()
+    return ids, names
 
 
 def _row_to_node(row: sqlite3.Row) -> NodeRecord:
@@ -380,40 +454,18 @@ def compute_impact(
                     _add_site(edge["src"], edge["path"], edge["line"], "consume", "http_consumer")
 
     sorted_sites = tuple(
-        sorted(sites_map.values(), key=lambda s: (s.subsystem, s.path, s.line, s.src))
+        sorted(
+            sites_map.values(),
+            key=lambda s: (is_test_file(s.path), s.subsystem, s.path, s.line, s.src),
+        )
     )
-    sig_files = tuple(sorted({s.path for s in sorted_sites if s.path}))
+    sig_files = tuple(
+        sorted({s.path for s in sorted_sites if s.path}, key=lambda p: (is_test_file(p), p))
+    )
     sig_subsystems = tuple(sorted({s.subsystem for s in sorted_sites if s.subsystem}))
 
     # 3. `无法判定` — unresolved rows whose candidates contain `t` (or descendant) or called_name matches `t.name`
-    unresolved_matches: list[dict[str, Any]] = []
-    match_ids = target_descendants if target.kind in ("subsystem", "file", "class") else {target.id}
-    target_unqualified = target.name if target.kind in ("function", "method", "class") else ""
-
-    for row in conn.execute(
-        "SELECT src, called_name, path, line, reason, candidates FROM unresolved"
-    ).fetchall():
-        try:
-            cands = json.loads(row["candidates"]) if row["candidates"] else []
-        except (TypeError, json.JSONDecodeError):
-            cands = []
-        called_name = row["called_name"] or ""
-        unqualified = called_name.rsplit(".", 1)[-1]
-        matched = any(c in match_ids for c in cands) or (
-            bool(target_unqualified) and unqualified == target_unqualified
-        )
-        if matched:
-            unresolved_matches.append(
-                {
-                    "src": row["src"],
-                    "called_name": called_name,
-                    "path": row["path"],
-                    "line": int(row["line"]),
-                    "reason": row["reason"],
-                }
-            )
-
-    unresolved_matches.sort(key=lambda u: (u["path"], u["line"], u["called_name"]))
+    unresolved_matches = find_unresolved_calls(conn, *possible_callee_scope(target, parents))
 
     # 4. Invariant check (Section 5.5 caveat)
     inv_row = conn.execute(
