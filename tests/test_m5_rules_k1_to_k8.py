@@ -663,3 +663,49 @@ subsystems:
     assert code == 1
     k8 = {(i["src"], i["dst"].split("::")[1]) for i in res.data["new_errors"] if i["rule"] == "K8"}
     assert k8 == {("scripts/job.py", "_fn"), ("scripts/job.py", "_var")}
+
+
+def test_k8_blames_the_imported_name_in_the_module_it_is_imported_from(tmp_path: Path) -> None:
+    repo = tmp_path / "k8_targets"
+    _write(
+        repo,
+        "codekeel.yaml",
+        """\
+schema: codekeel.v2
+layers:
+  0: {name: core, forbid: []}
+  1: {name: app, forbid: []}
+subsystems:
+  core.mod: {layer: 0, role: 领域, paths: [src/core]}
+  app.mod: {layer: 1, role: 用例, paths: [src/app]}
+""",
+    )
+    _write(
+        repo,
+        "src/core/__init__.py",
+        "from .impl import _fn\nfrom .impl import _fn as shown\nfrom .impl import public as _alias\n_pkg_var = 1\n",
+    )
+    _write(
+        repo,
+        "src/core/impl.py",
+        "_var = 1\n\ndef _fn():\n    return 1\n\ndef public():\n    return 1\n\ndef zeta():\n    return 1\n",
+    )
+    _write(repo, "src/core/sub.py", "X = 1\n")
+    _write(repo, "src/core/_hidden.py", "X = 1\n")
+    # 同一条语句里的其他名称（zeta、sub）排在后面，不能替私有名称顶罪。
+    _write(repo, "src/app/mixed.py", "from core.impl import _fn, _var, zeta\n")
+    _write(repo, "src/app/package.py", "from core import _alias, _fn, _hidden, _pkg_var, sub\n")
+    # core 用公开名称 shown 对外提供 `_fn`，按公开名称导入不算越界。
+    _write(repo, "src/app/facade.py", "from core import shown\n")
+
+    res, code = run_check(repo)
+    assert code == 1
+    k8 = sorted((i["src"], i["dst"]) for i in res.data["new_errors"] if i["rule"] == "K8")
+    assert k8 == [
+        ("src/app/mixed.py", "src/core/impl.py::_fn"),
+        ("src/app/mixed.py", "src/core/impl.py::_var"),
+        ("src/app/package.py", "src/core/__init__.py::_alias"),
+        ("src/app/package.py", "src/core/__init__.py::_pkg_var"),
+        ("src/app/package.py", "src/core/_hidden.py::_hidden"),
+        ("src/app/package.py", "src/core/impl.py::_fn"),
+    ]

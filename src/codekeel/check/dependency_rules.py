@@ -441,8 +441,31 @@ def _private_import_hint(ctx: RuleContext, src_file: str, src_sub: str) -> str:
     return ""
 
 
+def _private_name_target(edges: list[dict[str, Any]], name: str) -> str:
+    """一条 import 语句连出 `edges`，返回其中私有名称 `name` 对应的节点；已有同名符号连接时返回空串。
+
+    模块级变量和改名转出的符号没有自己的连接，只能指到语句所写的那个模块，不能借用同一语句里其他名称的目标。
+    """
+    if any("::" in e["dst"] and e["dst"].rsplit("::", 1)[1] == name for e in edges):
+        return ""
+    origins = set()
+    for e in edges:
+        # 经包转出的符号，`via` 的第一段才是语句所写的模块。
+        origin = PurePosixPath(e["via"].split(" -> ")[0] or e["dst"].split("::", 1)[0])
+        if name in (origin.stem, origin.parent.name if origin.stem == "__init__" else ""):
+            return f"{origin}::{name}"
+        origins.add(origin)
+    # `from pkg import a, _x` 会同时连到子模块 a 和 pkg 本身；包的 __init__.py 总比子模块层级浅。
+    return f"{min(origins, key=lambda o: (o.stem != '__init__', len(o.parts)))}::{name}" if origins else ""
+
+
 def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
     """K8：不得跨子系统导入以下划线开头的名称（`__dunder__` 除外）；测试与工具导入时只作提示。"""
+    names_at: dict[tuple[str, int], set[str]] = {}
+    for rel_path, (_, facts) in ctx.facts_by_path.items():
+        for imp in facts.get("imports", ()):
+            names_at.setdefault((rel_path, int(imp.get("line", 0))), set()).add(str(imp.get("name") or ""))
+
     seen_k8: set[tuple[str, str]] = set()
     for e, src_sub, dst_sub in ctx.cross_subsystem_edges(IMPORT_KINDS):
         dst = e["dst"]
@@ -450,6 +473,8 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
             sym_name = dst.split("::", 1)[1].rsplit(".", 1)[-1]
             if _is_private_symbol_name(sym_name):
                 src_file = e["path"] or e["src"]
+                if e["via"] and sym_name not in names_at.get((src_file, int(e["line"])), {sym_name}):
+                    continue  # 对方模块改用公开名称转出，导入方没有碰私有名称
                 key = (src_file, dst)
                 if key not in seen_k8:
                     seen_k8.add(key)
@@ -468,11 +493,10 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
                     )
 
     # Also catch Python `from other_sub.mod import _priv_var` where `_priv_var` fell back to module file edge
-    file_imp_target_by_line: dict[tuple[str, int], str] = {
-        (str(e["path"]), int(e["line"])): str(e["dst"])
-        for e in ctx.edges
-        if e["kind"] in IMPORT_KINDS
-    }
+    edges_at: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for e in ctx.edges:
+        if e["kind"] in IMPORT_KINDS:
+            edges_at.setdefault((str(e["path"]), int(e["line"])), []).append(e)
     for rel_path, (lang, facts) in sorted(ctx.facts_by_path.items()):
         if lang != "python":
             continue
@@ -486,13 +510,10 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
             if not _is_private_symbol_name(imp_name):
                 continue
             ln = int(imp.get("line", 0))
-            dst = file_imp_target_by_line.get((rel_path, ln))
-            if not dst or dst not in ctx.levels:
-                continue
-            dst_sub = ctx.subsystem_of(dst)
+            dst_id = _private_name_target(edges_at.get((rel_path, ln), []), imp_name)
+            dst_sub = ctx.subsystem_of(dst_id.split("::", 1)[0])
             if not dst_sub or dst_sub == src_sub:
                 continue
-            dst_id = dst if "::" in dst else f"{dst}::{imp_name}"
             key = (rel_path, dst_id)
             if key not in seen_k8:
                 seen_k8.add(key)
