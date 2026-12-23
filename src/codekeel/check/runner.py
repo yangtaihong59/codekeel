@@ -14,7 +14,6 @@ from codekeel.check.baseline import (
     default_lock_path,
     diff_lockfile,
     load_baseline,
-    ratchet_baseline,
     write_baseline,
     write_lockfile,
 )
@@ -97,15 +96,15 @@ def run_check(
             if iss.severity == "error" and iss.rule in BASELINABLE_RULES
         }
 
+        # 没有运行的规则查不出问题，不等于问题已修复：它的条目既不算已修复，也不移除
+        not_run = {gap.rule for gap in rule_gaps if gap.status == "inactive"}
+        active_baseline = load_baseline(bl_path)
         baseline_written = 0
         baseline_pruned = 0
         if write_baseline_flag:
-            baseline_written, baseline_pruned = write_baseline(bl_path, current_baselinable)
-            active_baseline = current_baselinable
-        elif not readonly_index and bl_path.is_file():
-            active_baseline, baseline_pruned = ratchet_baseline(bl_path, current_baselinable)
-        else:
-            active_baseline = load_baseline(bl_path)
+            active_baseline = current_baselinable | {t for t in active_baseline if t[0] in not_run}
+            baseline_written, baseline_pruned = write_baseline(bl_path, active_baseline)
+        baseline_fixed = sum(t[0] not in not_run for t in active_baseline - current_baselinable)
 
         issues = [
             replace(
@@ -163,6 +162,7 @@ def run_check(
             rule_gaps=rule_gaps,
             baseline_written=baseline_written,
             baseline_pruned=baseline_pruned,
+            baseline_fixed=baseline_fixed,
             lock_written=lock_written,
             lock_diff=lock_diff,
             since=since,

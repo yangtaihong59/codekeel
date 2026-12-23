@@ -1,4 +1,4 @@
-"""Baseline ratchet (.codekeel/baseline.json) and 1-line-per-symbol public lockfile (.codekeel/lock.json)."""
+"""Baseline of accepted errors (.codekeel/baseline.json) and 1-line-per-symbol public lockfile (.codekeel/lock.json)."""
 
 from __future__ import annotations
 
@@ -107,25 +107,6 @@ def write_baseline(path: Path, triples: set[tuple[str, str, str]]) -> tuple[int,
     lines.append("}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(filtered), pruned
-
-
-def ratchet_baseline(
-    path: Path,
-    current_baselinable_triples: set[tuple[str, str, str]],
-) -> tuple[set[tuple[str, str, str]], int]:
-    """Auto-prune resolved entries from an existing baseline file (只降不升).
-
-    Does NOT add new triples; only removes entries that no longer occur in the repo.
-    Returns `(active_baseline_triples, pruned_count)`.
-    """
-    if not path.is_file():
-        return set(), 0
-    existing = load_baseline(path)
-    still_present = existing & current_baselinable_triples
-    pruned = len(existing - still_present)
-    if pruned > 0:
-        write_baseline(path, still_present)
-    return still_present, pruned
 
 
 def _sig_sha(kind: str, signature: str) -> str:

@@ -187,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--update-baseline",
         dest="write_baseline",
         action="store_true",
-        help="将当前 K5-K8 存量问题写入 .codekeel/baseline.json（只降不升）",
+        help="按当前结果重写 .codekeel/baseline.json：记入现有 K5-K8 错误，移除已修复的条目；不带此参数时基线只读",
     )
     p_check.add_argument(
         "--update-lock",

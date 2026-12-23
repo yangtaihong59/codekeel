@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from codekeel.check.baseline import LockDiff
+from codekeel.check.baseline import BASELINABLE_RULES, LockDiff
 from codekeel.check.depth import SplitComparison, SubsystemDepthFacts
 from codekeel.check.history import StaleNotePrompt
 from codekeel.check.model import CheckIssue, RuleGap
@@ -26,6 +26,7 @@ class CheckReport:
     rule_gaps: list[RuleGap]
     baseline_written: int
     baseline_pruned: int
+    baseline_fixed: int
     lock_written: int
     lock_diff: LockDiff
     since: str | None
@@ -138,6 +139,7 @@ def render_check_report(report: CheckReport) -> QueryResult:
             "infos": len(report.infos),
             "baseline_written": report.baseline_written,
             "baseline_pruned": report.baseline_pruned,
+            "baseline_fixed": report.baseline_fixed,
             "lock_written": report.lock_written,
         },
         "new_errors": [i.to_dict() for i in report.new_errors],
@@ -179,15 +181,19 @@ def _prefix_lines(report: CheckReport) -> list[str]:
         ),
         *_gap_lines(report.rule_gaps),
     ]
-    if report.baseline_written > 0:
-        lines.append(
-            f"基线    已写入 {report.baseline_written} 条 K5-K8 存量记录（清理已修复 {report.baseline_pruned} 条）"
-        )
-    elif report.baseline_pruned > 0:
-        lines.append(f"基线    已自动移除 {report.baseline_pruned} 条已修复的存量问题（只降不升）")
+    if report.baseline_written or report.baseline_pruned:
+        lines.append(f"基线    已写入 {report.baseline_written} 条 K5-K8 存量记录（移除已修复 {report.baseline_pruned} 条）")
+    if report.baseline_fixed:
+        lines.append(f"基线    基线中有 {report.baseline_fixed} 条已修复，可运行 --write-baseline 移除{_write_caution(report)}")
     if report.lock_written > 0:
         lines.append(f"接口锁  已更新 .codekeel/lock.json（共 {report.lock_written} 个公开符号，每符号一行）")
     return lines
+
+
+def _write_caution(report: CheckReport) -> str:
+    """`--write-baseline` 按当前结果重写整个文件，会连新增错误一起记入，提示移除时必须说清。"""
+    count = sum(i.rule in BASELINABLE_RULES for i in report.new_errors)
+    return f"（也会把 {count} 条新增错误记入基线，请先处理）" if count else ""
 
 
 def _issue_sections(report: CheckReport) -> list[TruncatableSection]:
