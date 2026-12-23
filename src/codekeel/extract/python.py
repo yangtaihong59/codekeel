@@ -81,7 +81,7 @@ _WRITE_SQL_RE = re.compile(
 )
 _READ_SQL_RE = re.compile(r"\bSELECT\b.+\bFROM\b", re.IGNORECASE | re.DOTALL)
 # Bump whenever FileFacts content changes so cached per-file facts are re-extracted.
-FACTS_VERSION = "8"
+FACTS_VERSION = "9"
 
 
 @dataclass(frozen=True)

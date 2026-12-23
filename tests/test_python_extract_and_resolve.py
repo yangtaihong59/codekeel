@@ -604,3 +604,19 @@ def test_monorepo_nested_src_roots_resolve_imports_and_calls(tmp_path: Path) -> 
     finally:
         conn.close()
 
+
+def test_submodule_import_from_a_directory_without_init(tmp_path: Path) -> None:
+    """A directory without `__init__.py` is still a package; calls through its submodules must not vanish."""
+    files = {
+        "low/impl.py": "def a(x): pass\n",
+        "low/near.py": "from . import impl\ndef c(): impl.a(1)\n",
+        "high/api.py": "from low import impl as i\nfrom low import missing\ndef b(): i.a(1); missing.a(1)\n",
+    }
+    _write_files(tmp_path, files)
+    db = tmp_path / "index.db"
+    IndexBuilder(tmp_path, db_path=db).build()
+    calls = sqlite3.connect(db).execute("SELECT src, dst, confidence FROM edges WHERE kind = 'call' ORDER BY src")
+    assert calls.fetchall() == [
+        ("high/api.py::b", "low/impl.py::a", "确定"),
+        ("low/near.py::c", "low/impl.py::a", "确定"),
+    ]

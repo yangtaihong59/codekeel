@@ -791,8 +791,21 @@ class _PythonRepoResolver:
             bound_name = imp.asname or imp.name
             if imp.name == "*":
                 return None, None, None, None
-            ext_binding = _Binding("external", f"{imp.module}.{imp.name}".lstrip("."), "", imp.is_type_only)
-            return ext_binding, None, bound_name, None
+            # 没有 __init__.py 的目录也是包：它没有自己的文件，但能从中导入子模块
+            full_name = f"{imp.module}.{imp.name}".lstrip(".")
+            submodule = self._resolve_module_path(file_path, full_name, imp.level)
+            if submodule is None:
+                return _Binding("external", full_name, "", imp.is_type_only), None, bound_name, None
+            edge = EdgeRecord(
+                src=src_node,
+                dst=submodule,
+                kind=edge_kind,
+                confidence=CONFIDENCE_CERTAIN,
+                path=file_path,
+                line=imp.line,
+                via="",
+            )
+            return _Binding("module", submodule, "", imp.is_type_only), edge, bound_name, None
 
         if imp.name == "*":
             edge = EdgeRecord(
