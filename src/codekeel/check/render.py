@@ -8,7 +8,7 @@ from typing import Any
 from codekeel.check.baseline import LockDiff
 from codekeel.check.depth import SplitComparison, SubsystemDepthFacts
 from codekeel.check.history import StaleNotePrompt
-from codekeel.check.model import CheckIssue
+from codekeel.check.model import CheckIssue, RuleGap
 from codekeel.output import (
     OUTPUT_LIMIT,
     SOURCE_DATA_NOTICE,
@@ -23,6 +23,7 @@ class CheckReport:
     """一次检查的全部结果；`issues` 已标好哪些属于基线存量。"""
 
     issues: list[CheckIssue]
+    rule_gaps: list[RuleGap]
     baseline_written: int
     baseline_pruned: int
     lock_written: int
@@ -60,11 +61,26 @@ def _issue_line(issue: CheckIssue) -> str:
     return f"  [{issue.rule} {issue.code}] {issue.src} -> {issue.dst}  {issue.message}"
 
 
-def render_k1_failure(k1_issues: list[CheckIssue]) -> QueryResult:
+def _gap_lines(gaps: list[RuleGap]) -> list[str]:
+    """每种原因一行，把原因相同的规则并在一起。"""
+    rules: dict[tuple[str, str], list[str]] = {}
+    for gap in gaps:
+        rules.setdefault((gap.status, gap.reason), []).append(gap.rule)
+    return [
+        f"{'、'.join(names)} {'未生效' if status == 'inactive' else '部分未生效'}：{reason}"
+        for (status, reason), names in rules.items()
+    ]
+
+
+def render_k1_failure(k1_issues: list[CheckIssue], gaps: list[RuleGap]) -> QueryResult:
     err_lines = [_issue_line(i) for i in k1_issues]
     fitted = fit_to_budget(
         budget=OUTPUT_LIMIT - 2048,
-        prefix_lines=[SOURCE_DATA_NOTICE, f"CodeKeel 检查失败：{len(k1_issues)} 个新增错误（K1 配置无效）"],
+        prefix_lines=[
+            SOURCE_DATA_NOTICE,
+            f"CodeKeel 检查失败：{len(k1_issues)} 个新增错误（K1 配置无效）",
+            *_gap_lines(gaps),
+        ],
         sections=[
             TruncatableSection(
                 key="errors",
@@ -90,6 +106,7 @@ def render_k1_failure(k1_issues: list[CheckIssue]) -> QueryResult:
         "baselined_errors": [],
         "warnings": [],
         "infos": [],
+        "inactive_rules": [g.to_dict() for g in gaps],
         "provenance": SOURCE_DATA_NOTICE,
     }
     return QueryResult(status="fail", level="check", text=fitted.text, data=data, truncated=fitted.truncated)
@@ -108,7 +125,7 @@ def render_check_report(report: CheckReport) -> QueryResult:
             *_split_section(report.split_cmp),
         ],
         suffix_lines=[
-            "下一步  修复新增错误后重新运行 codekeel check" if report.exit_code else "下一步  所有规则检查通过"
+            "下一步  修复新增错误后重新运行 codekeel check" if report.exit_code else "结论  已生效的规则未发现新增错误"
         ],
     )
     data: dict[str, Any] = {
@@ -127,6 +144,7 @@ def render_check_report(report: CheckReport) -> QueryResult:
         "baselined_errors": [i.to_dict() for i in report.baselined_errors],
         "warnings": [i.to_dict() for i in report.warnings],
         "infos": [i.to_dict() for i in report.infos],
+        "inactive_rules": [g.to_dict() for g in report.rule_gaps],
         "lock_diff": report.lock_diff.to_dict(),
         "since": report.since,
         "stale_notes": [p.to_dict() for p in report.stale_notes],
@@ -159,6 +177,7 @@ def _prefix_lines(report: CheckReport) -> list[str]:
             f"新增错误 {len(report.new_errors)} | 基线存量 {len(report.baselined_errors)} | "
             f"警告 {len(report.warnings)} | 提示 {len(report.infos)}"
         ),
+        *_gap_lines(report.rule_gaps),
     ]
     if report.baseline_written > 0:
         lines.append(

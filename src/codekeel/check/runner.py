@@ -30,7 +30,12 @@ from codekeel.check.history import (
 )
 from codekeel.check.model import CheckIssue
 from codekeel.check.render import CheckReport, render_check_report, render_k1_failure
-from codekeel.check.rules import evaluate_rules, validate_yaml_k1
+from codekeel.check.rules import (
+    GAPS_AFTER_K1_FAILURE,
+    evaluate_rules,
+    find_rule_gaps,
+    validate_yaml_k1,
+)
 from codekeel.config import ConfigError
 from codekeel.view.cards import QueryResult, open_fresh_index
 
@@ -58,7 +63,7 @@ def run_check(
     if cfg_file.is_file():
         k1_issues = validate_yaml_k1(cfg_file)
         if k1_issues:
-            return render_k1_failure(k1_issues), 1
+            return render_k1_failure(k1_issues, GAPS_AFTER_K1_FAILURE), 1
 
     try:
         ctx_mgr = open_fresh_index(
@@ -77,10 +82,12 @@ def run_check(
             message=str(exc),
             path=cfg_file.name,
         )
-        return render_k1_failure([k1]), 1
+        return render_k1_failure([k1], GAPS_AFTER_K1_FAILURE), 1
 
     with ctx_mgr as ctx:
         all_issues = evaluate_rules(ctx.conn, ctx.config, root)
+        file_paths = [str(row["path"]) for row in ctx.conn.execute("SELECT path FROM files")]
+        rule_gaps = find_rule_gaps(ctx.config, file_paths)
 
         # Baseline handling (K5..K8 only, by (rule, src, dst) triple — zero line numbers)
         bl_path = default_baseline_path(root)
@@ -153,6 +160,7 @@ def run_check(
 
         report = CheckReport(
             issues=issues,
+            rule_gaps=rule_gaps,
             baseline_written=baseline_written,
             baseline_pruned=baseline_pruned,
             lock_written=lock_written,

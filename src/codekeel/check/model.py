@@ -49,6 +49,18 @@ class CheckIssue:
         }
 
 
+@dataclass(frozen=True)
+class RuleGap:
+    """一条规则没有生效（或只对一部分代码生效）的原因；没有它，“没有报错”会被当成“检查过了”。"""
+
+    rule: str
+    status: str  # inactive | partial
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"rule": self.rule, "status": self.status, "reason": self.reason}
+
+
 def _load_nodes_map(conn: sqlite3.Connection) -> dict[str, NodeRecord]:
     rows = conn.execute(
         """
