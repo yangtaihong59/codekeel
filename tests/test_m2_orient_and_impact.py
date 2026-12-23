@@ -270,11 +270,11 @@ def test_orient_five_tier_strict_priority(tmp_path: Path) -> None:
     assert r_fn.data["matched_tier"] == 2
     assert r_fn.data["name"] == "commit_batch"
 
-    # Tier 2b: exact subsystem name
+    # Tier 1: a subsystem ID is a complete node ID
     r_sub = svc.orient("persistence.storage")
     assert r_sub.status == "ok"
     assert r_sub.level == "L2"
-    assert r_sub.data["matched_tier"] == 2
+    assert r_sub.data["matched_tier"] == 1
     assert r_sub.data["id"] == "persistence.storage"
 
     # Tier 3a: registered `home` concept -> owning subsystem L2

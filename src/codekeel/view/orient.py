@@ -55,6 +55,9 @@ _KIND_LABEL: dict[str, str] = {
     "object": "L2 对象",
 }
 
+_NAMED_KINDS: frozenset[str] = frozenset({"function", "method", "class", "type", "port", "const"})
+
+
 @dataclass(frozen=True)
 class MatchResult:
     query: str
@@ -63,6 +66,8 @@ class MatchResult:
     partial_fallback: bool = False
     # Tier 5 only: node id -> which query words it contains, and where.
     hits: dict[str, SearchHit] = field(default_factory=dict)
+    # Tier 1 only: symbols whose name equals the subsystem ID that was hit.
+    namesakes: tuple[NodeRecord, ...] = ()
 
 
 def _qualname(node: NodeRecord) -> str:
@@ -130,22 +135,20 @@ def resolve_target(
     norm_q = normalize_rel_path(q)
 
     # ------------------------------------------------------------------
-    # Tier 1: Exact node ID (`path::QualName`, `zone:...`, `object:...`, `http:...`),
+    # Tier 1: Exact node ID (`path::QualName`, subsystem, `zone:...`, `object:...`, `http:...`),
     #         `path:line` (enclosing function/class at line, else file),
     #         or exact normalized file path.
     # ------------------------------------------------------------------
     tier1: list[NodeRecord] = []
 
-    if "::" in q or q.startswith(("zone:", "object:", "http:")):
-        if q in nodes:
-            tier1.append(nodes[q])
-        else:
-            # Also try normalizing leading ./ before ::
-            if "::" in q:
-                left, right = q.split("::", 1)
-                norm_id = f"{normalize_rel_path(left)}::{right}"
-                if norm_id in nodes:
-                    tier1.append(nodes[norm_id])
+    if q in nodes:
+        tier1.append(nodes[q])
+    elif "::" in q:
+        # Also try normalizing leading ./ before ::
+        left, right = q.split("::", 1)
+        norm_id = f"{normalize_rel_path(left)}::{right}"
+        if norm_id in nodes:
+            tier1.append(nodes[norm_id])
 
     if not tier1:
         pl_match = _PATH_LINE_RE.match(q)
@@ -174,17 +177,24 @@ def resolve_target(
         tier1.append(nodes[norm_q])
 
     if tier1:
-        return MatchResult(query=q, tier=1, matches=_rank_matches(conn, nodes, tier1))
+        # A subsystem ID is a bare word, so it is the only ID that can also be a symbol's name.
+        namesakes: tuple[NodeRecord, ...] = ()
+        if tier1[0].kind == "subsystem":
+            same_name = [n for n in nodes.values() if n.kind in _NAMED_KINDS and n.name == q]
+            namesakes = _rank_matches(conn, nodes, same_name, prefer_non_test=True)
+        return MatchResult(
+            query=q, tier=1, matches=_rank_matches(conn, nodes, tier1), namesakes=namesakes
+        )
 
     # ------------------------------------------------------------------
     # Tier 2: Exact symbol/type/port/const name (or qualname) OR exact subsystem name
     # ------------------------------------------------------------------
     tier2: list[NodeRecord] = []
     for n in nodes.values():
-        if n.kind in ("function", "method", "class", "type", "port", "const"):
+        if n.kind in _NAMED_KINDS:
             if n.name == q or _qualname(n) == q:
                 tier2.append(n)
-        elif n.kind == "subsystem" and (n.id == q or n.name == q):
+        elif n.kind == "subsystem" and n.name == q:
             tier2.append(n)
 
     if tier2:
@@ -493,7 +503,10 @@ def orient_query(ctx: IndexContext, query: str) -> QueryResult:
         return render_candidates(ctx, match_result, command_hint="codekeel orient")
 
     node = match_result.matches[0]
-    result = render_node_card(ctx, node)
+    if match_result.namesakes:
+        result = render_l2(ctx, node.id, namesakes=[n.id for n in match_result.namesakes])
+    else:
+        result = render_node_card(ctx, node)
     result.data["query"] = query
     result.data["matched_tier"] = match_result.tier
     return result

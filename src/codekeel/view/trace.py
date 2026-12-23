@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
@@ -217,6 +217,9 @@ def trace_query(
     match_result = resolve_target(ctx.conn, ctx.config, node_query)
     if not match_result.matches:
         return render_not_found(ctx, node_query)
+    if match_result.namesakes:
+        # Call chains exist only between symbols, so here the bare word means the symbol.
+        match_result = replace(match_result, matches=match_result.namesakes)
     if len(match_result.matches) > 1 or match_result.tier == 5:
         return render_candidates(ctx, match_result, command_hint="codekeel trace")
 
@@ -280,6 +283,10 @@ def trace_query(
         ]
     )
 
+    empty_line = "  无"
+    if target.kind == "subsystem":
+        empty_line = f"  子系统本身没有调用链；它的连接见 codekeel orient {target.id}"
+
     sections: list[TruncatableSection] = []
     if direction in ("both", "in"):
         sections.append(
@@ -289,7 +296,7 @@ def trace_query(
                 items=[_format_hop_line(h) for h in in_hops],
                 follow_up=f"codekeel trace {target.id} --in --depth 1",
                 priority=3,
-                empty_line="  无",
+                empty_line=empty_line,
                 item_unit="条入向边",
             )
         )
@@ -301,7 +308,7 @@ def trace_query(
                 items=[_format_hop_line(h) for h in out_hops],
                 follow_up=f"codekeel trace {target.id} --out --depth 1",
                 priority=2,
-                empty_line="  无",
+                empty_line=empty_line,
                 item_unit="条出向边",
             )
         )

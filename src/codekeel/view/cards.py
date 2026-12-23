@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -673,8 +673,11 @@ def render_l1(ctx: IndexContext, zone_id: str | None = None) -> QueryResult:
 # ---------------------------------------------------------------------------
 
 
-def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
-    """Render L2 Subsystem Card per Section 5.4."""
+def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) -> QueryResult:
+    """Render L2 Subsystem Card per Section 5.4.
+
+    `namesakes` are symbol IDs sharing the subsystem's ID, noted at the end of the card.
+    """
     conn = ctx.conn
     config = ctx.config
     nodes = load_all_nodes(conn)
@@ -865,6 +868,9 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
 
     next_file = sub_files[0].path if sub_files else "<file>"
     suffix_lines = [blind_line, f"下一步  codekeel zoom {next_file} --level 3"]
+    if namesakes:
+        more = f" 等 {len(namesakes)} 个" if len(namesakes) > 3 else ""
+        suffix_lines.append(f"另有同名符号  {'；'.join(namesakes[:3])}{more}（用完整 ID 查看）")
 
     sections = [
         TruncatableSection(
@@ -952,6 +958,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
         ],
         "depth_facts": depth_facts.to_dict(),
         "files": [f.path for f in sub_files],
+        "namesakes": list(namesakes),
         "blind_spots": {
             "unresolved_count": unresolved_count,
             "parse_errors": parse_errors,
