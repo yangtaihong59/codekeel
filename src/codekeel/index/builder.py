@@ -27,6 +27,7 @@ from codekeel.extract.typescript import (
     extract_typescript_file,
 )
 from codekeel.index.schema import (
+    LOCK_TIMEOUT_S,
     SCHEMA_VERSION,
     EdgeRecord,
     FileRecord,
@@ -139,19 +140,20 @@ class IndexBuilder:
                 db_missing=True,
             )
 
-        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=LOCK_TIMEOUT_S)
         try:
-            conn.row_factory = sqlite3.Row
-            stored_files = {
-                row["path"]: row["sha"]
-                for row in conn.execute("SELECT path, sha FROM files").fetchall()
-            }
-            meta = {
-                row["key"]: row["value"]
-                for row in conn.execute("SELECT key, value FROM meta").fetchall()
-            }
+            return self._compare_with_index(conn, current_hashes, cfg)
         finally:
             conn.close()
+
+    def _compare_with_index(
+        self, conn: sqlite3.Connection, current_hashes: dict[str, str], cfg: CodeKeelConfig
+    ) -> StalenessReport:
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        # The file and its tables exist a moment before the first build commits anything into them.
+        db_missing = not {"files", "meta"} <= tables
+        stored_files = {} if db_missing else dict(conn.execute("SELECT path, sha FROM files").fetchall())
+        meta = {} if db_missing else dict(conn.execute("SELECT key, value FROM meta").fetchall())
 
         added = tuple(sorted(p for p in current_hashes if p not in stored_files))
         deleted = tuple(sorted(p for p in stored_files if p not in current_hashes))
@@ -171,14 +173,54 @@ class IndexBuilder:
             modified=modified,
             deleted=deleted,
             config_changed=config_changed,
-            db_missing=False,
+            db_missing=db_missing,
         )
 
     def build(self, *, force: bool = False) -> BuildResult:
-        """Incrementally extract changed Python/TS files, resolve cross-language graph, and commit."""
-        current_hashes = self._scan_files()
-        rel_paths = list(current_hashes)
-        cfg = self._load_config(rel_paths)
+        """Incrementally extract changed Python/TS files, resolve cross-language graph, and commit.
+
+        Builds of one index run one after another: the write lock is taken before the files are
+        scanned, so a build never overwrites the result of a later scan, and a build that had to
+        wait starts from what the previous one stored.
+        """
+        conn = open_index_db(self.db_path, create=True)
+        try:
+            version_before = conn.execute("PRAGMA data_version").fetchone()[0]
+            conn.execute("BEGIN IMMEDIATE")
+            rebuilt_meanwhile = conn.execute("PRAGMA data_version").fetchone()[0] != version_before
+            current_hashes = self._scan_files()
+            cfg = self._load_config(list(current_hashes))
+            if (
+                rebuilt_meanwhile
+                and not force
+                and not self._compare_with_index(conn, current_hashes, cfg).is_stale
+            ):
+                return self._stored_result(conn, len(current_hashes), cfg)
+            return self._rebuild(conn, current_hashes, cfg, force=force)
+        finally:
+            conn.close()
+
+    def _stored_result(self, conn: sqlite3.Connection, files_total: int, cfg: CodeKeelConfig) -> BuildResult:
+        def count(source: str) -> int:
+            return conn.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0]
+
+        return BuildResult(
+            files_total=files_total,
+            files_parsed=0,
+            files_cached=files_total,
+            files_deleted=0,
+            parse_errors=count("files WHERE parse_error IS NOT NULL"),
+            nodes_count=count("nodes"),
+            edges_count=count("edges"),
+            unresolved_count=count("unresolved"),
+            notes_count=count("notes"),
+            auto_partitioned=cfg.auto_partitioned,
+            db_path=self.db_path,
+        )
+
+    def _rebuild(
+        self, conn: sqlite3.Connection, current_hashes: dict[str, str], cfg: CodeKeelConfig, *, force: bool
+    ) -> BuildResult:
         py_parse_fn = self._extractor or partial(
             extract_python_file, http_clients=frozenset(cfg.http_clients)
         )
@@ -195,195 +237,191 @@ class IndexBuilder:
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
             sys.stderr.write(msg + "\n")
 
-        conn = open_index_db(self.db_path, create=True)
-        try:
-            cached_facts: dict[str, tuple[str, str]] = {}
-            facts_version = _facts_version(cfg)
-            version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
-            # Facts cached by an older extractor are stale even when the file SHA is unchanged.
-            force = force or version_row is None or version_row[0] != facts_version
-            if not force:
-                for row in conn.execute("SELECT path, sha, facts_json FROM file_facts").fetchall():
-                    cached_facts[row["path"]] = (row["sha"], row["facts_json"])
+        cached_facts: dict[str, tuple[str, str]] = {}
+        facts_version = _facts_version(cfg)
+        version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
+        # Facts cached by an older extractor are stale even when the file SHA is unchanged.
+        force = force or version_row is None or version_row[0] != facts_version
+        if not force:
+            for row in conn.execute("SELECT path, sha, facts_json FROM file_facts").fetchall():
+                cached_facts[row["path"]] = (row["sha"], row["facts_json"])
 
-            py_facts_by_path: dict[str, FileFacts] = {}
-            ts_facts_by_path: dict[str, TSFileFacts] = {}
-            updated_facts_json: dict[str, tuple[str, str]] = {}
-            files_parsed = 0
-            files_cached = 0
+        py_facts_by_path: dict[str, FileFacts] = {}
+        ts_facts_by_path: dict[str, TSFileFacts] = {}
+        updated_facts_json: dict[str, tuple[str, str]] = {}
+        files_parsed = 0
+        files_cached = 0
 
-            for rel_path, sha in current_hashes.items():
-                is_ts = is_typescript_path(rel_path)
-                cached = cached_facts.get(rel_path)
-                if not force and cached is not None and cached[0] == sha:
-                    raw_obj = json.loads(cached[1])
-                    if is_ts:
-                        payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
-                        ts_facts_by_path[rel_path] = TSFileFacts.from_dict(payload)
-                    else:
-                        payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
-                        py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
-                    files_cached += 1
+        for rel_path, sha in current_hashes.items():
+            is_ts = is_typescript_path(rel_path)
+            cached = cached_facts.get(rel_path)
+            if not force and cached is not None and cached[0] == sha:
+                raw_obj = json.loads(cached[1])
+                if is_ts:
+                    payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
+                    ts_facts_by_path[rel_path] = TSFileFacts.from_dict(payload)
                 else:
-                    if is_ts:
-                        tf = ts_parse_fn(self.repo_root / rel_path, rel_path, sha)
-                        ts_facts_by_path[rel_path] = tf
-                        updated_facts_json[rel_path] = (
-                            sha,
-                            json.dumps({"lang": "typescript", "facts": tf.to_dict()}, ensure_ascii=True),
-                        )
-                    else:
-                        pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
-                        py_facts_by_path[rel_path] = pf
-                        updated_facts_json[rel_path] = (
-                            sha,
-                            # `default=vars` writes the same bytes as dataclasses.asdict() without its deep copy,
-                            # which took about a second of a first build over 800 files.
-                            json.dumps({"lang": "python", "facts": pf}, ensure_ascii=True, default=vars),
-                        )
-                    files_parsed += 1
+                    payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
+                    py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
+                files_cached += 1
+            else:
+                if is_ts:
+                    tf = ts_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                    ts_facts_by_path[rel_path] = tf
+                    updated_facts_json[rel_path] = (
+                        sha,
+                        json.dumps({"lang": "typescript", "facts": tf.to_dict()}, ensure_ascii=True),
+                    )
+                else:
+                    pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                    py_facts_by_path[rel_path] = pf
+                    updated_facts_json[rel_path] = (
+                        sha,
+                        # `default=vars` writes the same bytes as dataclasses.asdict() without its deep copy,
+                        # which took about a second of a first build over 800 files.
+                        json.dumps({"lang": "python", "facts": pf}, ensure_ascii=True, default=vars),
+                    )
+                files_parsed += 1
 
-            deleted_paths = sorted(p for p in cached_facts if p not in current_hashes)
+        deleted_paths = sorted(p for p in cached_facts if p not in current_hashes)
 
-            # 1. Resolve Python (also emits L0 zones, L1 subsystems, L2 objects for the whole config)
-            py_resolved = resolve_python_repo(py_facts_by_path, cfg)
+        # 1. Resolve Python (also emits L0 zones, L1 subsystems, L2 objects for the whole config)
+        py_resolved = resolve_python_repo(py_facts_by_path, cfg)
 
-            # 2. Resolve TypeScript if present
-            merged_nodes_by_id: dict[str, NodeRecord] = {n.id: n for n in py_resolved.nodes}
-            merged_edges: list[EdgeRecord] = list(py_resolved.edges)
-            merged_unresolved: list[UnresolvedRecord] = list(py_resolved.unresolved)
-            merged_notes: list[NoteRecord] = list(py_resolved.notes)
-            merged_files: list[FileRecord] = list(py_resolved.files)
-            all_parsed_docs = dict(py_resolved.parsed_docs)
+        # 2. Resolve TypeScript if present
+        merged_nodes_by_id: dict[str, NodeRecord] = {n.id: n for n in py_resolved.nodes}
+        merged_edges: list[EdgeRecord] = list(py_resolved.edges)
+        merged_unresolved: list[UnresolvedRecord] = list(py_resolved.unresolved)
+        merged_notes: list[NoteRecord] = list(py_resolved.notes)
+        merged_files: list[FileRecord] = list(py_resolved.files)
+        all_parsed_docs = dict(py_resolved.parsed_docs)
 
-            ts_nodes_by_id: dict[str, NodeRecord] = {}
-            if ts_facts_by_path:
-                ts_resolved = resolve_typescript_repo(self.repo_root, ts_facts_by_path, cfg)
-                for n in ts_resolved.nodes:
-                    if n.id not in merged_nodes_by_id:
-                        merged_nodes_by_id[n.id] = n
-                    ts_nodes_by_id[n.id] = n
-                merged_edges.extend(ts_resolved.edges)
-                merged_unresolved.extend(ts_resolved.unresolved)
-                merged_notes.extend(ts_resolved.notes)
-                merged_files.extend(ts_resolved.files)
-                all_parsed_docs.update(ts_resolved.parsed_docs)
-
-            # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
-            py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
-            http_resolved = resolve_http_interfaces(
-                self.repo_root,
-                cfg,
-                {rel: py_facts_by_path[rel].http for rel in sorted(py_facts_by_path) if py_facts_by_path[rel].http},
-                py_nodes_by_id,
-                py_resolved.edges,
-                ts_facts_by_path,
-                ts_nodes_by_id,
-                all_parsed_docs,
-            )
-            for n in http_resolved.nodes:
+        ts_nodes_by_id: dict[str, NodeRecord] = {}
+        if ts_facts_by_path:
+            ts_resolved = resolve_typescript_repo(self.repo_root, ts_facts_by_path, cfg)
+            for n in ts_resolved.nodes:
                 if n.id not in merged_nodes_by_id:
                     merged_nodes_by_id[n.id] = n
-            merged_edges.extend(http_resolved.edges)
-            merged_unresolved.extend(http_resolved.unresolved)
-            merged_notes.extend(http_resolved.notes)
+                ts_nodes_by_id[n.id] = n
+            merged_edges.extend(ts_resolved.edges)
+            merged_unresolved.extend(ts_resolved.unresolved)
+            merged_notes.extend(ts_resolved.notes)
+            merged_files.extend(ts_resolved.files)
+            all_parsed_docs.update(ts_resolved.parsed_docs)
 
-            final_nodes = list(merged_nodes_by_id.values())
-            merged_files.sort(key=lambda f: f.path)
+        # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
+        py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
+        http_resolved = resolve_http_interfaces(
+            self.repo_root,
+            cfg,
+            {rel: py_facts_by_path[rel].http for rel in sorted(py_facts_by_path) if py_facts_by_path[rel].http},
+            py_nodes_by_id,
+            py_resolved.edges,
+            ts_facts_by_path,
+            ts_nodes_by_id,
+            all_parsed_docs,
+        )
+        for n in http_resolved.nodes:
+            if n.id not in merged_nodes_by_id:
+                merged_nodes_by_id[n.id] = n
+        merged_edges.extend(http_resolved.edges)
+        merged_unresolved.extend(http_resolved.unresolved)
+        merged_notes.extend(http_resolved.notes)
 
-            with conn:
-                if deleted_paths:
-                    conn.executemany(
-                        "DELETE FROM file_facts WHERE path = ?",
-                        [(p,) for p in deleted_paths],
+        final_nodes = list(merged_nodes_by_id.values())
+        merged_files.sort(key=lambda f: f.path)
+
+        with conn:
+            if deleted_paths:
+                conn.executemany(
+                    "DELETE FROM file_facts WHERE path = ?",
+                    [(p,) for p in deleted_paths],
+                )
+            if force:
+                conn.execute("DELETE FROM file_facts")
+            if updated_facts_json:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO file_facts(path, sha, facts_json) VALUES (?, ?, ?)",
+                    [(p, sha, payload) for p, (sha, payload) in updated_facts_json.items()],
+                )
+
+            conn.execute("DELETE FROM nodes")
+            conn.execute("DELETE FROM edges")
+            conn.execute("DELETE FROM unresolved")
+            conn.execute("DELETE FROM notes")
+            conn.execute("DELETE FROM files")
+
+            conn.executemany(
+                """
+                INSERT INTO nodes(
+                    id, parent, level, kind, lang, path,
+                    line_start, line_end, name, signature,
+                    is_public, is_planned, summary, summary_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        n.id,
+                        n.parent,
+                        n.level,
+                        n.kind,
+                        n.lang,
+                        n.path,
+                        n.line_start,
+                        n.line_end,
+                        _safe_utf8(n.name),
+                        _safe_utf8(n.signature),
+                        n.is_public,
+                        n.is_planned,
+                        _safe_utf8(n.summary),
+                        n.summary_source,
                     )
-                if force:
-                    conn.execute("DELETE FROM file_facts")
-                if updated_facts_json:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO file_facts(path, sha, facts_json) VALUES (?, ?, ?)",
-                        [(p, sha, payload) for p, (sha, payload) in updated_facts_json.items()],
-                    )
-
-                conn.execute("DELETE FROM nodes")
-                conn.execute("DELETE FROM edges")
-                conn.execute("DELETE FROM unresolved")
-                conn.execute("DELETE FROM notes")
-                conn.execute("DELETE FROM files")
-
-                conn.executemany(
-                    """
-                    INSERT INTO nodes(
-                        id, parent, level, kind, lang, path,
-                        line_start, line_end, name, signature,
-                        is_public, is_planned, summary, summary_source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            n.id,
-                            n.parent,
-                            n.level,
-                            n.kind,
-                            n.lang,
-                            n.path,
-                            n.line_start,
-                            n.line_end,
-                            _safe_utf8(n.name),
-                            _safe_utf8(n.signature),
-                            n.is_public,
-                            n.is_planned,
-                            _safe_utf8(n.summary),
-                            n.summary_source,
-                        )
-                        for n in final_nodes
-                    ],
-                )
-                conn.executemany(
-                    "INSERT INTO edges(src, dst, kind, confidence, path, line, via) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        (e.src, e.dst, e.kind, e.confidence, e.path, e.line, _safe_utf8(e.via))
-                        for e in merged_edges
-                    ],
-                )
-                conn.executemany(
-                    "INSERT INTO unresolved(src, called_name, path, line, reason, candidates) VALUES (?, ?, ?, ?, ?, ?)",
-                    [
-                        (u.src, _safe_utf8(u.called_name), u.path, u.line, u.reason, _safe_utf8(u.candidates))
-                        for u in merged_unresolved
-                    ],
-                )
-                conn.executemany(
-                    "INSERT INTO notes(node_id, tag, text, line) VALUES (?, ?, ?, ?)",
-                    [(nt.node_id, nt.tag, _safe_utf8(nt.text), nt.line) for nt in merged_notes],
-                )
-                conn.executemany(
-                    "INSERT INTO files(path, sha, parse_error) VALUES (?, ?, ?)",
-                    [(f.path, f.sha, _safe_utf8(f.parse_error)) for f in merged_files],
-                )
-                conn.executemany(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    [
-                        ("schema_version", SCHEMA_VERSION),
-                        ("facts_version", facts_version),
-                        ("config_sha", cfg.config_sha),
-                        ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
-                    ],
-                )
-
-            parse_errors = sum(1 for f in merged_files if f.parse_error is not None)
-            return BuildResult(
-                files_total=len(current_hashes),
-                files_parsed=files_parsed,
-                files_cached=files_cached,
-                files_deleted=len(deleted_paths),
-                parse_errors=parse_errors,
-                nodes_count=len(final_nodes),
-                edges_count=len(merged_edges),
-                unresolved_count=len(merged_unresolved),
-                notes_count=len(merged_notes),
-                auto_partitioned=cfg.auto_partitioned,
-                db_path=self.db_path,
+                    for n in final_nodes
+                ],
             )
-        finally:
-            conn.close()
+            conn.executemany(
+                "INSERT INTO edges(src, dst, kind, confidence, path, line, via) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (e.src, e.dst, e.kind, e.confidence, e.path, e.line, _safe_utf8(e.via))
+                    for e in merged_edges
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO unresolved(src, called_name, path, line, reason, candidates) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (u.src, _safe_utf8(u.called_name), u.path, u.line, u.reason, _safe_utf8(u.candidates))
+                    for u in merged_unresolved
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO notes(node_id, tag, text, line) VALUES (?, ?, ?, ?)",
+                [(nt.node_id, nt.tag, _safe_utf8(nt.text), nt.line) for nt in merged_notes],
+            )
+            conn.executemany(
+                "INSERT INTO files(path, sha, parse_error) VALUES (?, ?, ?)",
+                [(f.path, f.sha, _safe_utf8(f.parse_error)) for f in merged_files],
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                [
+                    ("schema_version", SCHEMA_VERSION),
+                    ("facts_version", facts_version),
+                    ("config_sha", cfg.config_sha),
+                    ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
+                ],
+            )
+
+        parse_errors = sum(1 for f in merged_files if f.parse_error is not None)
+        return BuildResult(
+            files_total=len(current_hashes),
+            files_parsed=files_parsed,
+            files_cached=files_cached,
+            files_deleted=len(deleted_paths),
+            parse_errors=parse_errors,
+            nodes_count=len(final_nodes),
+            edges_count=len(merged_edges),
+            unresolved_count=len(merged_unresolved),
+            notes_count=len(merged_notes),
+            auto_partitioned=cfg.auto_partitioned,
+            db_path=self.db_path,
+        )
