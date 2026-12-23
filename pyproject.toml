@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "codekeel"
 version = "0.1.0"
 description = "CodeKeel (龙骨): multi-level code map and architecture index"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6.0",
@@ -24,6 +25,8 @@ ts = [
 ]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.5",
+    "ruff>=0.6",
 ]
 
 [tool.setuptools]
