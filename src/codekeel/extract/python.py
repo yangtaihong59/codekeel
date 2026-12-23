@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from codekeel.extract.http import HttpFacts, extract_http_facts
+
 _UNWRAPPABLE_TYPE_WRAPPERS: frozenset[str] = frozenset(
     {"Optional", "Annotated", "Final", "ClassVar", "Required", "NotRequired"}
 )
@@ -77,7 +79,7 @@ _WRITE_SQL_RE = re.compile(
 )
 _READ_SQL_RE = re.compile(r"\bSELECT\b.+\bFROM\b", re.IGNORECASE | re.DOTALL)
 # Bump whenever FileFacts content changes so cached per-file facts are re-extracted.
-FACTS_VERSION = "6"
+FACTS_VERSION = "7"
 
 
 @dataclass(frozen=True)
@@ -217,6 +219,7 @@ class FileFacts:
     object_hints: tuple[ObjectHintFact, ...] = ()
     registered_aliases: tuple[RegisteredAliasFact, ...] = ()
     name_refs: tuple[NameRefFact, ...] = ()
+    http: HttpFacts | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -284,6 +287,7 @@ class FileFacts:
                 RegisteredAliasFact(**ra) for ra in data.get("registered_aliases", ())
             ),
             name_refs=tuple(NameRefFact(**nr) for nr in data.get("name_refs", ())),
+            http=HttpFacts.from_dict(data["http"]) if data.get("http") else None,
         )
 
 
@@ -1917,7 +1921,9 @@ def _merge_duplicate_symbols(symbols: list[SymbolFact]) -> tuple[SymbolFact, ...
     return tuple(merged.values())
 
 
-def extract_python_source(source: str, rel_path: str, sha: str) -> FileFacts:
+def extract_python_source(
+    source: str, rel_path: str, sha: str, http_clients: frozenset[str] = frozenset()
+) -> FileFacts:
     """Parse Python source string with stdlib ast and return FileFacts.
 
     Records SyntaxError in parse_error rather than raising.
@@ -1958,10 +1964,13 @@ def extract_python_source(source: str, rel_path: str, sha: str) -> FileFacts:
         object_hints=tuple(extractor.object_hints),
         registered_aliases=tuple(extractor.registered_aliases),
         name_refs=tuple(extractor.name_refs),
+        http=extract_http_facts(tree, http_clients),
     )
 
 
-def extract_python_file(abs_path: Path, rel_path: str, sha: str) -> FileFacts:
+def extract_python_file(
+    abs_path: Path, rel_path: str, sha: str, http_clients: frozenset[str] = frozenset()
+) -> FileFacts:
     """Read and extract AST facts from a Python file without executing or importing it."""
     is_init = rel_path == "__init__.py" or rel_path.endswith("/__init__.py")
     try:
@@ -1974,4 +1983,4 @@ def extract_python_file(abs_path: Path, rel_path: str, sha: str) -> FileFacts:
             is_init=is_init,
             line_count=0,
         )
-    return extract_python_source(source, rel_path, sha)
+    return extract_python_source(source, rel_path, sha, http_clients)

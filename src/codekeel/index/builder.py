@@ -9,6 +9,7 @@ import sys
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from codekeel.config import (
@@ -39,6 +40,14 @@ from codekeel.resolve.python import resolve_python_repo
 from codekeel.resolve.typescript import resolve_typescript_repo
 
 COMBINED_FACTS_VERSION = f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}"
+
+
+def _facts_version(cfg: CodeKeelConfig) -> str:
+    # Configured HTTP clients decide which calls the Python extractor records, so facts cached
+    # under a different client list are as stale as facts from an older extractor.
+    if not cfg.http_clients:
+        return COMBINED_FACTS_VERSION
+    return f"{COMBINED_FACTS_VERSION}:http={','.join(sorted(set(cfg.http_clients)))}"
 
 
 @dataclass(frozen=True)
@@ -146,8 +155,14 @@ class IndexBuilder:
 
         added = tuple(sorted(p for p in current_hashes if p not in stored_files))
         deleted = tuple(sorted(p for p in stored_files if p not in current_hashes))
+        # An index written by another extractor version answers with that version's rules for every file.
+        outdated = meta.get("facts_version") != _facts_version(cfg)
         modified = tuple(
-            sorted(p for p, sha in current_hashes.items() if p in stored_files and stored_files[p] != sha)
+            sorted(
+                p
+                for p, sha in current_hashes.items()
+                if p in stored_files and (outdated or stored_files[p] != sha)
+            )
         )
         config_changed = meta.get("config_sha", "") != cfg.config_sha
 
@@ -164,7 +179,9 @@ class IndexBuilder:
         current_hashes = self._scan_files()
         rel_paths = list(current_hashes)
         cfg = self._load_config(rel_paths)
-        py_parse_fn = self._extractor if self._extractor is not None else extract_python_file
+        py_parse_fn = self._extractor or partial(
+            extract_python_file, http_clients=frozenset(cfg.http_clients)
+        )
         ts_parse_fn = self._ts_extractor if self._ts_extractor is not None else extract_typescript_file
 
         has_ts_files = any(is_typescript_path(p) for p in current_hashes)
@@ -181,9 +198,10 @@ class IndexBuilder:
         conn = open_index_db(self.db_path, create=True)
         try:
             cached_facts: dict[str, tuple[str, str]] = {}
+            facts_version = _facts_version(cfg)
             version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
             # Facts cached by an older extractor are stale even when the file SHA is unchanged.
-            force = force or version_row is None or version_row[0] != COMBINED_FACTS_VERSION
+            force = force or version_row is None or version_row[0] != facts_version
             if not force:
                 for row in conn.execute("SELECT path, sha, facts_json FROM file_facts").fetchall():
                     cached_facts[row["path"]] = (row["sha"], row["facts_json"])
@@ -219,7 +237,9 @@ class IndexBuilder:
                         py_facts_by_path[rel_path] = pf
                         updated_facts_json[rel_path] = (
                             sha,
-                            json.dumps({"lang": "python", "facts": pf.to_dict()}, ensure_ascii=True),
+                            # `default=vars` writes the same bytes as dataclasses.asdict() without its deep copy,
+                            # which took about a second of a first build over 800 files.
+                            json.dumps({"lang": "python", "facts": pf}, ensure_ascii=True, default=vars),
                         )
                     files_parsed += 1
 
@@ -254,7 +274,7 @@ class IndexBuilder:
             http_resolved = resolve_http_interfaces(
                 self.repo_root,
                 cfg,
-                sorted(py_facts_by_path),
+                {rel: py_facts_by_path[rel].http for rel in sorted(py_facts_by_path) if py_facts_by_path[rel].http},
                 py_nodes_by_id,
                 py_resolved.edges,
                 ts_facts_by_path,
@@ -345,7 +365,7 @@ class IndexBuilder:
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     [
                         ("schema_version", SCHEMA_VERSION),
-                        ("facts_version", COMBINED_FACTS_VERSION),
+                        ("facts_version", facts_version),
                         ("config_sha", cfg.config_sha),
                         ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
                     ],
