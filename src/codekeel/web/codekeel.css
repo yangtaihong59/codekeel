@@ -13,6 +13,8 @@
   --ck-warn: #d8a24a;
   --ck-err: #d96b6b;
   --ck-edge-certain: #9a9aa4;
+  --ck-edge-out: #d4a359;
+  --ck-edge-in: #6fb3a0;
   --ck-edge-inferred: #d4a359;
   --ck-edge-declared: #7db49a;
   --ck-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
@@ -55,6 +57,9 @@
   --ck-accent: #9a6920;
   --ck-accent-soft: rgba(154, 105, 32, 0.12);
   --ck-edge-certain: #5c5c64;
+  --ck-edge-out: #a8690f;
+  --ck-edge-in: #1f7a66;
+  --ck-err: #c23b3b;
 }
 
 /* Header & Toolbar */
@@ -148,8 +153,17 @@
   cursor: pointer;
 }
 
+.ck-status-pill + .ck-status-pill { margin-left: 0; }
+.ck-advice-rule { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 0 0 8px; font-size: 12px; }
+.ck-advice-rule dt { color: var(--ck-muted); }
+.ck-advice-rule dd { margin: 0; }
+.ck-advice-cases { margin: 0; padding: 0; list-style: none; }
+.ck-advice-cases li { padding: 6px 0; border-top: 1px solid var(--ck-border); }
+.ck-advice-facts { color: var(--ck-muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ck-status-pill.is-ok { color: var(--ck-ok); }
 .ck-status-pill.is-err { color: var(--ck-err); border-color: var(--ck-err); }
+
+.ck-root [hidden] { display: none !important; }
 
 /* Split Body */
 .ck-body {
@@ -319,18 +333,20 @@
   color: var(--ck-warn);
 }
 
-/* Native SVG Layered Connection Map */
+/* 连接图：平时安静，只有异常连接和选中节点的上下游用颜色 */
 .ck-graph-wrap {
   flex: 1 1 auto;
+  min-height: 0;
   position: relative;
   overflow: hidden;
   background: var(--ck-bg);
   cursor: grab;
 }
 
-.ck-graph-wrap.is-panning {
-  cursor: grabbing;
-}
+.ck-graph-wrap.is-panning { cursor: grabbing; }
+.ck-root[data-view="matrix"] .ck-graph-wrap { cursor: default; }
+.ck-root[data-view="matrix"] :is(.ck-zoom-in, .ck-zoom-out, .ck-zoom-reset, .ck-check:has(.ck-show-all)) { display: none; }
+.ck-root:not([data-view="tree"]) .ck-body { grid-template-columns: minmax(0, 2.1fr) minmax(300px, 0.9fr); }
 
 .ck-svg {
   width: 100%;
@@ -339,83 +355,86 @@
   user-select: none;
 }
 
-.ck-node-box {
-  fill: var(--ck-surface);
-  stroke: var(--ck-border);
-  stroke-width: 1.5;
-  rx: 7;
-  cursor: pointer;
-}
+.ck-band-box { fill: var(--ck-surface); opacity: 0.55; rx: 10; }
+.ck-band.is-outer .ck-band-box { fill: none; stroke: var(--ck-border); stroke-dasharray: 4 5; opacity: 1; }
+.ck-band-title { fill: var(--ck-text); font-size: 13px; font-weight: 600; dominant-baseline: central; }
+.ck-band-sub { fill: var(--ck-muted); font-size: 11px; dominant-baseline: central; }
 
-.ck-node-group:hover .ck-node-box {
-  stroke: var(--ck-accent);
-}
+.ck-node { cursor: pointer; transition: opacity 0.12s ease; }
+.ck-node-box { fill: var(--ck-elev); stroke: var(--ck-border); stroke-width: 1.2; }
+.ck-node:hover .ck-node-box { stroke: var(--ck-text); }
+.ck-node.is-selected .ck-node-box { stroke: var(--ck-text); stroke-width: 2; }
+.ck-node.is-planned .ck-node-box { stroke-dasharray: 6 4; }
+.ck-node.is-external .ck-node-box { fill: var(--ck-bg); }
+.ck-node-title { fill: var(--ck-text); font-family: var(--ck-font-mono); font-size: 12.5px; font-weight: 600; }
+.ck-node-note { fill: var(--ck-muted); font-size: 11px; }
+.ck-node-issue circle { fill: var(--ck-err); }
+.ck-node-issue text { fill: #fff; font-size: 11px; font-weight: 600; text-anchor: middle; dominant-baseline: central; }
+.ck-svg.has-focus .ck-node:not(.is-near) { opacity: 0.32; }
 
-.ck-node-group.is-selected .ck-node-box {
-  stroke: var(--ck-accent);
-  stroke-width: 2.2;
-}
+.ck-edge { cursor: pointer; --ck-line: var(--ck-edge-certain); }
+.ck-edge-hit { fill: none; stroke: transparent; stroke-width: 12; }
+.ck-edge-line { fill: none; stroke: var(--ck-line); opacity: 0.5; marker-end: url(#ck-arrow-main); }
+.ck-edge.is-soft .ck-edge-line { stroke-dasharray: 5 4; }
+.ck-edge.is-implied { display: none; }
+.ck-edge:is(.is-cycle, .is-upward) { --ck-line: var(--ck-err); }
+.ck-edge:is(.is-cycle, .is-upward) .ck-edge-line { opacity: 1; marker-end: url(#ck-arrow-warn); }
+.ck-svg.is-all .ck-edge.is-implied, .ck-edge.is-implied:is(.is-out, .is-in) { display: inline; }
+.ck-svg.has-focus .ck-edge:not(.is-out):not(.is-in) .ck-edge-line { opacity: 0.1; }
+.ck-svg .ck-edge.is-out { --ck-line: var(--ck-edge-out); }
+.ck-svg .ck-edge.is-in { --ck-line: var(--ck-edge-in); }
+.ck-svg .ck-edge.is-out .ck-edge-line { opacity: 1; marker-end: url(#ck-arrow-out); }
+.ck-svg .ck-edge.is-in .ck-edge-line { opacity: 1; marker-end: url(#ck-arrow-in); }
+.ck-svg .ck-edge:is(:hover, .is-picked) .ck-edge-line { opacity: 1; stroke-width: 3; }
 
-.ck-node-group.is-planned .ck-node-box {
-  stroke-dasharray: 6 4;
-  stroke: var(--ck-accent);
-}
+.ck-arrow-main path { fill: var(--ck-edge-certain); }
+.ck-arrow-warn path { fill: var(--ck-err); }
+.ck-arrow-out path { fill: var(--ck-edge-out); }
+.ck-arrow-in path { fill: var(--ck-edge-in); }
 
-.ck-node-group.is-external .ck-node-box {
-  opacity: 0.72;
-  stroke-dasharray: 3 3;
-}
+.ck-edge-count { display: none; }
+.ck-edge:is(.is-out, .is-picked, :hover) .at-dst, .ck-edge.is-in .at-src { display: inline; }
+.ck-edge.is-in:not(.is-picked):not(:hover) .at-dst { display: none; }
+.ck-edge-count rect { fill: var(--ck-bg); stroke: var(--ck-line); stroke-width: 1; }
+.ck-edge-count text { fill: var(--ck-text); font-family: var(--ck-font-mono); font-size: 11px; text-anchor: middle; dominant-baseline: central; }
 
-.ck-node-title {
-  fill: var(--ck-text);
-  font-family: var(--ck-font-mono);
+.ck-graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--ck-border);
+  background: var(--ck-surface);
+  color: var(--ck-muted);
   font-size: 12px;
-  font-weight: 600;
-  pointer-events: none;
+  flex-shrink: 0;
 }
+.ck-graph-legend .is-odd { color: var(--ck-err); }
+.ck-key { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--ck-edge-certain); vertical-align: middle; margin-right: 6px; }
+.ck-key:is(.is-cycle, .is-upward) { border-color: var(--ck-err); }
+.ck-key.is-out { border-color: var(--ck-edge-out); }
+.ck-key.is-in { border-color: var(--ck-edge-in); }
 
-.ck-node-meta {
-  fill: var(--ck-muted);
-  font-family: var(--ck-font-sans);
-  font-size: 10.5px;
-  pointer-events: none;
-}
+.ck-check { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; color: var(--ck-muted); cursor: pointer; }
+.ck-check input { accent-color: var(--ck-accent); margin: 0; }
+.ck-seg-small { margin-left: 6px; }
+.ck-seg-small .ck-btn { padding: 1px 8px; }
 
-.ck-edge-path {
-  fill: none;
-  stroke: var(--ck-edge-certain);
-  opacity: 0.72;
-  cursor: pointer;
-  transition: opacity 0.12s ease, stroke 0.12s ease;
-}
-
-.ck-edge-group:hover .ck-edge-path,
-.ck-edge-group.is-selected .ck-edge-path {
-  opacity: 1;
-  stroke: var(--ck-accent);
-}
-
-.ck-edge-pill {
-  fill: var(--ck-elev);
-  stroke: var(--ck-border);
-  stroke-width: 1;
-  rx: 9;
-  cursor: pointer;
-}
-
-.ck-edge-group:hover .ck-edge-pill,
-.ck-edge-group.is-selected .ck-edge-pill {
-  stroke: var(--ck-accent);
-}
-
-.ck-edge-label {
-  fill: var(--ck-text);
-  font-family: var(--ck-font-mono);
-  font-size: 10.5px;
-  text-anchor: middle;
-  dominant-baseline: central;
-  pointer-events: none;
-}
+/* 依赖矩阵 */
+.ck-dsm-scroll { width: 100%; height: 100%; overflow: auto; padding: 16px; }
+.ck-dsm { border-collapse: separate; border-spacing: 2px; font-size: 12px; }
+.ck-dsm th { color: var(--ck-muted); font-weight: 400; background: var(--ck-bg); }
+.ck-dsm thead th { position: sticky; top: -16px; min-width: 32px; height: 26px; z-index: 1; }
+.ck-dsm tbody th { text-align: left; white-space: nowrap; padding-right: 12px; }
+.ck-dsm .ck-link-btn { color: var(--ck-text); }
+.ck-dsm-no { display: inline-block; width: 26px; color: var(--ck-muted); text-align: right; margin-right: 8px; }
+.ck-dsm td { width: 32px; height: 28px; padding: 0; background: var(--ck-surface); border-radius: 3px; text-align: center; }
+.ck-dsm td.is-self { background: var(--ck-border); }
+.ck-dsm td.is-used { background: color-mix(in srgb, var(--ck-edge-certain) calc(var(--heat) * 100%), var(--ck-surface)); }
+.ck-dsm td.is-odd { background: var(--ck-err); }
+.ck-dsm td button { all: unset; display: block; width: 100%; line-height: 28px; cursor: pointer; color: var(--ck-text); font-family: var(--ck-font-mono); font-size: 11px; }
+.ck-dsm td.is-odd button { color: #fff; }
+.ck-dsm td button:is(:hover, :focus-visible) { outline: 2px solid var(--ck-text); border-radius: 3px; }
 
 /* Edge Drill-Down Popover */
 .ck-drilldown-panel {

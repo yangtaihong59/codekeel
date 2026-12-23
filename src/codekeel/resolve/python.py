@@ -13,7 +13,14 @@ from codekeel.extract.notes import (
     diagnose_callable_notes,
     parse_docstring,
 )
-from codekeel.extract.python import CallFact, FileFacts, ImportFact, SymbolFact
+from codekeel.extract.python import (
+    CallFact,
+    FileFacts,
+    ImportFact,
+    RegisteredAliasFact,
+    RegistrationFact,
+    SymbolFact,
+)
 from codekeel.index.schema import (
     EdgeRecord,
     FileRecord,
@@ -223,6 +230,25 @@ class _Binding:
     is_type_only: bool = False
 
 
+@dataclass
+class _LocalScope:
+    """What names mean inside one function (or module) body, shared by every call made there."""
+
+    rel_path: str
+    qualname: str | None
+    local_bindings: dict[str, _Binding] = field(default_factory=dict)
+    local_dotted: dict[str, _Binding] = field(default_factory=dict)
+    var_class: dict[str, str | None] = field(default_factory=dict)  # None: conflicting or unknown types
+    callable_vars: set[str] = field(default_factory=set)
+    external_vars: set[str] = field(default_factory=set)
+    enclosing_class_id: str | None = None  # whose bases `super()` searches
+    instance_class: dict[str, str] = field(default_factory=dict)  # `self`/`cls` -> class it stands for
+
+    @property
+    def src_id(self) -> str:
+        return self.rel_path if self.qualname is None else f"{self.rel_path}::{self.qualname}"
+
+
 def _join_via(chain: list[str] | tuple[str, ...]) -> str:
     return " -> ".join(chain)
 
@@ -238,6 +264,8 @@ class _PythonRepoResolver:
         self.file_subsystem: dict[str, str] = {}
         # File path -> top-level symbol name -> node_id
         self.file_defs: dict[str, dict[str, str]] = {}
+        # File path -> top-level definitions whose name a later import binds again
+        self.reimported_defs: dict[str, dict[str, str]] = {}
         # File path -> qualname -> SymbolFact
         self.symbol_facts: dict[str, dict[str, SymbolFact]] = {}
         # node_id -> SymbolFact
@@ -250,6 +278,7 @@ class _PythonRepoResolver:
         self.class_bases: dict[str, list[str]] = {}
         # class_id -> whether an unknown/external non-benign base precedes a repo base
         self.class_has_unknown_base_prefix: dict[str, dict[str, bool]] = {}
+        self.classes_with_unknown_base: set[str] = set()
         # class_id -> resolved MRO (class_id followed by ancestor repo class_ids)
         self.class_mro: dict[str, list[str]] = {}
         # func_id -> resolved return class_id
@@ -289,6 +318,7 @@ class _PythonRepoResolver:
         self._build_module_map()
         self._build_object_lookup()
         self._build_nodes_and_symbol_tables()
+        self._find_reimported_definitions()
         self._resolve_imports_and_reexports()
         self._resolve_inheritance_and_mro()
         self._resolve_type_refs()
@@ -362,7 +392,23 @@ class _PythonRepoResolver:
                 self.alias_to_object[alias] = obj_name
 
     def _build_nodes_and_symbol_tables(self) -> None:
-        # 1. Assign every file to a subsystem
+        need_unassigned = self._assign_files_to_subsystems()
+        self._add_zone_and_subsystem_nodes(need_unassigned)
+        self._add_object_nodes()
+        for rel_path, facts in self.facts_by_path.items():
+            self._add_file_node(rel_path, facts)
+            for sym in facts.symbols:
+                self._add_symbol_node(rel_path, sym)
+
+        for node_ids in (*self.all_methods_by_name.values(), *self.all_top_callables_by_name.values()):
+            node_ids.sort()
+
+    def _add_node(self, node: NodeRecord) -> None:
+        self.nodes.append(node)
+        self.valid_node_ids.add(node.id)
+
+    def _assign_files_to_subsystems(self) -> bool:
+        """Fill `file_subsystem`; True if some file or object has no configured subsystem."""
         need_unassigned = False
         for rel_path in self.facts_by_path:
             sub_id = self.config.path_to_subsystem(rel_path)
@@ -374,8 +420,9 @@ class _PythonRepoResolver:
         for obj in self.config.objects.values():
             if obj.owner not in self.config.subsystems:
                 need_unassigned = True
+        return need_unassigned
 
-        # 2. Create L0 zones and L1 subsystems
+    def _add_zone_and_subsystem_nodes(self, need_unassigned: bool) -> None:
         zones_seen: set[str] = set()
         for sub in self.config.subsystems.values():
             zones_seen.add(sub.zone)
@@ -384,7 +431,7 @@ class _PythonRepoResolver:
 
         for zone in sorted(zones_seen):
             zid = f"zone:{zone}"
-            self.nodes.append(
+            self._add_node(
                 NodeRecord(
                     id=zid,
                     parent=None,
@@ -402,12 +449,11 @@ class _PythonRepoResolver:
                     summary_source="none",
                 )
             )
-            self.valid_node_ids.add(zid)
 
         for sub_id in sorted(self.config.subsystems):
             sub = self.config.subsystems[sub_id]
             summary_source = "yaml" if (sub.claim and not self.config.auto_partitioned) else "none"
-            self.nodes.append(
+            self._add_node(
                 NodeRecord(
                     id=sub.id,
                     parent=f"zone:{sub.zone}",
@@ -418,18 +464,17 @@ class _PythonRepoResolver:
                     line_start=0,
                     line_end=0,
                     name=sub.id,
-                    signature=f"{sub.role}:L{sub.layer}",
+                    signature=sub.position_label,
                     is_public=1,
                     is_planned=1 if sub.planned else 0,
                     summary=sub.claim,
                     summary_source=summary_source,
                 )
             )
-            self.valid_node_ids.add(sub.id)
 
             for psym in sub.planned_symbols:
                 psym_id = f"{sub.id}::{psym}"
-                self.nodes.append(
+                self._add_node(
                     NodeRecord(
                         id=psym_id,
                         parent=sub.id,
@@ -447,10 +492,9 @@ class _PythonRepoResolver:
                         summary_source="none",
                     )
                 )
-                self.valid_node_ids.add(psym_id)
 
         if need_unassigned:
-            self.nodes.append(
+            self._add_node(
                 NodeRecord(
                     id="unassigned",
                     parent="zone:unassigned",
@@ -468,14 +512,13 @@ class _PythonRepoResolver:
                     summary_source="none",
                 )
             )
-            self.valid_node_ids.add("unassigned")
 
-        # 3. Create object nodes (level 2 under owner subsystem)
+    def _add_object_nodes(self) -> None:
         for obj_name in sorted(self.config.objects):
             obj = self.config.objects[obj_name]
             owner = obj.owner if obj.owner in self.config.subsystems else "unassigned"
             oid = f"object:{obj_name}"
-            self.nodes.append(
+            self._add_node(
                 NodeRecord(
                     id=oid,
                     parent=owner,
@@ -493,94 +536,101 @@ class _PythonRepoResolver:
                     summary_source="none",
                 )
             )
-            self.valid_node_ids.add(oid)
 
-        # 4. Create file nodes (L2) and symbol nodes (L3 top-level, L4 members/nested)
-        for rel_path, facts in self.facts_by_path.items():
-            self.files.append(FileRecord(path=rel_path, sha=facts.sha, parse_error=facts.parse_error))
-            sub_id = self.file_subsystem[rel_path]
-            file_doc = parse_docstring(rel_path, facts.module_doc, facts.module_doc_line)
-            self.parsed_docs[rel_path] = file_doc
-            self.notes.extend(file_doc.notes)
+    def _add_file_node(self, rel_path: str, facts: FileFacts) -> None:
+        self.files.append(FileRecord(path=rel_path, sha=facts.sha, parse_error=facts.parse_error))
+        sub_id = self.file_subsystem[rel_path]
+        file_doc = parse_docstring(rel_path, facts.module_doc, facts.module_doc_line)
+        self.parsed_docs[rel_path] = file_doc
+        self.notes.extend(file_doc.notes)
 
-            self.nodes.append(
-                NodeRecord(
-                    id=rel_path,
-                    parent=sub_id,
-                    level=2,
-                    kind="file",
-                    lang="python",
-                    path=rel_path,
-                    line_start=1 if facts.line_count > 0 else 0,
-                    line_end=facts.line_count,
-                    name=Path(rel_path).name,
-                    signature="",
-                    is_public=1,
-                    is_planned=0,
-                    summary=file_doc.summary,
-                    summary_source=file_doc.summary_source,
-                )
+        self._add_node(
+            NodeRecord(
+                id=rel_path,
+                parent=sub_id,
+                level=2,
+                kind="file",
+                lang="python",
+                path=rel_path,
+                line_start=1 if facts.line_count > 0 else 0,
+                line_end=facts.line_count,
+                name=Path(rel_path).name,
+                signature="",
+                is_public=1,
+                is_planned=0,
+                summary=file_doc.summary,
+                summary_source=file_doc.summary_source,
             )
-            self.valid_node_ids.add(rel_path)
+        )
 
-            defs: dict[str, str] = {}
-            sym_map: dict[str, SymbolFact] = {}
-            self.file_defs[rel_path] = defs
-            self.symbol_facts[rel_path] = sym_map
+        self.file_defs[rel_path] = {}
+        self.symbol_facts[rel_path] = {}
 
-            for sym in facts.symbols:
-                node_id = f"{rel_path}::{sym.qualname}"
-                parent_id = (
-                    rel_path
-                    if sym.parent_qualname is None
-                    else f"{rel_path}::{sym.parent_qualname}"
-                )
-                level = 3 if sym.parent_qualname is None else 4
-                parsed = parse_docstring(node_id, sym.doc_raw, sym.doc_line)
-                self.parsed_docs[node_id] = parsed
-                self.notes.extend(parsed.notes)
+    def _add_symbol_node(self, rel_path: str, sym: SymbolFact) -> None:
+        node_id = f"{rel_path}::{sym.qualname}"
+        parent_id = (
+            rel_path
+            if sym.parent_qualname is None
+            else f"{rel_path}::{sym.parent_qualname}"
+        )
+        level = 3 if sym.parent_qualname is None else 4
+        parsed = parse_docstring(node_id, sym.doc_raw, sym.doc_line)
+        self.parsed_docs[node_id] = parsed
+        self.notes.extend(parsed.notes)
 
-                self.nodes.append(
-                    NodeRecord(
-                        id=node_id,
-                        parent=parent_id,
-                        level=level,
-                        kind=sym.kind,
-                        lang="python",
-                        path=rel_path,
-                        line_start=sym.line_start,
-                        line_end=sym.line_end,
-                        name=sym.name,
-                        signature=sym.signature,
-                        is_public=sym.is_public,
-                        is_planned=0,
-                        summary=parsed.summary,
-                        summary_source=parsed.summary_source,
-                    )
-                )
-                self.valid_node_ids.add(node_id)
-                sym_map[sym.qualname] = sym
-                self.node_symbol[node_id] = sym
-                self.node_file[node_id] = rel_path
+        self._add_node(
+            NodeRecord(
+                id=node_id,
+                parent=parent_id,
+                level=level,
+                kind=sym.kind,
+                lang="python",
+                path=rel_path,
+                line_start=sym.line_start,
+                line_end=sym.line_end,
+                name=sym.name,
+                signature=sym.signature,
+                is_public=sym.is_public,
+                is_planned=0,
+                summary=parsed.summary,
+                summary_source=parsed.summary_source,
+            )
+        )
+        self.symbol_facts[rel_path][sym.qualname] = sym
+        self.node_symbol[node_id] = sym
+        self.node_file[node_id] = rel_path
 
-                if sym.parent_qualname is None:
-                    defs[sym.name] = node_id
-                    if sym.kind in ("function", "class"):
-                        self.all_top_callables_by_name.setdefault(sym.name, []).append(node_id)
+        if sym.parent_qualname is None:
+            self.file_defs[rel_path][sym.name] = node_id
+            if sym.kind in ("function", "class"):
+                self.all_top_callables_by_name.setdefault(sym.name, []).append(node_id)
 
-                if sym.kind == "class":
-                    self.class_methods.setdefault(node_id, {})
-                    self.class_callable_attrs[node_id] = set(sym.callable_attrs)
-                    self.repo_callable_attrs.update(sym.callable_attrs)
-                elif sym.kind == "method" and sym.parent_qualname is not None:
-                    cls_id = f"{rel_path}::{sym.parent_qualname}"
-                    self.class_methods.setdefault(cls_id, {})[sym.name] = node_id
-                    self.all_methods_by_name.setdefault(sym.name, []).append(node_id)
+        if sym.kind == "class":
+            self.class_methods.setdefault(node_id, {})
+            self.class_callable_attrs[node_id] = set(sym.callable_attrs)
+            self.repo_callable_attrs.update(sym.callable_attrs)
+        elif sym.kind == "method" and sym.parent_qualname is not None:
+            cls_id = f"{rel_path}::{sym.parent_qualname}"
+            self.class_methods.setdefault(cls_id, {})[sym.name] = node_id
+            self.all_methods_by_name.setdefault(sym.name, []).append(node_id)
 
-        for name in self.all_methods_by_name:
-            self.all_methods_by_name[name].sort()
-        for name in self.all_top_callables_by_name:
-            self.all_top_callables_by_name[name].sort()
+    def _find_reimported_definitions(self) -> None:
+        """`def f` followed by `from m import f`: the later line wins, unless its import is conditional.
+
+        Calls in the file therefore list both. Other files see the import when it leads into the
+        repository, and the definition otherwise (`try: from _speedups import f`).
+        """
+        for rel_path, facts in self.facts_by_path.items():
+            defs = self.file_defs[rel_path]
+            reimported = self.reimported_defs[rel_path] = {}
+            for imp in facts.imports:
+                name = imp.asname or imp.name
+                if imp.is_local or imp.is_type_only or not imp.is_from or name not in defs:
+                    continue
+                if imp.line > self.symbol_facts[rel_path][name].line_start:
+                    reimported[name] = defs[name]
+                    if self._resolve_module_path(rel_path, imp.module, imp.level) is not None:
+                        del defs[name]
 
     def _resolve_module_path(self, importer_path: str, module: str, level: int) -> str | None:
         if level > 0:
@@ -741,8 +791,21 @@ class _PythonRepoResolver:
             bound_name = imp.asname or imp.name
             if imp.name == "*":
                 return None, None, None, None
-            ext_binding = _Binding("external", f"{imp.module}.{imp.name}".lstrip("."), "", imp.is_type_only)
-            return ext_binding, None, bound_name, None
+            # 没有 __init__.py 的目录也是包：它没有自己的文件，但能从中导入子模块
+            full_name = f"{imp.module}.{imp.name}".lstrip(".")
+            submodule = self._resolve_module_path(file_path, full_name, imp.level)
+            if submodule is None:
+                return _Binding("external", full_name, "", imp.is_type_only), None, bound_name, None
+            edge = EdgeRecord(
+                src=src_node,
+                dst=submodule,
+                kind=edge_kind,
+                confidence=CONFIDENCE_CERTAIN,
+                path=file_path,
+                line=imp.line,
+                via="",
+            )
+            return _Binding("module", submodule, "", imp.is_type_only), edge, bound_name, None
 
         if imp.name == "*":
             edge = EdgeRecord(
@@ -972,6 +1035,8 @@ class _PythonRepoResolver:
                         if short not in _BENIGN_EXTERNAL_BASES:
                             seen_unknown = True
 
+                if seen_unknown:
+                    self.classes_with_unknown_base.add(cls_id)
                 self.class_bases[cls_id] = resolved_bases
                 self.class_has_unknown_base_prefix[cls_id] = unknown_prefix_map
 
@@ -1154,33 +1219,18 @@ class _PythonRepoResolver:
                 return True
         return False
 
-    def _build_local_scope_info(
-        self,
-        rel_path: str,
-        facts: FileFacts,
-        scope_qualname: str | None,
-    ) -> tuple[
-        dict[str, _Binding],
-        dict[str, _Binding],
-        dict[str, str | None],
-        set[str],
-        set[str],
-        str | None,
-    ]:
-        """Build local imports, local variable inferred repo classes, callable vars, known external vars, enclosing class."""
-        local_bindings: dict[str, _Binding] = {}
-        local_dotted: dict[str, _Binding] = {}
-        var_class: dict[str, str | None] = {}
-        callable_vars: set[str] = set()
-        external_vars: set[str] = set()
-        enclosing_class_id: str | None = None
-
-        if scope_qualname is None:
-            return local_bindings, local_dotted, var_class, callable_vars, external_vars, None
-
-        sym = self.symbol_facts[rel_path].get(scope_qualname)
+    def _build_local_scope(self, rel_path: str, facts: FileFacts, scope_qualname: str | None) -> _LocalScope:
+        """Local imports, inferred classes of locals, callable and known-external locals, enclosing class."""
+        scope = _LocalScope(rel_path, scope_qualname)
+        sym = self.symbol_facts[rel_path].get(scope_qualname) if scope_qualname is not None else None
         if sym is None:
-            return local_bindings, local_dotted, var_class, callable_vars, external_vars, None
+            return scope
+        local_bindings = scope.local_bindings
+        local_dotted = scope.local_dotted
+        var_class = scope.var_class
+        callable_vars = scope.callable_vars
+        external_vars = scope.external_vars
+        enclosing_class_id: str | None = None
 
         # Walk up enclosing scopes to find enclosing class (covers methods and closures inside methods)
         cur_sym: SymbolFact | None = sym
@@ -1192,6 +1242,11 @@ class _PythonRepoResolver:
                 enclosing_class_id = f"{rel_path}::{parent_sym.qualname}"
                 break
             cur_sym = parent_sym
+        for name in ("self", "cls"):
+            class_id = self._instance_class(rel_path, scope_qualname, name)
+            if class_id is not None:
+                scope.instance_class[name] = class_id
+        self_class_id = scope.instance_class.get("self")
 
         # Function-local imports
         for imp in facts.imports:
@@ -1226,7 +1281,7 @@ class _PythonRepoResolver:
 
         # Parameters
         for p in sym.params:
-            if p.name in ("self", "cls") and enclosing_class_id is not None:
+            if p.name in scope.instance_class:
                 continue
             if p.is_callable_type:
                 callable_vars.add(p.name)
@@ -1256,7 +1311,7 @@ class _PythonRepoResolver:
         # Local variable bindings, phase 1: bindings that do not depend on another local's type
         for vb in sym.var_bindings:
             head = vb.expr.split(".", 1)[0]
-            if vb.kind in ("call_result", "with_call", "alias") and head in local_names and head not in ("self", "cls"):
+            if vb.kind in ("call_result", "with_call", "alias") and head in local_names and head not in scope.instance_class:
                 deferred.append(vb)
             elif vb.kind == "callable":
                 callable_vars.add(vb.var_name)
@@ -1279,7 +1334,7 @@ class _PythonRepoResolver:
                 inferred = self._infer_call_expr_return_class(
                     rel_path,
                     vb.expr,
-                    enclosing_class_id=enclosing_class_id,
+                    self_class_id=self_class_id,
                     local_bindings=local_bindings,
                     local_dotted=local_dotted,
                     var_class={},
@@ -1287,10 +1342,10 @@ class _PythonRepoResolver:
                 if vb.kind == "with_call" and inferred is not None:
                     inferred = self._enter_result_class(inferred)
                 _set_var_class(vb.var_name, inferred)
-            elif vb.kind == "alias" and vb.expr.startswith("self.") and enclosing_class_id is not None:
+            elif vb.kind == "alias" and vb.expr.startswith("self.") and self_class_id is not None:
                 attr = vb.expr[5:]
-                cid = None if "." in attr else self._lookup_class_attr_type(enclosing_class_id, attr)
-                if cid is None and "." not in attr and self._is_class_callable_attr(enclosing_class_id, attr):
+                cid = None if "." in attr else self._lookup_class_attr_type(self_class_id, attr)
+                if cid is None and "." not in attr and self._is_class_callable_attr(self_class_id, attr):
                     callable_vars.add(vb.var_name)
                 _set_var_class(vb.var_name, cid)
             elif vb.kind == "alias":
@@ -1333,7 +1388,8 @@ class _PythonRepoResolver:
             _set_var_class(vb.var_name, cid)
         _void_unknown()
 
-        return local_bindings, local_dotted, var_class, callable_vars, external_vars, enclosing_class_id
+        scope.enclosing_class_id = enclosing_class_id
+        return scope
 
     def _is_external_expr(
         self,
@@ -1352,22 +1408,22 @@ class _PythonRepoResolver:
         rel_path: str,
         callee_expr: str,
         *,
-        enclosing_class_id: str | None,
+        self_class_id: str | None,
         local_bindings: dict[str, _Binding],
         local_dotted: dict[str, _Binding],
         var_class: dict[str, str | None],
     ) -> str | None:
         # 1. `self.make_writer`
-        if callee_expr.startswith("self.") and enclosing_class_id is not None:
+        if callee_expr.startswith("self.") and self_class_id is not None:
             rest = callee_expr[5:]
             if "." not in rest:
-                method_id, ambiguous = self._lookup_method_on_class(enclosing_class_id, rest)
+                method_id, ambiguous = self._lookup_method_on_class(self_class_id, rest)
                 if method_id and not ambiguous and method_id in self.func_return_class:
                     return self.func_return_class[method_id]
             else:
                 attr, meth = rest.split(".", 1)
                 if "." not in meth:
-                    attr_cls = self._lookup_class_attr_type(enclosing_class_id, attr)
+                    attr_cls = self._lookup_class_attr_type(self_class_id, attr)
                     if attr_cls:
                         method_id, ambiguous = self._lookup_method_on_class(attr_cls, meth)
                         if method_id and not ambiguous and method_id in self.func_return_class:
@@ -1399,82 +1455,69 @@ class _PythonRepoResolver:
 
     def _resolve_calls_and_registrations(self) -> None:
         for rel_path, facts in self.facts_by_path.items():
-            # Cache local scope info per scope_qualname
-            scope_cache: dict[
-                str | None,
-                tuple[
-                    dict[str, _Binding],
-                    dict[str, _Binding],
-                    dict[str, str | None],
-                    set[str],
-                    set[str],
-                    str | None,
-                ],
-            ] = {}
+            scopes: dict[str | None, _LocalScope] = {}
 
             for call in facts.calls:
                 sq = call.scope_qualname
-                if sq not in scope_cache:
-                    scope_cache[sq] = self._build_local_scope_info(rel_path, facts, sq)
-                self._resolve_single_call(rel_path, facts, call, scope_cache[sq])
+                if sq not in scopes:
+                    scopes[sq] = self._build_local_scope(rel_path, facts, sq)
+                self._resolve_single_call(scopes[sq], call)
 
             for reg in facts.registrations:
                 sq = reg.scope_qualname
-                if sq not in scope_cache:
-                    scope_cache[sq] = self._build_local_scope_info(rel_path, facts, sq)
-                local_bindings, local_dotted, _, _, _, _ = scope_cache[sq]
-                src_id = rel_path if reg.scope_qualname is None else f"{rel_path}::{reg.scope_qualname}"
-                # Decorator registration targets a qualname in the same file
-                local_target_id = f"{rel_path}::{reg.target_expr}"
-                if local_target_id in self.valid_node_ids and (
-                    "." in reg.target_expr
-                    or not self._is_param_or_local_var(rel_path, reg.scope_qualname, reg.target_expr)
-                ):
-                    dst_id = local_target_id
-                elif "." not in reg.target_expr and self._is_param_or_local_var(
-                    rel_path, reg.scope_qualname, reg.target_expr
-                ):
-                    dst_id = None
-                else:
-                    dst_id, _ = self._resolve_expr_to_symbol(
-                        rel_path,
-                        reg.target_expr,
-                        allow_type_only=False,
-                        local_bindings=local_bindings,
-                        local_dotted=local_dotted,
-                    )
-                if dst_id is not None and dst_id in self.node_symbol:
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=dst_id,
-                            kind="register",
-                            confidence=CONFIDENCE_CERTAIN,
-                            path=rel_path,
-                            line=reg.line,
-                            via=f"{reg.container}.{reg.method}",
-                        )
-                    )
+                if sq not in scopes:
+                    scopes[sq] = self._build_local_scope(rel_path, facts, sq)
+                self._resolve_registration(scopes[sq], reg)
+
+    def _resolve_registration(self, scope: _LocalScope, reg: RegistrationFact) -> None:
+        rel_path = scope.rel_path
+        # Decorator registration targets a qualname in the same file
+        local_target_id = f"{rel_path}::{reg.target_expr}"
+        shadowed = "." not in reg.target_expr and self._is_param_or_local_var(
+            rel_path, scope.qualname, reg.target_expr
+        )
+        dst_id: str | None = None
+        if local_target_id in self.valid_node_ids and not shadowed:
+            dst_id = local_target_id
+        elif not shadowed:
+            dst_id, _ = self._resolve_expr_to_symbol(
+                rel_path,
+                reg.target_expr,
+                allow_type_only=False,
+                local_bindings=scope.local_bindings,
+                local_dotted=scope.local_dotted,
+            )
+        if dst_id is not None and dst_id in self.node_symbol:
+            self.edges.append(
+                EdgeRecord(
+                    src=scope.src_id,
+                    dst=dst_id,
+                    kind="register",
+                    confidence=CONFIDENCE_CERTAIN,
+                    path=rel_path,
+                    line=reg.line,
+                    via=f"{reg.container}.{reg.method}",
+                )
+            )
 
     def _resolve_nested_function(
-        self,
-        rel_path: str,
-        scope_qualname: str | None,
-        name: str,
-    ) -> str | None:
-        """Check enclosing function scopes (never class body scope) for nested functions."""
-        cur = scope_qualname
+        self, rel_path: str, scope_qualname: str | None, name: str
+    ) -> tuple[str | None, bool]:
+        """Nested function visible under `name`, and whether its scope also binds the name otherwise.
+
+        The nearest scope binding the name decides; class bodies are not enclosing scopes.
+        """
         sym_map = self.symbol_facts[rel_path]
-        while cur is not None:
-            sym = sym_map.get(cur)
-            if sym is None:
-                break
+        sym = sym_map.get(scope_qualname or "")
+        while sym is not None:
             if sym.kind != "class":
-                candidate = f"{cur}.{name}"
-                if candidate in sym_map:
-                    return f"{rel_path}::{candidate}"
-            cur = sym.parent_qualname
-        return None
+                rebound = self._binds_name(sym, name)
+                if f"{sym.qualname}.{name}" in sym_map:
+                    return f"{rel_path}::{sym.qualname}.{name}", rebound
+                if rebound:
+                    break
+            sym = sym_map.get(sym.parent_qualname or "")
+        return None, False
 
     def _is_param_or_local_var(
         self,
@@ -1491,551 +1534,349 @@ class _PythonRepoResolver:
             sym = sym_map.get(cur)
             if sym is None or sym.kind == "class":
                 return False
-            if (
-                name in sym.local_names
-                or any(p.name == name for p in sym.params)
-                or any(vb.var_name == name for vb in sym.var_bindings)
-            ):
+            if self._binds_name(sym, name):
                 return True
             cur = sym.parent_qualname
         return False
 
-    def _emit_unresolved_attr_fallback(
-        self,
-        src_id: str,
-        rel_path: str,
-        call: CallFact,
-        attr: str,
+    @staticmethod
+    def _binds_name(sym: SymbolFact, name: str) -> bool:
+        """True if `name` is a parameter or an assigned local of `sym` itself."""
+        return (
+            name in sym.local_names
+            or any(p.name == name for p in sym.params)
+            or any(vb.var_name == name for vb in sym.var_bindings)
+        )
+
+    def _instance_class(self, rel_path: str, scope_qualname: str | None, name: str) -> str | None:
+        """Class that `self` or `cls` stands for in a scope: the first parameter of the method binding it.
+
+        A nested function or static method with its own `self` parameter may receive any object.
+        """
+        sym_map = self.symbol_facts[rel_path]
+        sym = sym_map.get(scope_qualname or "")
+        while sym is not None and (sym.kind == "class" or not self._binds_name(sym, name)):
+            sym = sym_map.get(sym.parent_qualname or "")
+        if sym is None or sym.kind != "method" or not sym.params or sym.params[0].name != name:
+            return None
+        is_static = any(d.rsplit(".", 1)[-1] == "staticmethod" for d in sym.decorators)
+        return None if is_static or name in sym.local_names else f"{rel_path}::{sym.parent_qualname}"
+
+    def _emit_call(self, scope: _LocalScope, call: CallFact, dst: str, confidence: str, via: str = "") -> None:
+        self.edges.append(
+            EdgeRecord(
+                src=scope.src_id,
+                dst=dst,
+                kind="call",
+                confidence=confidence,
+                path=scope.rel_path,
+                line=call.line,
+                via=via,
+            )
+        )
+
+    def _emit_unresolved(
+        self, scope: _LocalScope, call: CallFact, reason: str, candidates: list[str] | tuple[str, ...] = ()
     ) -> None:
+        self.unresolved.append(
+            UnresolvedRecord(
+                src=scope.src_id,
+                called_name=call.target,
+                path=scope.rel_path,
+                line=call.line,
+                reason=reason,
+                candidates=json.dumps(candidates[:20], ensure_ascii=False),
+            )
+        )
+
+    def _emit_unresolved_attr_fallback(self, scope: _LocalScope, call: CallFact) -> bool:
+        """Report a call on an unknown receiver; False if its attribute name looks external."""
+        attr = call.attr
         # 1. Candidate methods/functions in repo (候选 / 常见名), per Section 3.4
-        candidates = self.all_methods_by_name.get(attr) or self.all_top_callables_by_name.get(attr) or []
+        candidates = self.all_methods_by_name.get(attr) or self.all_top_callables_by_name.get(attr)
         if candidates:
             reason = REASON_COMMON_NAME if attr in BUILTIN_COMMON_METHOD_NAMES else REASON_CANDIDATE
-            self.unresolved.append(
-                UnresolvedRecord(
-                    src=src_id,
-                    called_name=call.target,
-                    path=rel_path,
-                    line=call.line,
-                    reason=reason,
-                    candidates=json.dumps(candidates[:20], ensure_ascii=False),
-                )
-            )
-            return
-
+            self._emit_unresolved(scope, call, reason, candidates)
+            return True
         # 2. No repo method of that name: external, unless it is a callable-stored field -> 动态
         if attr in self.repo_callable_attrs:
-            self.unresolved.append(
-                UnresolvedRecord(
-                    src=src_id,
-                    called_name=call.target,
-                    path=rel_path,
-                    line=call.line,
-                    reason=REASON_DYNAMIC,
-                    candidates="[]",
-                )
-            )
+            self._emit_unresolved(scope, call, REASON_DYNAMIC)
+            return True
+        return False
 
     def _emit_method_call(
-        self,
-        src_id: str,
-        rel_path: str,
-        call: CallFact,
-        class_id: str,
-        attr: str,
-        confidence: str,
-        via: str = "",
+        self, scope: _LocalScope, call: CallFact, class_id: str, confidence: str, via: str = ""
     ) -> bool:
-        """Emit `call` to `attr` found on `class_id`'s MRO; an unknown external base that precedes
+        """Emit `call` to its attr found on `class_id`'s MRO; an unknown external base that precedes
         the defining repo class makes it a 候选 instead. Returns False if no repo method matched."""
-        method_id, ambiguous = self._lookup_method_on_class(class_id, attr)
+        method_id, ambiguous = self._lookup_method_on_class(class_id, call.attr)
         if method_id is None:
             return False
         if ambiguous:
-            self.unresolved.append(
-                UnresolvedRecord(
-                    src=src_id,
-                    called_name=call.target,
-                    path=rel_path,
-                    line=call.line,
-                    reason=REASON_CANDIDATE,
-                    candidates=json.dumps([method_id], ensure_ascii=False),
-                )
-            )
+            self._emit_unresolved(scope, call, REASON_CANDIDATE, [method_id])
         else:
-            self.edges.append(
-                EdgeRecord(
-                    src=src_id,
-                    dst=method_id,
-                    kind="call",
-                    confidence=confidence,
-                    path=rel_path,
-                    line=call.line,
-                    via=via,
-                )
-            )
+            self._emit_call(scope, call, method_id, confidence, via)
         return True
 
-    def _resolve_single_call(
-        self,
-        rel_path: str,
-        facts: FileFacts,
-        call: CallFact,
-        scope_info: tuple[
-            dict[str, _Binding],
-            dict[str, _Binding],
-            dict[str, str | None],
-            set[str],
-            set[str],
-            str | None,
-        ],
-    ) -> None:
-        local_bindings, local_dotted, var_class, callable_vars, external_vars, enclosing_class_id = scope_info
-        src_id = rel_path if call.scope_qualname is None else f"{rel_path}::{call.scope_qualname}"
+    def _emit_module_member_call(self, scope: _LocalScope, call: CallFact, module_path: str) -> None:
+        """`mod.f(...)` with `mod` a repo module; a member the module does not define is left out."""
+        tid, via_chain = self._resolve_symbol_in_file(module_path, call.attr)
+        if tid is not None and tid in self.node_symbol:
+            self._emit_call(scope, call, tid, CONFIDENCE_CERTAIN, _join_via(via_chain))
 
-        # 1. Dynamic calls: d[k](), getattr(...)(), fn()()
-        if call.kind == "dynamic":
-            self.unresolved.append(
-                UnresolvedRecord(
-                    src=src_id,
-                    called_name=call.target,
-                    path=rel_path,
-                    line=call.line,
-                    reason=REASON_DYNAMIC,
-                    candidates="[]",
-                )
-            )
+    def _resolve_single_call(self, scope: _LocalScope, call: CallFact) -> None:
+        """Route one call to the resolver for its syntactic form; each form emits at most one record."""
+        if call.kind == "dynamic":  # d[k](), getattr(...)(), fn()()
+            self._emit_unresolved(scope, call, REASON_DYNAMIC)
+        elif call.kind == "name":
+            self._resolve_name_call(scope, call)
+        elif call.attr is None:
+            return
+        elif call.kind == "super":
+            self._resolve_super_call(scope, call)
+        elif call.kind == "call_attr" and call.receiver is not None:
+            self._resolve_chained_call(scope, call)
+        elif call.kind == "attr":
+            self._resolve_attr_call(scope, call)
+
+    def _resolve_super_call(self, scope: _LocalScope, call: CallFact) -> None:
+        """`super().m(...)`"""
+        if scope.enclosing_class_id is None:
+            return
+        method_id, ambiguous = self._lookup_method_on_class(scope.enclosing_class_id, call.attr, skip_self=True)
+        if method_id is None:  # defined by an external base
+            return
+        if ambiguous:
+            self._emit_unresolved(scope, call, REASON_CANDIDATE, [method_id])
+        else:
+            self._emit_call(scope, call, method_id, CONFIDENCE_CERTAIN, "super")
+
+    def _resolve_name_call(self, scope: _LocalScope, call: CallFact) -> None:
+        """`f(...)`: innermost meaning of the name wins, from nested functions out to star imports."""
+        rel_path = scope.rel_path
+        name = call.target
+
+        nested_id, rebound = self._resolve_nested_function(rel_path, scope.qualname, name)
+        if name in scope.local_bindings:
+            rebound = nested_id == f"{scope.src_id}.{name}"  # defined and imported in the same function
+            if not rebound:
+                self._emit_imported_name_call(scope, call, scope.local_bindings[name])
+                return
+        if nested_id is not None:
+            if rebound:
+                self._emit_unresolved(scope, call, REASON_CANDIDATE, [nested_id])
+            else:
+                self._emit_call(scope, call, nested_id, CONFIDENCE_CERTAIN)
             return
 
-        # 2. `super().m(...)`
-        if call.kind == "super" and call.attr is not None:
-            if enclosing_class_id is not None:
-                method_id, ambiguous = self._lookup_method_on_class(
-                    enclosing_class_id, call.attr, skip_self=True
-                )
-                if method_id is not None and not ambiguous:
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=method_id,
-                            kind="call",
-                            confidence=CONFIDENCE_CERTAIN,
-                            path=rel_path,
-                            line=call.line,
-                            via="super",
-                        )
-                    )
-                    return
+        if name == "cls" and "cls" in scope.instance_class and self._is_classmethod(scope):
+            self._emit_call(scope, call, scope.instance_class["cls"], CONFIDENCE_CERTAIN)
             return
 
-        # 3. Unqualified call `f(...)`
-        if call.kind == "name":
-            name = call.target
-
-            # 3a. Nested function defined in enclosing function scope -> 确定
-            nested_id = self._resolve_nested_function(rel_path, call.scope_qualname, name)
-            if nested_id is not None:
-                self.edges.append(
-                    EdgeRecord(
-                        src=src_id,
-                        dst=nested_id,
-                        kind="call",
-                        confidence=CONFIDENCE_CERTAIN,
-                        path=rel_path,
-                        line=call.line,
-                        via="",
-                    )
-                )
-                return
-
-            # 3b. Local import in function scope
-            if name in local_bindings:
-                b = local_bindings[name]
-                if b.kind == "symbol":
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=b.target_id,
-                            kind="call",
-                            confidence=CONFIDENCE_CERTAIN,
-                            path=rel_path,
-                            line=call.line,
-                            via=b.via,
-                        )
-                    )
-                return
-
-            # 3b-bis. `cls(...)` inside a @classmethod -> 确定 call to enclosing class
-            if name == "cls" and enclosing_class_id is not None:
-                sym = self.symbol_facts[rel_path].get(call.scope_qualname or "")
-                if sym is not None and sym.kind == "method" and any(
-                    d.rsplit(".", 1)[-1] == "classmethod" for d in sym.decorators
-                ):
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=enclosing_class_id,
-                            kind="call",
-                            confidence=CONFIDENCE_CERTAIN,
-                            path=rel_path,
-                            line=call.line,
-                            via="",
-                        )
-                    )
-                    return
-
-            # 3c. Parameter or local callable variable -> 动态 (never guess)
-            if name in callable_vars or self._is_param_or_local_var(rel_path, call.scope_qualname, name):
-                self.unresolved.append(
-                    UnresolvedRecord(
-                        src=src_id,
-                        called_name=name,
-                        path=rel_path,
-                        line=call.line,
-                        reason=REASON_DYNAMIC,
-                        candidates="[]",
-                    )
-                )
-                return
-
-            # 3d. Module-level definition in same file -> 确定
-            if name in self.file_defs.get(rel_path, {}):
-                self.edges.append(
-                    EdgeRecord(
-                        src=src_id,
-                        dst=self.file_defs[rel_path][name],
-                        kind="call",
-                        confidence=CONFIDENCE_CERTAIN,
-                        path=rel_path,
-                        line=call.line,
-                        via="",
-                    )
-                )
-                return
-
-            # 3e. Explicit runtime import at module level -> 确定 (or External if external package)
-            if name in self.file_bindings_runtime[rel_path]:
-                b = self.file_bindings_runtime[rel_path][name]
-                if b.kind == "symbol":
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=b.target_id,
-                            kind="call",
-                            confidence=CONFIDENCE_CERTAIN,
-                            path=rel_path,
-                            line=call.line,
-                            via=b.via,
-                        )
-                    )
-                return
-
-            # 3f. Star-imported repo modules
-            star_mods = self.file_star_imports.get(rel_path, [])
-            if star_mods:
-                matches: list[tuple[str, tuple[str, ...]]] = []
-                for smod in star_mods:
-                    tid, via_chain = self._resolve_symbol_in_file(smod, name)
-                    if tid is not None:
-                        matches.append((tid, via_chain))
-                unique = {m[0]: m for m in matches}
-                if len(unique) == 1:
-                    tid, via_chain = next(iter(unique.values()))
-                    self.edges.append(
-                        EdgeRecord(
-                            src=src_id,
-                            dst=tid,
-                            kind="call",
-                            confidence=CONFIDENCE_INFERRED,
-                            path=rel_path,
-                            line=call.line,
-                            via=_join_via(via_chain),
-                        )
-                    )
-                    return
-                if len(unique) > 1:
-                    self.unresolved.append(
-                        UnresolvedRecord(
-                            src=src_id,
-                            called_name=name,
-                            path=rel_path,
-                            line=call.line,
-                            reason=REASON_CANDIDATE,
-                            candidates=json.dumps(sorted(unique)[:20], ensure_ascii=False),
-                        )
-                    )
-                    return
-
-            # 3g. Builtin or external
-            if name in _BUILTINS:
-                return
+        # Parameter or local callable variable: never guess
+        if name in scope.callable_vars or self._is_param_or_local_var(rel_path, scope.qualname, name):
+            self._emit_unresolved(scope, call, REASON_DYNAMIC)
             return
 
-        # 4. Chained call expression `fn().m(...)`
-        if call.kind == "call_attr" and call.receiver is not None and call.attr is not None:
-            if self._is_external_expr(rel_path, call.receiver, local_bindings) or call.receiver in _BUILTINS:
+        if name in self.reimported_defs[rel_path]:
+            imported = self.file_bindings_runtime[rel_path].get(name)
+            candidates = {self.reimported_defs[rel_path][name]}
+            if imported is not None and imported.kind == "symbol":
+                candidates.add(imported.target_id)
+            self._emit_unresolved(scope, call, REASON_CANDIDATE, sorted(candidates))
+            return
+
+        if name in self.file_defs[rel_path]:
+            self._emit_call(scope, call, self.file_defs[rel_path][name], CONFIDENCE_CERTAIN)
+            return
+
+        if name in self.file_bindings_runtime[rel_path]:
+            self._emit_imported_name_call(scope, call, self.file_bindings_runtime[rel_path][name])
+            return
+
+        self._resolve_star_imported_call(scope, call)
+
+    def _emit_imported_name_call(self, scope: _LocalScope, call: CallFact, binding: _Binding) -> None:
+        # Calling an external name, or a module object, is not a call into the repo.
+        if binding.kind == "symbol":
+            self._emit_call(scope, call, binding.target_id, CONFIDENCE_CERTAIN, binding.via)
+
+    def _is_classmethod(self, scope: _LocalScope) -> bool:
+        sym = self.symbol_facts[scope.rel_path].get(scope.qualname or "")
+        return (
+            sym is not None
+            and sym.kind == "method"
+            and any(d.rsplit(".", 1)[-1] == "classmethod" for d in sym.decorators)
+        )
+
+    def _resolve_star_imported_call(self, scope: _LocalScope, call: CallFact) -> None:
+        """A name no scope explains: look in `from repo_mod import *` sources, else builtin/external."""
+        matches: dict[str, tuple[str, ...]] = {}
+        for star_module in self.file_star_imports.get(scope.rel_path, []):
+            tid, via_chain = self._resolve_symbol_in_file(star_module, call.target)
+            if tid is not None:
+                matches[tid] = via_chain
+        if len(matches) == 1:
+            tid, via_chain = next(iter(matches.items()))
+            self._emit_call(scope, call, tid, CONFIDENCE_INFERRED, _join_via(via_chain))
+        elif matches:
+            self._emit_unresolved(scope, call, REASON_CANDIDATE, sorted(matches))
+
+    def _resolve_chained_call(self, scope: _LocalScope, call: CallFact) -> None:
+        """`fn().m(...)`: the receiver is whatever class `fn` returns."""
+        if (
+            self._is_external_expr(scope.rel_path, call.receiver, scope.local_bindings)
+            or call.receiver in _BUILTINS
+        ):
+            return
+        returned_class = self._infer_call_expr_return_class(
+            scope.rel_path,
+            call.receiver,
+            self_class_id=scope.instance_class.get("self"),
+            local_bindings=scope.local_bindings,
+            local_dotted=scope.local_dotted,
+            var_class=scope.var_class,
+        )
+        self._resolve_typed_receiver(scope, call, returned_class)
+
+    def _resolve_attr_call(self, scope: _LocalScope, call: CallFact) -> None:
+        """`receiver.attr(...)`, by the form of the receiver."""
+        receiver = call.receiver
+        if receiver is None:
+            self._emit_unresolved_attr_fallback(scope, call)
+            return
+        head, *fields = receiver.split(".")
+        if head in scope.instance_class:
+            class_id = scope.instance_class[head]
+            if not fields:
+                self._resolve_self_call(scope, call, class_id)
                 return
-            ret_cls = self._infer_call_expr_return_class(
+            if head == "self":
+                self._resolve_typed_receiver(scope, call, self._follow_attr_types(class_id, fields))
+                return
+
+        # `import a.b; a.b.func()` or a module alias `mod.func()`
+        hidden = head not in scope.local_bindings and self._is_param_or_local_var(
+            scope.rel_path, scope.qualname, head
+        )
+        for dotted_imports in (scope.local_dotted, self.file_dotted_imports_runtime[scope.rel_path]):
+            if receiver in dotted_imports and not hidden:
+                binding = dotted_imports[receiver]
+                if binding.kind == "module":
+                    self._emit_module_member_call(scope, call, binding.target_id)
+                return
+
+        if "." in receiver:
+            self._resolve_dotted_receiver_call(scope, call, receiver)
+        else:
+            self._resolve_simple_receiver_call(scope, call, receiver)
+
+    def _resolve_self_call(self, scope: _LocalScope, call: CallFact, class_id: str) -> None:
+        """`self.m(...)` or `cls.m(...)` inside a class"""
+        if self._is_class_callable_attr(class_id, call.attr):
+            self._emit_unresolved(scope, call, REASON_DYNAMIC)
+        elif self._emit_method_call(scope, call, class_id, CONFIDENCE_CERTAIN):
+            return
+        elif not self._may_inherit_externally(class_id):
+            # A mixin calling a method of the class it is mixed into, or a callable stored in a field.
+            if not self._emit_unresolved_attr_fallback(scope, call):
+                self._emit_unresolved(scope, call, REASON_DYNAMIC)
+        elif call.attr in self.repo_callable_attrs:
+            self._emit_unresolved(scope, call, REASON_DYNAMIC)
+
+    def _may_inherit_externally(self, class_id: str) -> bool:
+        return any(cid in self.classes_with_unknown_base for cid in self.class_mro.get(class_id, [class_id]))
+
+    def _follow_attr_types(self, class_id: str, attrs: list[str]) -> str | None:
+        cur: str | None = class_id
+        for attr in attrs:
+            if cur is None:
+                return None
+            cur = self._lookup_class_attr_type(cur, attr)
+        return cur
+
+    def _resolve_typed_receiver(self, scope: _LocalScope, call: CallFact, class_id: str | None) -> None:
+        """A receiver whose class was inferred (`class_id`), or could not be (None)."""
+        if class_id is not None:
+            if self._is_class_callable_attr(class_id, call.attr):
+                self._emit_unresolved(scope, call, REASON_DYNAMIC)
+                return
+            if self._emit_method_call(scope, call, class_id, CONFIDENCE_INFERRED):
+                return
+        self._emit_unresolved_attr_fallback(scope, call)
+
+    def _resolve_simple_receiver_call(self, scope: _LocalScope, call: CallFact, receiver: str) -> None:
+        """`x.m(...)`: x is a typed local, an untyped local, a class of this file, or an import."""
+        rel_path = scope.rel_path
+        if receiver in scope.var_class:
+            self._resolve_typed_receiver(scope, call, scope.var_class[receiver])
+            return
+        if receiver in scope.external_vars:
+            return
+        # An untyped param or local must not be confused with a module import of the same name.
+        if self._is_param_or_local_var(rel_path, scope.qualname, receiver):
+            self._emit_unresolved_attr_fallback(scope, call)
+            return
+
+        # `MyClass.create()` on a class of this file
+        if self._emit_class_member_call(scope, call, self.file_defs[rel_path].get(receiver)):
+            return
+
+        binding = scope.local_bindings.get(receiver) or self.file_bindings_runtime[rel_path].get(receiver)
+        if binding is not None:
+            if binding.kind == "external":
+                return
+            if binding.kind == "module":
+                self._emit_module_member_call(scope, call, binding.target_id)
+                return
+            if self._emit_class_member_call(scope, call, binding.target_id, binding.via):
+                return
+        self._emit_unresolved_attr_fallback(scope, call)
+
+    def _emit_class_member_call(
+        self, scope: _LocalScope, call: CallFact, target_id: str | None, via: str = ""
+    ) -> bool:
+        """`C.m(...)` with `target_id` the symbol C names; False unless it is a repo class having m."""
+        sym = self.node_symbol.get(target_id)
+        return (
+            sym is not None
+            and sym.kind == "class"
+            and self._emit_method_call(scope, call, target_id, CONFIDENCE_CERTAIN, via)
+        )
+
+    def _resolve_dotted_receiver_call(self, scope: _LocalScope, call: CallFact, receiver: str) -> None:
+        """`a.b.m(...)`: attribute chain of a typed local, or a path through an imported module."""
+        rel_path = scope.rel_path
+        head, *attrs = receiver.split(".")
+        head_class = scope.var_class.get(head)
+        if head_class is not None:
+            receiver_class = self._follow_attr_types(head_class, attrs)
+            if receiver_class is not None and self._emit_method_call(
+                scope, call, receiver_class, CONFIDENCE_INFERRED
+            ):
+                return
+
+        # A local/param named like an imported module shadows it: never resolve through the import.
+        if head not in scope.local_bindings and self._is_param_or_local_var(rel_path, scope.qualname, head):
+            if head not in scope.external_vars:
+                self._emit_unresolved_attr_fallback(scope, call)
+            return
+
+        binding = scope.local_bindings.get(head) or self.file_bindings_runtime[rel_path].get(head)
+        if binding is not None and binding.kind == "external":
+            return
+        if binding is not None and binding.kind == "module":
+            tid, via = self._resolve_expr_to_symbol(
                 rel_path,
-                call.receiver,
-                enclosing_class_id=enclosing_class_id,
-                local_bindings=local_bindings,
-                local_dotted=local_dotted,
-                var_class=var_class,
+                f"{receiver}.{call.attr}",
+                allow_type_only=False,
+                local_bindings=scope.local_bindings,
+                local_dotted=scope.local_dotted,
             )
-            if ret_cls is not None:
-                if self._is_class_callable_attr(ret_cls, call.attr):
-                    self.unresolved.append(
-                        UnresolvedRecord(
-                            src=src_id,
-                            called_name=call.target,
-                            path=rel_path,
-                            line=call.line,
-                            reason=REASON_DYNAMIC,
-                            candidates="[]",
-                        )
-                    )
-                    return
-                if self._emit_method_call(src_id, rel_path, call, ret_cls, call.attr, CONFIDENCE_INFERRED, ""):
-                    return
-            self._emit_unresolved_attr_fallback(src_id, rel_path, call, call.attr)
-            return
-
-        # 5. Attribute call `receiver.attr(...)`
-        if call.kind == "attr" and call.attr is not None:
-            receiver = call.receiver
-            attr = call.attr
-
-            if receiver is None:
-                self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
+            if tid is not None and tid in self.node_symbol:
+                self._emit_call(scope, call, tid, CONFIDENCE_CERTAIN, via)
                 return
-
-            # 5a. `self.m(...)` or `cls.m(...)` inside a class
-            if receiver in ("self", "cls") and enclosing_class_id is not None:
-                if self._is_class_callable_attr(enclosing_class_id, attr):
-                    self.unresolved.append(
-                        UnresolvedRecord(
-                            src=src_id,
-                            called_name=call.target,
-                            path=rel_path,
-                            line=call.line,
-                            reason=REASON_DYNAMIC,
-                            candidates="[]",
-                        )
-                    )
-                    return
-                method_id, ambiguous = self._lookup_method_on_class(enclosing_class_id, attr)
-                if method_id is not None:
-                    if not ambiguous:
-                        self.edges.append(
-                            EdgeRecord(
-                                src=src_id,
-                                dst=method_id,
-                                kind="call",
-                                confidence=CONFIDENCE_CERTAIN,
-                                path=rel_path,
-                                line=call.line,
-                                via="",
-                            )
-                        )
-                    else:
-                        self.unresolved.append(
-                            UnresolvedRecord(
-                                src=src_id,
-                                called_name=call.target,
-                                path=rel_path,
-                                line=call.line,
-                                reason=REASON_CANDIDATE,
-                                candidates=json.dumps([method_id], ensure_ascii=False),
-                            )
-                        )
-                    return
-                # Check if attr is a known callable-stored attribute anywhere or external base method
-                if attr in self.repo_callable_attrs:
-                    self.unresolved.append(
-                        UnresolvedRecord(
-                            src=src_id,
-                            called_name=call.target,
-                            path=rel_path,
-                            line=call.line,
-                            reason=REASON_DYNAMIC,
-                            candidates="[]",
-                        )
-                    )
-                    return
-                return
-
-            # 5b. `self.<field>.m(...)` (and chained `self.<f1>.<f2>.m(...)`)
-            if receiver.startswith("self.") and enclosing_class_id is not None:
-                field_parts = receiver.split(".")[1:]
-                cur_cls: str | None = enclosing_class_id
-                for part in field_parts:
-                    if cur_cls is None:
-                        break
-                    cur_cls = self._lookup_class_attr_type(cur_cls, part)
-                if cur_cls is not None:
-                    if self._is_class_callable_attr(cur_cls, attr):
-                        self.unresolved.append(
-                            UnresolvedRecord(
-                                src=src_id,
-                                called_name=call.target,
-                                path=rel_path,
-                                line=call.line,
-                                reason=REASON_DYNAMIC,
-                                candidates="[]",
-                            )
-                        )
-                        return
-                    if self._emit_method_call(src_id, rel_path, call, cur_cls, attr, CONFIDENCE_INFERRED, ""):
-                        return
-                self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
-                return
-
-            # 5c. Imported dotted module (`import a.b; a.b.func()`) or module alias (`mod.func()`)
-            for dmap in (local_dotted, self.file_dotted_imports_runtime[rel_path]):
-                if receiver in dmap:
-                    b = dmap[receiver]
-                    if b.kind == "external":
-                        return
-                    if b.kind == "module":
-                        tid, via_chain = self._resolve_symbol_in_file(b.target_id, attr)
-                        if tid is not None and tid in self.node_symbol:
-                            self.edges.append(
-                                EdgeRecord(
-                                    src=src_id,
-                                    dst=tid,
-                                    kind="call",
-                                    confidence=CONFIDENCE_CERTAIN,
-                                    path=rel_path,
-                                    line=call.line,
-                                    via=_join_via(via_chain),
-                                )
-                            )
-                        return
-
-            # 5d. Single-segment receiver `x.m(...)`
-            if "." not in receiver:
-                # Local variable / param with inferred repo class -> 推断
-                if receiver in var_class:
-                    cls_id = var_class[receiver]
-                    if cls_id is not None:
-                        if self._is_class_callable_attr(cls_id, attr):
-                            self.unresolved.append(
-                                UnresolvedRecord(
-                                    src=src_id,
-                                    called_name=call.target,
-                                    path=rel_path,
-                                    line=call.line,
-                                    reason=REASON_DYNAMIC,
-                                    candidates="[]",
-                                )
-                            )
-                            return
-                        if self._emit_method_call(src_id, rel_path, call, cls_id, attr, CONFIDENCE_INFERRED, ""):
-                            return
-                    self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
-                    return
-
-                # Known builtin/external local variable -> external
-                if receiver in external_vars:
-                    return
-
-                # Unannotated param or local var -> do NOT confuse with module imports of same name!
-                if self._is_param_or_local_var(rel_path, call.scope_qualname, receiver):
-                    self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
-                    return
-
-                # Same-file class (`MyClass.create()`) -> 确定
-                if receiver in self.file_defs.get(rel_path, {}):
-                    target_id = self.file_defs[rel_path][receiver]
-                    if (
-                        target_id in self.node_symbol
-                        and self.node_symbol[target_id].kind == "class"
-                        and self._emit_method_call(src_id, rel_path, call, target_id, attr, CONFIDENCE_CERTAIN, "")
-                    ):
-                        return
-
-                # Explicitly imported module or class (local or module-level)
-                binding = local_bindings.get(receiver) or self.file_bindings_runtime[rel_path].get(receiver)
-                if binding is not None:
-                    if binding.kind == "external":
-                        return
-                    if binding.kind == "module":
-                        tid, via_chain = self._resolve_symbol_in_file(binding.target_id, attr)
-                        if tid is not None and tid in self.node_symbol:
-                            self.edges.append(
-                                EdgeRecord(
-                                    src=src_id,
-                                    dst=tid,
-                                    kind="call",
-                                    confidence=CONFIDENCE_CERTAIN,
-                                    path=rel_path,
-                                    line=call.line,
-                                    via=_join_via(via_chain),
-                                )
-                            )
-                        return
-                    if (
-                        binding.kind == "symbol"
-                        and binding.target_id in self.node_symbol
-                        and self.node_symbol[binding.target_id].kind == "class"
-                        and self._emit_method_call(
-                            src_id, rel_path, call, binding.target_id, attr, CONFIDENCE_CERTAIN, binding.via
-                        )
-                    ):
-                        return
-
-                # Unknown receiver -> unresolved / external fallback
-                self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
-                return
-
-            # 5e. Multi-segment receiver `a.b.m(...)` (chained module or typed variable attr)
-            parts = receiver.split(".")
-            head = parts[0]
-            if head in var_class and var_class[head] is not None:
-                cur_cls = var_class[head]
-                for part in parts[1:]:
-                    if cur_cls is None:
-                        break
-                    cur_cls = self._lookup_class_attr_type(cur_cls, part)
-                if cur_cls is not None and self._emit_method_call(
-                    src_id, rel_path, call, cur_cls, attr, CONFIDENCE_INFERRED, ""
-                ):
-                    return
-
-            # A local/param named like an imported module shadows it: never resolve through the import.
-            if head not in local_bindings and self._is_param_or_local_var(rel_path, call.scope_qualname, head):
-                if head not in external_vars:
-                    self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
-                return
-
-            head_binding = local_bindings.get(head) or self.file_bindings_runtime[rel_path].get(head)
-            if head_binding is not None:
-                if head_binding.kind == "external":
-                    return
-                if head_binding.kind == "module":
-                    tid, via_str = self._resolve_expr_to_symbol(
-                        rel_path,
-                        f"{receiver}.{attr}",
-                        allow_type_only=False,
-                        local_bindings=local_bindings,
-                        local_dotted=local_dotted,
-                    )
-                    if tid is not None and tid in self.node_symbol:
-                        self.edges.append(
-                            EdgeRecord(
-                                src=src_id,
-                                dst=tid,
-                                kind="call",
-                                confidence=CONFIDENCE_CERTAIN,
-                                path=rel_path,
-                                line=call.line,
-                                via=via_str,
-                            )
-                        )
-                        return
-
-            self._emit_unresolved_attr_fallback(src_id, rel_path, call, attr)
+        self._emit_unresolved_attr_fallback(scope, call)
 
     def _resolve_dispatch_target(self, file_path: str, raw_target: str) -> str | None:
         if raw_target in self.valid_node_ids:
@@ -2089,43 +1930,58 @@ class _PythonRepoResolver:
                     )
                 )
 
-        # 2. Materialize string-keyed registration aliases into `notes(tag='registered_name')`.
-        seen_aliases: set[tuple[str, str]] = set()
+        # 2. Materialize string-keyed registration aliases into `notes(tag='registered_name')`, and strings
+        # merely held by a constant into `notes(tag='content')`. A registration whose target is not a
+        # repo callable or class is dropped: blaming the enclosing scope would misdirect a lookup.
+        seen_aliases: set[tuple[str, str, str]] = set()
         for rel_path, facts in self.facts_by_path.items():
             for alias_fact in facts.registered_aliases:
-                target_id: str | None = None
-                if alias_fact.target_expr:
-                    local_cand = f"{rel_path}::{alias_fact.target_expr}"
-                    if local_cand in self.valid_node_ids:
-                        target_id = local_cand
-                    else:
-                        tid, _ = self._resolve_expr_to_symbol(
-                            rel_path,
-                            alias_fact.target_expr,
-                            allow_type_only=False,
-                            local_bindings=None,
-                            local_dotted=None,
-                        )
-                        if tid and tid in self.valid_node_ids:
-                            target_id = tid
-                if target_id is None and alias_fact.scope_qualname:
-                    sc = f"{rel_path}::{alias_fact.scope_qualname}"
-                    if sc in self.valid_node_ids:
-                        target_id = sc
-                if target_id is None:
-                    target_id = rel_path
-                akey = (target_id, alias_fact.alias)
+                if alias_fact.kind == "content":
+                    tag, target_id = "content", f"{rel_path}::{alias_fact.scope_qualname}"
+                    if target_id not in self.valid_node_ids:
+                        continue
+                else:
+                    tag, target_id = "registered_name", self._resolve_registered_target(rel_path, facts, alias_fact)
+                    if target_id is None:
+                        continue
+                akey = (tag, target_id, alias_fact.alias)
                 if akey in seen_aliases:
                     continue
                 seen_aliases.add(akey)
-                self.notes.append(
-                    NoteRecord(
-                        node_id=target_id,
-                        tag="registered_name",
-                        text=alias_fact.alias,
-                        line=alias_fact.line,
-                    )
-                )
+                self.notes.append(NoteRecord(node_id=target_id, tag=tag, text=alias_fact.alias, line=alias_fact.line))
+
+    def _resolve_registered_target(
+        self, rel_path: str, facts: FileFacts, alias_fact: RegisteredAliasFact
+    ) -> str | None:
+        """Repo function, method or class that a registered string stands for, or None when unproven."""
+        expr = alias_fact.target_expr or ""
+        scope = alias_fact.scope_qualname
+        if alias_fact.kind == "decorator":
+            target_id: str | None = f"{rel_path}::{expr}"
+        else:
+            local = self._build_local_scope(rel_path, facts, scope)
+            head, _, rest = expr.partition(".")
+            if head in local.instance_class:
+                target_id = self._lookup_method_on_class(local.instance_class[head], rest)[0]
+            elif f"{rel_path}::{scope}.{expr}" in self.node_symbol:
+                target_id = f"{rel_path}::{scope}.{expr}"
+            elif head not in local.local_bindings and self._is_param_or_local_var(rel_path, scope, head):
+                return None
+            else:
+                target_id = self._resolve_expr_to_symbol(
+                    rel_path,
+                    expr,
+                    allow_type_only=False,
+                    local_bindings=local.local_bindings,
+                    local_dotted=local.local_dotted,
+                )[0]
+        sym = self.node_symbol.get(target_id or "")
+        if sym is None or sym.kind not in ("function", "method", "class"):
+            return None
+        # `{"state": self.state}` stores a property's value, not the property.
+        if any(d.rsplit(".", 1)[-1] in ("property", "cached_property") for d in sym.decorators):
+            return None
+        return target_id if target_id in self.valid_node_ids else None
 
     def _resolve_doc_edges_and_object_hints(self) -> None:
         # 1. Docstring Effects & Dispatches

@@ -11,7 +11,7 @@ from codekeel.extract.cpp import HAS_TREE_SITTER_CPP
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.rollup import verify_edge_conservation
 from codekeel.index.schema import open_index_db
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 
 pytestmark = pytest.mark.skipif(not HAS_TREE_SITTER_CPP, reason="tree-sitter-cpp not installed")
 

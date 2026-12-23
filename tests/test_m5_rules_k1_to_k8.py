@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codekeel.check import run_check
+from codekeel.check.runner import run_check
 
 
 def _write(root: Path, rel: str, content: str) -> None:
@@ -602,3 +602,110 @@ subsystems:
     assert any(e["src"] == "src/app/bad.py" and "_secret_var" in e["dst"] for e in k8_errs)
     assert not any(e["src"] == "src/core/peer.py" for e in k8_errs)
     assert not any(e["src"] == "src/app/good.py" for e in k8_errs)
+
+
+def test_k8_tests_and_tools_are_hints_but_production_stays_an_error(tmp_path: Path) -> None:
+    repo = tmp_path / "k8_tools"
+    _write(
+        repo,
+        "codekeel.yaml",
+        """\
+schema: codekeel.v2
+layers:
+  0: {name: core, forbid: []}
+  1: {name: app, forbid: []}
+subsystems:
+  core.mod: {layer: 0, role: 领域, paths: [src/core]}
+  app.mod: {layer: 1, role: 用例, paths: [src/app]}
+  ops.jobs: {layer: 1, role: 工具, paths: [ops]}
+""",
+    )
+    # `_fn` 走符号连接，`_var` 走导入语句：两条判定路径都要降级。
+    use_core = "from core.impl import _fn\nfrom core.impl import _var\n"
+    _write(repo, "src/core/impl.py", "_var = 1\n\ndef _fn():\n    return 1\n")
+    _write(repo, "ops/job.py", use_core + "\ndef _step():\n    return 1\n")
+    _write(repo, "src/app/test_api.py", use_core)
+    _write(repo, "src/app/api.py", use_core + "from ops.job import _step\n")
+
+    res, code = run_check(repo)
+    assert code == 1
+
+    def k8(key: str) -> set[tuple[str, str]]:
+        return {(i["src"], i["dst"].split("::")[1]) for i in res.data[key] if i["rule"] == "K8"}
+
+    # 降级只看导入方：生产代码反过来依赖工具的私有符号，仍是错误。
+    assert k8("new_errors") == {("src/app/api.py", n) for n in ("_fn", "_var", "_step")}
+    assert k8("infos") == {(src, n) for src in ("ops/job.py", "src/app/test_api.py") for n in ("_fn", "_var")}
+    assert k8("warnings") == set()
+    messages = {i["src"]: i["message"] for i in res.data["infos"]}
+    assert "工具子系统，降为提示" in messages["ops/job.py"]
+    assert "测试文件，降为提示" in messages["src/app/test_api.py"]
+
+
+def test_k8_importer_outside_every_subsystem_stays_an_error(tmp_path: Path) -> None:
+    repo = tmp_path / "k8_unowned"
+    _write(
+        repo,
+        "codekeel.yaml",
+        """\
+schema: codekeel.v2
+layers:
+  0: {name: core, forbid: []}
+subsystems:
+  core.mod: {layer: 0, role: 领域, paths: [src/core]}
+""",
+    )
+    _write(repo, "src/core/impl.py", "_var = 1\n\ndef _fn():\n    return 1\n")
+    _write(repo, "scripts/job.py", "from core.impl import _fn\nfrom core.impl import _var\n")
+
+    # 不属于任何子系统就没有角色可依，不能猜它是工具。
+    res, code = run_check(repo)
+    assert code == 1
+    k8 = {(i["src"], i["dst"].split("::")[1]) for i in res.data["new_errors"] if i["rule"] == "K8"}
+    assert k8 == {("scripts/job.py", "_fn"), ("scripts/job.py", "_var")}
+
+
+def test_k8_blames_the_imported_name_in_the_module_it_is_imported_from(tmp_path: Path) -> None:
+    repo = tmp_path / "k8_targets"
+    _write(
+        repo,
+        "codekeel.yaml",
+        """\
+schema: codekeel.v2
+layers:
+  0: {name: core, forbid: []}
+  1: {name: app, forbid: []}
+subsystems:
+  core.mod: {layer: 0, role: 领域, paths: [src/core]}
+  app.mod: {layer: 1, role: 用例, paths: [src/app]}
+""",
+    )
+    _write(
+        repo,
+        "src/core/__init__.py",
+        "from .impl import _fn\nfrom .impl import _fn as shown\nfrom .impl import public as _alias\n_pkg_var = 1\n",
+    )
+    _write(
+        repo,
+        "src/core/impl.py",
+        "_var = 1\n\ndef _fn():\n    return 1\n\ndef public():\n    return 1\n\ndef zeta():\n    return 1\n",
+    )
+    _write(repo, "src/core/sub.py", "X = 1\n")
+    _write(repo, "src/core/_hidden.py", "X = 1\n")
+    # 同一条语句里的其他名称（zeta、sub）排在后面，不能替私有名称顶罪。
+    _write(repo, "src/app/mixed.py", "from core.impl import _fn, _var, zeta\n")
+    _write(repo, "src/app/package.py", "from core import _alias, _fn, _hidden, _pkg_var, sub\n")
+    # core 用公开名称 shown 对外提供 `_fn`，按公开名称导入不算越界。
+    _write(repo, "src/app/facade.py", "from core import shown\n")
+
+    res, code = run_check(repo)
+    assert code == 1
+    k8 = sorted((i["src"], i["dst"]) for i in res.data["new_errors"] if i["rule"] == "K8")
+    assert k8 == [
+        ("src/app/mixed.py", "src/core/impl.py::_fn"),
+        ("src/app/mixed.py", "src/core/impl.py::_var"),
+        ("src/app/package.py", "src/core/__init__.py::_alias"),
+        ("src/app/package.py", "src/core/__init__.py::_pkg_var"),
+        ("src/app/package.py", "src/core/_hidden.py::_hidden"),
+        ("src/app/package.py", "src/core/impl.py::_fn"),
+    ]

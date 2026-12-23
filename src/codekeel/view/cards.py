@@ -4,22 +4,23 @@ from __future__ import annotations
 
 import sqlite3
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codekeel.check.depth import compute_subsystem_depth
-from codekeel.config import CodeKeelConfig, load_config
+from codekeel.config import CodeKeelConfig, format_position, load_config
 from codekeel.index.builder import IndexBuilder
+from codekeel.index.depth import compute_subsystem_depth
 from codekeel.index.rollup import (
+    NodeLookup,
     RolledEdge,
     ancestor_at_level,
     build_parent_map,
     rollup_edges,
 )
-from codekeel.index.schema import NodeRecord
+from codekeel.index.schema import LOCK_TIMEOUT_S, NodeRecord, row_to_node
 from codekeel.output import (
     LEVEL_BUDGETS,
     SOURCE_DATA_NOTICE,
@@ -30,7 +31,13 @@ from codekeel.output import (
     sanitize_source_text,
     truncate_utf8,
 )
-from codekeel.view.impact import compute_impact
+from codekeel.view.impact import (
+    ImpactReport,
+    compute_impact,
+    format_unresolved_site,
+    full_blind_spot_command,
+    is_test_file,
+)
 
 _CONF_RANK: dict[str, int] = {"确定": 0, "推断": 1, "声明": 2}
 _CALLER_KIND_RANK: dict[str, int] = {
@@ -111,20 +118,20 @@ def open_fresh_index(
             try:
                 builder.build()
             except (OSError, PermissionError, sqlite3.Error) as exc:
-                if not builder.db_path.exists():
+                if staleness.db_missing:
                     raise QueryError(f"无法创建或更新索引数据库 {builder.db_path}：{exc}") from exc
                 stale_count = staleness.stale_count
                 if stale_count > 0:
-                    stale_warning = f"警告：索引有 {stale_count} 个文件过期"
+                    stale_warning = f"警告：索引有 {stale_count} 个文件过期，更新失败（{exc}）"
                 elif staleness.config_changed:
-                    stale_warning = "警告：索引有 0 个文件过期（配置已变更）"
+                    stale_warning = f"警告：索引有 0 个文件过期（配置已变更），更新失败（{exc}）"
             except Exception as exc:
                 raise QueryError(f"更新索引失败：{exc}") from exc
 
     if not builder.db_path.exists():
         raise QueryError(f"索引数据库不存在：{builder.db_path}")
 
-    conn = sqlite3.connect(f"file:{builder.db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{builder.db_path}?mode=ro", uri=True, timeout=LOCK_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     try:
         indexed_files = [
@@ -146,25 +153,6 @@ def open_fresh_index(
         conn.close()
 
 
-def row_to_node(row: sqlite3.Row) -> NodeRecord:
-    return NodeRecord(
-        id=row["id"],
-        parent=row["parent"],
-        level=int(row["level"]),
-        kind=row["kind"],
-        lang=row["lang"],
-        path=row["path"],
-        line_start=int(row["line_start"]),
-        line_end=int(row["line_end"]),
-        name=row["name"],
-        signature=row["signature"],
-        is_public=int(row["is_public"]),
-        is_planned=int(row["is_planned"]),
-        summary=row["summary"],
-        summary_source=row["summary_source"],
-    )
-
-
 def load_all_nodes(conn: sqlite3.Connection) -> dict[str, NodeRecord]:
     return {
         row["id"]: row_to_node(row)
@@ -173,29 +161,23 @@ def load_all_nodes(conn: sqlite3.Connection) -> dict[str, NodeRecord]:
 
 
 def _read_story_thesis(repo_root: Path) -> str:
-    """Extract a one-line thesis from KEEL_STORY.md if present."""
-    story_path = repo_root / "KEEL_STORY.md"
-    if not story_path.is_file():
-        return ""
+    """取 `KEEL_STORY.md` 里“主旨”小节的第一行正文；没有这个小节时取全文第一行正文。"""
     try:
-        raw = story_path.read_text(encoding="utf-8", errors="replace")
+        raw = (repo_root / "KEEL_STORY.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    first_heading = ""
+    first = ""
+    in_thesis = False
     for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped in ("---", "***", "```"):
-            continue
-        if stripped.startswith("#"):
-            if not first_heading:
-                first_heading = stripped.lstrip("#").strip()
-            continue
-        cleaned = sanitize_source_text(stripped.lstrip("> ").strip())
-        if cleaned:
-            return truncate_utf8(cleaned, 180)
-    if first_heading:
-        return truncate_utf8(sanitize_source_text(first_heading), 180)
-    return ""
+        text = line.strip()
+        if text.startswith("#"):
+            # 一级标题常写成“某某主旨”，那是文件名，不是小节
+            in_thesis = text.startswith("##") and "主旨" in text
+        elif text and text not in ("---", "***", "```") and not text.startswith(">"):
+            if in_thesis:
+                return truncate_utf8(sanitize_source_text(text), 180)
+            first = first or text
+    return truncate_utf8(sanitize_source_text(first), 180)
 
 
 def _format_rolled_edge_meta(edge: RolledEdge) -> str:
@@ -249,17 +231,27 @@ def _has_call_path(
     return False
 
 
+def _signature_file_counts(impact: ImpactReport) -> str:
+    text = f"{len(impact.signature_files)} 个文件"
+    if not impact.signature_test_file_count:
+        return text
+    return (
+        f"{text}（生产 {impact.signature_production_file_count}，"
+        f"测试 {impact.signature_test_file_count}）"
+    )
+
+
 def _short_symbol_label(node_id: str) -> str:
     if "::" in node_id:
         return node_id.split("::", 1)[1]
     return node_id
 
 
-def _subsystem_role_layer(config: CodeKeelConfig, sub_id: str) -> tuple[str, int]:
+def _subsystem_role_layer(config: CodeKeelConfig, sub_id: str) -> tuple[str, int | None]:
     sub = config.subsystems.get(sub_id)
     if sub is not None:
         return sub.role, sub.layer
-    return "领域", 0
+    return "", None
 
 
 def _build_prefix(stale_warning: str | None, header_lines: list[str]) -> list[str]:
@@ -308,10 +300,24 @@ def render_l0(ctx: IndexContext) -> QueryResult:
         traffic_by_zone[e.src] = traffic_by_zone.get(e.src, 0) + e.width
         traffic_by_zone[e.dst] = traffic_by_zone.get(e.dst, 0) + e.width
 
-    zones_ranked = sorted(
-        zones,
-        key=lambda z: (-traffic_by_zone.get(z.id, 0), -file_count_by_zone.get(z.id, 0), z.name),
-    )
+    # 声明了层号就从外到内排，工具与测试放最后；没有层号时按连接数排
+    declared: dict[str, list[Any]] = {}
+    for s in subsystems:
+        if s.parent and s.id in config.subsystems:
+            declared.setdefault(s.parent, []).append(config.subsystems[s.id])
+
+    def _zone_rank(z: Any) -> tuple[Any, ...]:
+        subs = declared.get(z.id, [])
+        layers = [sub.layer for sub in subs if sub.layer is not None]
+        return (
+            bool(subs) and all(sub.role == "工具" for sub in subs),
+            -max(layers, default=-1),
+            -traffic_by_zone.get(z.id, 0),
+            -file_count_by_zone.get(z.id, 0),
+            z.name,
+        )
+
+    zones_ranked = sorted(zones, key=_zone_rank)
 
     # Verify flows (Section 6)
     flow_adj: dict[str, set[str]] = {}
@@ -368,7 +374,7 @@ def render_l0(ctx: IndexContext) -> QueryResult:
     header_lines = [f"系统总览 (L0){auto_tag}"]
     if yaml_thesis:
         header_lines.append(f"主旨    {yaml_thesis}")
-    if story_thesis:
+    if story_thesis and story_thesis != yaml_thesis:
         header_lines.append(f"故事    {story_thesis}")
 
     zone_lines = [
@@ -549,7 +555,7 @@ def render_l1(ctx: IndexContext, zone_id: str | None = None) -> QueryResult:
                     homes.append(h)
         home_part = f" | 负责: {', '.join(homes)}" if homes else ""
         fcnt = file_count_by_sub.get(s.id, 0)
-        sub_lines.append(f"  {s.id}   [{role}，第 {layer} 层]   {fcnt} 个文件   {claim}{home_part}")
+        sub_lines.append(f"  {s.id}   [{format_position(role, layer)}]   {fcnt} 个文件   {claim}{home_part}")
         subs_data.append(
             {
                 "id": s.id,
@@ -673,8 +679,11 @@ def render_l1(ctx: IndexContext, zone_id: str | None = None) -> QueryResult:
 # ---------------------------------------------------------------------------
 
 
-def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
-    """Render L2 Subsystem Card per Section 5.4."""
+def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) -> QueryResult:
+    """Render L2 Subsystem Card per Section 5.4.
+
+    `namesakes` are symbol IDs sharing the subsystem's ID, noted at the end of the card.
+    """
     conn = ctx.conn
     config = ctx.config
     nodes = load_all_nodes(conn)
@@ -832,7 +841,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
 
     auto_tag = " [自动划分]" if config.auto_partitioned else ""
     header_lines = [
-        f"{sub_id}   [{role}，第 {layer} 层]   {len(sub_files)} 个文件{auto_tag}",
+        f"{sub_id}   [{format_position(role, layer)}]   {len(sub_files)} 个文件{auto_tag}",
         f"职责    {claim}",
     ]
     if owns:
@@ -865,6 +874,9 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
 
     next_file = sub_files[0].path if sub_files else "<file>"
     suffix_lines = [blind_line, f"下一步  codekeel zoom {next_file} --level 3"]
+    if namesakes:
+        more = f" 等 {len(namesakes)} 个" if len(namesakes) > 3 else ""
+        suffix_lines.append(f"另有同名符号  {'；'.join(namesakes[:3])}{more}（用完整 ID 查看）")
 
     sections = [
         TruncatableSection(
@@ -952,6 +964,7 @@ def render_l2(ctx: IndexContext, sub_id: str) -> QueryResult:
         ],
         "depth_facts": depth_facts.to_dict(),
         "files": [f.path for f in sub_files],
+        "namesakes": list(namesakes),
         "blind_spots": {
             "unresolved_count": unresolved_count,
             "parse_errors": parse_errors,
@@ -1158,7 +1171,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
         unres_lines.append(f"  另有 {len(common_unres)} 处常见名调用（{top_common}）")
 
     header_lines = [
-        f"{file_path}   [{sub_id}，{role}，第 {layer} 层]   {file_node.line_end} 行",
+        f"{file_path}   [{sub_id}，{format_position(role, layer)}]   {file_node.line_end} 行",
         f"含义    {format_summary(file_node.summary)}",
         f"位置    系统 > {zone_name} > {sub_id} > {file_path}",
     ]
@@ -1272,37 +1285,13 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
 # ---------------------------------------------------------------------------
 
 
-def _fetch_node_sql(conn: sqlite3.Connection, node_id: str, cache: dict[str, NodeRecord | None]) -> NodeRecord | None:
-    if node_id not in cache:
-        row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-        cache[node_id] = row_to_node(row) if row is not None else None
-    return cache[node_id]
-
-
-def _ancestor_at_level_sql(
-    conn: sqlite3.Connection,
-    node_id: str,
-    level: int,
-    cache: dict[str, NodeRecord | None],
-) -> str:
-    cur = _fetch_node_sql(conn, node_id, cache)
-    if cur is None:
-        return "unassigned"
-    while cur.level > level and cur.parent is not None:
-        par = _fetch_node_sql(conn, cur.parent, cache)
-        if par is None:
-            break
-        cur = par
-    return cur.id
-
-
 def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     """Render L4 Function/Method/Class/Constant Card per Section 5.3 & 5.5."""
     conn = ctx.conn
     config = ctx.config
-    node_cache: dict[str, NodeRecord | None] = {}
+    lookup = NodeLookup(conn)
 
-    node = _fetch_node_sql(conn, node_id, node_cache)
+    node = lookup.get(node_id)
     if node is None or node.kind not in (
         "function",
         "method",
@@ -1316,8 +1305,8 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     ):
         raise QueryError(f"未找到函数或类节点：{node_id}")
 
-    sub_id = _ancestor_at_level_sql(conn, node.id, 1, node_cache) if node.level >= 1 else "unassigned"
-    sub_node = _fetch_node_sql(conn, sub_id, node_cache)
+    sub_id = lookup.ancestor(node.id, 1) if node.level >= 1 else "unassigned"
+    sub_node = lookup.get(sub_id)
     zone_name = _strip_zone_prefix(sub_node.parent or "") if sub_node else ""
     role, layer = _subsystem_role_layer(config, sub_id)
 
@@ -1361,8 +1350,8 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     for r in in_rows:
         if r["src"] == node.id:
             continue
-        src_node = _fetch_node_sql(conn, r["src"], node_cache)
-        src_sub = _ancestor_at_level_sql(conn, r["src"], 1, node_cache) if src_node is not None else "unassigned"
+        src_node = lookup.get(r["src"])
+        src_sub = lookup.ancestor(r["src"], 1) if src_node is not None else "unassigned"
         is_cross_sub = src_sub != sub_id
         entry = {
             "src": r["src"],
@@ -1390,6 +1379,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
 
     callers_raw.sort(
         key=lambda c: (
+            is_test_file(c["path"]),
             0 if c["cross_subsystem"] else 1,
             _CONF_RANK.get(c["confidence"], 9),
             _CALLER_KIND_RANK.get(c["kind"], 9),
@@ -1399,8 +1389,22 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         )
     )
 
+    # Tests say how well a function is covered, not who depends on it, so they are only counted.
+    # A helper that lives in a test file has no other callers, so there they are the answer.
+    test_callers = (
+        [] if is_test_file(node.path) else [c for c in callers_raw if is_test_file(c["path"])]
+    )
+    test_caller_files = {c["path"] for c in test_callers}
+    listed_callers = callers_raw[: len(callers_raw) - len(test_callers)]
+    callers_header = f"调用方 {len(callers_raw)}"
+    if test_callers:
+        callers_header += (
+            f"（生产 {len(listed_callers)} 处；"
+            f"测试 {len(test_callers)} 处，{len(test_caller_files)} 个文件）"
+        )
+
     caller_lines: list[str] = []
-    for c in callers_raw:
+    for c in listed_callers:
         via_suffix = f" [via {c['via']}]" if c["via"] else ""
         kind_suffix = f" ({c['kind']})" if c["kind"] in ("import", "reexport", "provide", "consume") else ""
         caller_lines.append(
@@ -1418,7 +1422,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     bases_raw: list[dict[str, Any]] = []
     for r in out_rows:
         if r["kind"] in ("read", "write"):
-            dst_node = _fetch_node_sql(conn, r["dst"], node_cache)
+            dst_node = lookup.get(r["dst"])
             obj_name = dst_node.name if dst_node else r["dst"].removeprefix("object:")
             eff_str = f"{r['kind']} {obj_name}"
             if eff_str not in effects:
@@ -1439,7 +1443,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             if key in callees_by_key:
                 callees_by_key[key]["count"] += 1
                 continue
-            dst_node = _fetch_node_sql(conn, r["dst"], node_cache)
+            dst_node = lookup.get(r["dst"])
             entry = {
                 "dst": r["dst"],
                 "dst_name": _short_symbol_label(r["dst"]),
@@ -1494,13 +1498,13 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     impact = compute_impact(conn, config, node)
 
     sig_line = sanitize_source_text(node.signature or node.name)
-    loc_line = f"{node.path}:{node.line_start}-{node.line_end}   [{role}，第 {layer} 层]"
+    loc_line = f"{node.path}:{node.line_start}-{node.line_end}   [{format_position(role, layer)}]"
     pos_parts = ["系统"]
     if zone_name:
         pos_parts.append(zone_name)
     pos_parts.append(sub_id)
     if node.kind == "method" and node.parent:
-        parent_node = _fetch_node_sql(conn, node.parent, node_cache)
+        parent_node = lookup.get(node.parent)
         if parent_node is not None:
             pos_parts.append(parent_node.name)
 
@@ -1540,7 +1544,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     )
     sig_impact_line = (
         f"  改签名    {len(impact.signature_sites)} 个调用点，"
-        f"{len(impact.signature_files)} 个文件，"
+        f"{_signature_file_counts(impact)}，"
         f"{len(impact.signature_subsystems)} 个子系统{unres_clause}"
     )
     severity_line = f"  评级      {impact.severity}（{impact.advice}）"
@@ -1565,18 +1569,22 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             blind_items.append(f"文件解析失败：{sanitize_source_text(parse_error)}")
         suffix_lines.append(f"盲区    {'；'.join(blind_items)}")
     suffix_lines.extend(impact_lines)
-    suffix_lines.append(
+    next_step_line = (
         f"下一步  打开 {node.path}:{node.line_start}-{node.line_end} | codekeel trace {node.id} --in"
     )
 
     sections: list[TruncatableSection] = [
         TruncatableSection(
             key="callers",
-            header=f"调用方 {len(callers_raw)}",
+            header=callers_header,
             items=caller_lines,
             follow_up=f"codekeel trace {node.id} --in",
-            priority=3,
-            empty_line="  无",
+            priority=4,
+            empty_line=(
+                f"  无生产调用方；查看测试调用方：codekeel trace {node.id} --in"
+                if test_callers
+                else "  无"
+            ),
             max_items=8,
             item_unit="个调用方",
         ),
@@ -1601,6 +1609,26 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
                 item_unit="个成员",
             )
         )
+    if impact.unresolved_locations:
+        # The locations belong to the impact block, so everything above them becomes this header.
+        test_count = sum(is_test_file(u["path"]) for u in impact.unresolved_locations)
+        suffix_lines.append(
+            f"  无法判定的同名调用 {impact.unresolved_count} 处"
+            f"（生产 {impact.unresolved_count - test_count}，测试 {test_count}）"
+        )
+        sections.append(
+            TruncatableSection(
+                key="blind_spots",
+                header="\n".join(suffix_lines),
+                items=[f"    {format_unresolved_site(u)}" for u in impact.unresolved_locations],
+                follow_up=full_blind_spot_command(node.id),
+                priority=3,
+                max_items=6,
+                item_unit="处",
+            )
+        )
+        suffix_lines = []
+    suffix_lines.append(next_step_line)
 
     fitted = fit_to_budget(
         budget=LEVEL_BUDGETS["L4"],
@@ -1629,6 +1657,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         "bases": bases_raw,
         "callers_total": len(callers_raw),
         "callers": callers_raw[:8],
+        "test_callers": {"count": len(test_callers), "file_count": len(test_caller_files)},
         "callees_total": len(callees_raw),
         "callees": callees_raw,
         "impact": impact.to_dict(),
@@ -1683,7 +1712,7 @@ def render_compact_preview(ctx: IndexContext, node: NodeRecord) -> list[str]:
         )
         unres_str = f"；无法判定 {impact.unresolved_count}" if impact.unresolved_count > 0 else ""
         lines.append(
-            f"  影响  评级 {impact.severity}；改签名 {len(impact.signature_files)} 文件/{len(impact.signature_subsystems)} 子系统"
+            f"  影响  评级 {impact.severity}；改签名 {_signature_file_counts(impact)}/{len(impact.signature_subsystems)} 个子系统"
             f"；相关测试 {len(impact.related_test_files)} 个{test_str}{unres_str}"
         )
     elif node.kind == "file":

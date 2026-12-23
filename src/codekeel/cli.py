@@ -22,7 +22,8 @@ from codekeel.mcp_server import run_mcp_server
 from codekeel.output import OutputLimitExceededError, emit_output
 from codekeel.repos import RepoLookupError, RepoRegistry, RepoSecurityError
 from codekeel.serve import run_serve
-from codekeel.view import CodeKeelQueryService, QueryError
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import QueryError
 
 EXIT_OK = 0
 EXIT_CHECK_FAILED = 1
@@ -39,7 +40,7 @@ def _build_starter_yaml_dict(repo_root: Path) -> dict[str, Any]:
     for sub_id, sub in sorted(auto_cfg.subsystems.items()):
         subsystems_dict[sub_id] = {
             "layer": sub.layer,
-            "role": sub.role,
+            "role": sub.role or None,
             "paths": list(sub.paths),
             "claim": f"TODO: 描述 {sub_id} 的职责",
             "home": [],
@@ -187,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--update-baseline",
         dest="write_baseline",
         action="store_true",
-        help="将当前 K5-K8 存量问题写入 .codekeel/baseline.json（只降不升）",
+        help="按当前结果重写 .codekeel/baseline.json：记入现有 K5-K8 错误，移除已修复的条目；不带此参数时基线只读",
     )
     p_check.add_argument(
         "--update-lock",
@@ -203,6 +204,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="与指定 git 提交对比拆分前后的接口负担、透传率与跨文件连接（第 8.4 节）",
     )
     p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split 配合筛选单个子系统")
+
+    # advise
+    p_advise = subparsers.add_parser(
+        "advise", help="按架构经典给出建议：模块太浅、互相依赖、总是一起改、被依赖多却常变；只提醒，不算失败"
+    )
+    _add_common_options(p_advise, is_subparser=True)
+    p_advise.add_argument("--subsystem", default=None, help="只看涉及该子系统的建议")
 
     # notes
     p_notes = subparsers.add_parser("notes", help="查看缺备注优先清单与备注诊断")
@@ -324,6 +332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 emit_output(result.text)
             return exit_code
+        elif args.command == "advise":
+            result = service.advise(subsystem=args.subsystem)
         elif args.command == "notes":
             if not args.todo:
                 raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")

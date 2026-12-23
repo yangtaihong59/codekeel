@@ -99,6 +99,25 @@ class NodeRecord:
     summary_source: str
 
 
+def row_to_node(row: sqlite3.Row) -> NodeRecord:
+    return NodeRecord(
+        id=row["id"],
+        parent=row["parent"],
+        level=int(row["level"]),
+        kind=row["kind"],
+        lang=row["lang"],
+        path=row["path"],
+        line_start=int(row["line_start"]),
+        line_end=int(row["line_end"]),
+        name=row["name"],
+        signature=row["signature"],
+        is_public=int(row["is_public"]),
+        is_planned=int(row["is_planned"]),
+        summary=row["summary"],
+        summary_source=row["summary_source"],
+    )
+
+
 @dataclass(frozen=True)
 class EdgeRecord:
     src: str
@@ -138,6 +157,12 @@ class FileRecord:
     parse_error: str | None = None
 
 
+# A build holds the write lock from its file scan to its commit, so whoever waits for it waits for a
+# whole build; SQLite's default of 5 seconds is shorter than one build of a large repository.
+# The lock disappears with the process holding it, so a crashed build never makes anyone wait.
+LOCK_TIMEOUT_S = 300.0
+
+
 def default_db_path(repo_root: str | Path) -> Path:
     """Return the default cache path .codekeel/cache/index.db under repo_root."""
     return Path(repo_root).resolve() / ".codekeel" / "cache" / "index.db"
@@ -153,7 +178,7 @@ def open_index_db(db_path: str | Path, *, create: bool = True) -> sqlite3.Connec
     path = Path(db_path)
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=LOCK_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     if create:
         init_schema(conn)

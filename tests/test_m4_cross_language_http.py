@@ -9,7 +9,8 @@ from codekeel.extract.http import normalize_http_path
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.rollup import verify_edge_conservation
 from codekeel.index.schema import NodeRecord, open_index_db
-from codekeel.view import CodeKeelQueryService, compute_impact
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import compute_impact
 
 
 def _write(root: Path, rel: str, content: str) -> None:

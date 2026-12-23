@@ -77,8 +77,8 @@ class ObjectConfig:
 class SubsystemConfig:
     id: str
     zone: str
-    layer: int
-    role: str
+    layer: int | None  # None：未指定，K5 层级规则不适用
+    role: str  # 空字符串：未指定，K6 等按角色判断的规则不适用
     paths: tuple[str, ...]
     claim: str = ""
     home: tuple[str, ...] = ()
@@ -89,12 +89,39 @@ class SubsystemConfig:
     planned_uses: tuple[str, ...] = ()
     planned_symbols: tuple[str, ...] = ()
 
+    @property
+    def position_label(self) -> str:
+        """给人看的“角色，层号”；没有声明过的部分写明未指定，不用默认值冒充事实。"""
+        return format_position(self.role, self.layer)
+
+
+def format_position(role: str, layer: int | None) -> str:
+    """统一生成“存储，第 3 层”“工具，层未指定”“角色与层未指定”。"""
+    if layer is None:
+        return f"{role}，层未指定" if role else "角色与层未指定"
+    return f"{role or '角色未指定'}，第 {layer} 层"
+
 
 @dataclass(frozen=True)
 class FlowConfig:
     id: str
     title: str
     steps: tuple[str, ...]
+
+
+ADVICE_RULES: tuple[str, ...] = ("A1", "A2", "A3", "A4")
+
+
+@dataclass(frozen=True)
+class AcceptedAdvice:
+    """看过后决定不改的一条架构建议；`about` 与 `codekeel advise` 列出的对象一致，次序不限。"""
+
+    rule: str
+    about: tuple[str, ...]
+    why: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"rule": self.rule, "about": list(self.about), "why": self.why}
 
 
 @dataclass(frozen=True)
@@ -106,6 +133,7 @@ class CodeKeelConfig:
     objects: dict[str, ObjectConfig] = field(default_factory=dict)
     subsystems: dict[str, SubsystemConfig] = field(default_factory=dict)
     flows: dict[str, FlowConfig] = field(default_factory=dict)
+    accepted_advice: tuple[AcceptedAdvice, ...] = ()
     http_clients: tuple[str, ...] = ()
     openapi: str | None = None
     wsf_bridge: bool | None = None
@@ -145,6 +173,25 @@ def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
 
 def _zone_from_subsystem_id(sub_id: str) -> str:
     return sub_id.split(".", 1)[0] if "." in sub_id else sub_id
+
+
+def _parse_accepted_advice(raw: Any) -> tuple[AcceptedAdvice, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ConfigError("'accepted_advice' must be a list of mappings")
+    accepted: list[AcceptedAdvice] = []
+    for number, item in enumerate(raw):
+        where = f"accepted_advice[{number}]"
+        about = tuple(sorted(_as_str_tuple(item.get("about"), f"{where}.about")))
+        why = str(item.get("why") or "").strip()
+        if item.get("rule") not in ADVICE_RULES:
+            raise ConfigError(f"{where}.rule must be one of {list(ADVICE_RULES)}, got {item.get('rule')!r}")
+        # 没有理由的接受，以后没人知道当时为什么不改，也就没法重新判断。
+        if not about or not why:
+            raise ConfigError(f"{where} must define a non-empty 'about' list and 'why'")
+        accepted.append(AcceptedAdvice(str(item["rule"]), about, why))
+    return tuple(accepted)
 
 
 def parse_config_dict(
@@ -218,15 +265,20 @@ def parse_config_dict(
         sid = str(sub_id)
         if "layer" not in spec:
             raise ConfigError(f"Subsystem '{sid}' must define 'layer'")
-        try:
-            layer_num = int(spec["layer"])
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"Subsystem '{sid}' layer must be an integer") from exc
-        if layers and layer_num not in layers:
+        # 显式写 null 表示“尚未指定”；漏写字段仍然报错，避免把遗漏当成决定。
+        layer_num: int | None = None
+        if spec["layer"] is not None:
+            try:
+                layer_num = int(spec["layer"])
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"Subsystem '{sid}' layer must be an integer or null") from exc
+        if layers and layer_num is not None and layer_num not in layers:
             raise ConfigError(f"Subsystem '{sid}' references undefined layer {layer_num}")
 
-        role = spec.get("role")
-        if not isinstance(role, str) or role not in VALID_ROLES:
+        if "role" not in spec:
+            raise ConfigError(f"Subsystem '{sid}' must define 'role'")
+        role = "" if spec["role"] is None else spec["role"]
+        if role != "" and (not isinstance(role, str) or role not in VALID_ROLES):
             raise ConfigError(
                 f"Subsystem '{sid}' has invalid role {role!r}; expected one of {sorted(VALID_ROLES)}"
             )
@@ -286,6 +338,7 @@ def parse_config_dict(
         objects=objects,
         subsystems=subsystems,
         flows=flows,
+        accepted_advice=_parse_accepted_advice(data.get("accepted_advice")),
         http_clients=http_clients,
         openapi=openapi,
         wsf_bridge=wsf_bridge,
@@ -483,11 +536,12 @@ def auto_partition_config(
     subsystems: dict[str, SubsystemConfig] = {}
     for sub_id in sorted(sub_buckets):
         zone, match_paths = sub_buckets[sub_id]
-        role = "工具" if zone in {"tests", "test", "scripts", "tools"} else "领域"
+        # 目录名只足以认出测试和脚本；其余角色与全部层号留空，等人写 codekeel.yaml。
+        role = "工具" if zone in {"tests", "test", "scripts", "tools"} else ""
         subsystems[sub_id] = SubsystemConfig(
             id=sub_id,
             zone=zone,
-            layer=0,
+            layer=None,
             role=role,
             paths=tuple(sorted(match_paths)),
             claim="自动划分",

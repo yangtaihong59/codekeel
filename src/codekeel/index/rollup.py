@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
+from codekeel.index.schema import NodeRecord, row_to_node
+
 CONFIDENCE_KEYS: tuple[str, str, str] = ("确定", "推断", "声明")
 
 
@@ -66,6 +68,42 @@ def ancestor_at_level(
             break
         cur = parent
     return cur
+
+
+class NodeLookup:
+    """Reads single nodes and their ancestors on demand, for answers that touch few of many nodes."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._nodes: dict[str, NodeRecord | None] = {}
+
+    def get(self, node_id: str) -> NodeRecord | None:
+        if node_id not in self._nodes:
+            row = self.conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            self._nodes[node_id] = row_to_node(row) if row is not None else None
+        return self._nodes[node_id]
+
+    def ancestor(self, node_id: str, level: int) -> str:
+        """Like `ancestor_at_level`; `node_id` must exist."""
+        node = self.get(node_id)
+        if node is None:
+            raise KeyError(f"Node not found in index: {node_id!r}")
+        while node.level > level and node.parent and (parent := self.get(node.parent)) is not None:
+            node = parent
+        return node.id
+
+    def descendants(self, node_id: str) -> set[str]:
+        """`node_id` itself and everything below it."""
+        rows = self.conn.execute(
+            """
+            WITH RECURSIVE below(id) AS (
+                VALUES (?) UNION SELECT n.id FROM nodes n JOIN below b ON n.parent = b.id
+            )
+            SELECT id FROM below
+            """,
+            (node_id,),
+        )
+        return {row[0] for row in rows}
 
 
 def _is_descendant_or_self(
@@ -204,6 +242,24 @@ def drill_down_raw(
             )
     matched.sort(key=lambda e: (e.path, e.line, e.src, e.dst, e.kind))
     return tuple(matched)
+
+
+def drill_down_between(
+    conn: sqlite3.Connection,
+    src_ancestor: str,
+    dst_ancestor: str,
+) -> tuple[DrillDownEdge, ...]:
+    """列出两个节点之间的全部底层连接；两端可以处在不同层级。"""
+    parents, _ = build_parent_map(conn)
+    matched = [
+        DrillDownEdge(src=src, dst=dst, kind=kind, confidence=conf, path=path, line=int(line), via=via)
+        for src, dst, kind, conf, path, line, via in conn.execute(
+            "SELECT src, dst, kind, confidence, path, line, via FROM edges"
+        )
+        if _is_descendant_or_self(src, src_ancestor, parents)
+        and _is_descendant_or_self(dst, dst_ancestor, parents)
+    ]
+    return tuple(sorted(matched, key=lambda e: (e.path, e.line, e.src, e.dst, e.kind)))
 
 
 def drill_down(

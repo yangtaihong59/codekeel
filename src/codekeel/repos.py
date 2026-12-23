@@ -17,10 +17,11 @@ from codekeel.index.rollup import (
     ancestor_at_level,
     build_parent_map,
     drill_down,
-    rollup_edges,
+    drill_down_between,
 )
 from codekeel.index.schema import default_db_path
-from codekeel.view import CodeKeelQueryService, QueryError
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import QueryError
 from codekeel.view.cards import load_all_nodes, open_fresh_index
 
 REPO_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
@@ -331,138 +332,6 @@ def api_tree(
         }
 
 
-def api_graph(
-    registry: RepoRegistry,
-    repo_name: str | None,
-    *,
-    level: int = 0,
-    scope: str | None = None,
-) -> dict[str, Any]:
-    """Return ONLY the currently focused level's nodes and rolled-up edges (never dumps whole repo functions)."""
-    if level not in (0, 1, 2, 3):
-        raise QueryError(f"导图层级 level 必须为 0..3，收到：{level}")
-
-    entry = registry.resolve_repo(repo_name)
-    with registry.open_ctx(entry) as ctx:
-        nodes = load_all_nodes(ctx.conn)
-        parents, levels = build_parent_map(ctx.conn)
-        _, issue_counts = _issue_counts_by_node(ctx.conn, ctx.config, entry.root)
-
-        if scope and scope not in nodes:
-            # Allow shorthand zone name without `zone:` prefix
-            if f"zone:{scope}" in nodes:
-                scope = f"zone:{scope}"
-            else:
-                raise QueryError(f"未找到导图作用域节点：{scope}")
-
-        # Determine focused nodes at `level` inside `scope`
-        if level == 0:
-            focused = [n for n in nodes.values() if n.level == 0]
-            rolled = rollup_edges(ctx.conn, level=0)
-        elif level == 1:
-            if scope and nodes[scope].kind == "zone":
-                focused = [n for n in nodes.values() if n.level == 1 and n.parent == scope]
-                rolled = rollup_edges(ctx.conn, level=1, scope_node=scope, internal_only=True)
-            else:
-                focused = [n for n in nodes.values() if n.level == 1]
-                rolled = rollup_edges(ctx.conn, level=1)
-        elif level == 2:
-            if not scope:
-                # Default to the first subsystem so we NEVER dump all files across the entire repo
-                subs = sorted((n for n in nodes.values() if n.level == 1), key=lambda n: n.id)
-                scope = subs[0].id if subs else None
-            focused = [n for n in nodes.values() if n.level == 2 and (scope is None or n.parent == scope)]
-            rolled = rollup_edges(ctx.conn, level=2, scope_node=scope, internal_only=bool(scope))
-        else:  # level == 3 (top-level symbols in one focused file)
-            if not scope:
-                files = sorted((n for n in nodes.values() if n.level == 2 and n.kind == "file"), key=lambda n: n.id)
-                scope = files[0].id if files else None
-            focused = [n for n in nodes.values() if n.level == 3 and (scope is None or n.parent == scope)]
-            rolled = rollup_edges(ctx.conn, level=3, scope_node=scope, internal_only=bool(scope))
-
-        focused.sort(key=lambda n: (n.line_start, n.name, n.id))
-        focused_ids = {n.id for n in focused}
-
-        # Breadcrumb chain up to L0
-        breadcrumbs: list[dict[str, Any]] = [{"id": None, "level": 0, "label": "系统 (L0)"}]
-        if scope and scope in nodes:
-            chain: list[Any] = []
-            cur: str | None = scope
-            while cur is not None and cur in nodes:
-                chain.append(nodes[cur])
-                cur = parents.get(cur)
-            for anc in reversed(chain):
-                breadcrumbs.append({"id": anc.id, "level": anc.level, "label": anc.name})
-
-        # Keep edges connecting focused nodes; also surface external neighbors cleanly for context
-        graph_edges: list[dict[str, Any]] = []
-        external_ids: set[str] = set()
-        for e in rolled.cross_edges:
-            if e.src in focused_ids and e.dst in focused_ids:
-                graph_edges.append(
-                    {
-                        "src": e.src,
-                        "dst": e.dst,
-                        "width": e.width,
-                        "raw_count": e.raw_count,
-                        "by_kind": e.by_kind,
-                        "by_confidence": e.by_confidence,
-                    }
-                )
-            elif e.src in focused_ids or e.dst in focused_ids:
-                other = e.dst if e.src in focused_ids else e.src
-                if other in nodes:
-                    external_ids.add(other)
-                    graph_edges.append(
-                        {
-                            "src": e.src,
-                            "dst": e.dst,
-                            "width": e.width,
-                            "raw_count": e.raw_count,
-                            "by_kind": e.by_kind,
-                            "by_confidence": e.by_confidence,
-                        }
-                    )
-
-        def _fmt_node(n: Any, *, external: bool = False) -> dict[str, Any]:
-            sub_cfg = ctx.config.subsystems.get(n.id) if n.kind == "subsystem" else None
-            sub_id = ancestor_at_level(n.id, 1, parents, levels) if levels.get(n.id, 0) >= 1 else ""
-            sub_cfg = sub_cfg or ctx.config.subsystems.get(sub_id)
-            return {
-                "id": n.id,
-                "parent": n.parent,
-                "level": n.level,
-                "kind": n.kind,
-                "lang": n.lang,
-                "name": n.name,
-                "path": n.path,
-                "line_start": n.line_start,
-                "line_end": n.line_end,
-                "is_planned": bool(n.is_planned),
-                "is_external": external,
-                "role": sub_cfg.role if sub_cfg else "",
-                "layer": sub_cfg.layer if sub_cfg else None,
-                "summary": n.summary or "无备注",
-                "issue_count": issue_counts.get(n.id, 0),
-                "can_drill": n.level < 3,
-            }
-
-        out_nodes = [_fmt_node(n, external=False) for n in focused] + [
-            _fmt_node(nodes[eid], external=True) for eid in sorted(external_ids) if eid not in focused_ids
-        ]
-
-        return {
-            "ok": True,
-            "repo": entry.name,
-            "level": level,
-            "scope": scope,
-            "breadcrumbs": breadcrumbs,
-            "nodes": out_nodes,
-            "edges": graph_edges,
-            "total_intra_raw": rolled.total_intra_raw,
-        }
-
-
 def api_card(
     registry: RepoRegistry,
     repo_name: str | None,
@@ -521,7 +390,14 @@ def api_edge_drilldown(
     """Expand an aggregated edge `src -> dst` at `from_level` into exact underlying connections."""
     entry = registry.resolve_repo(repo_name)
     with registry.open_ctx(entry) as ctx:
-        items = drill_down(ctx.conn, src, dst, from_level=from_level, to_level=to_level)
+        _, levels = build_parent_map(ctx.conn)
+        if levels.get(src) != levels.get(dst):
+            # 导图里“文件 ↔ 范围外子系统”两端层级不同，直接列出底层连接
+            items = drill_down_between(ctx.conn, src, dst)
+            to_level = 4
+        else:
+            items = drill_down(ctx.conn, src, dst, from_level=levels.get(src, from_level), to_level=to_level)
+            from_level = levels.get(src, from_level)
         rows: list[dict[str, Any]] = []
         for it in items:
             if isinstance(it, RolledEdge):
@@ -567,40 +443,29 @@ def api_check(
     *,
     stats: bool = False,
 ) -> dict[str, Any]:
-    """Run strictly read-only K1-K8 + planned pre-flight check (zero writes, zero subprocess)."""
-    from codekeel.check.rules import evaluate_rules, validate_yaml_k1
-
+    """返回与 `codekeel check` 相同的检查结果；不写基线，也不写接口锁。"""
     entry = registry.resolve_repo(repo_name)
-    cfg_file = entry.config_path if entry.config_path is not None else (entry.root / "codekeel.yaml")
-    if cfg_file.is_file():
-        k1 = validate_yaml_k1(cfg_file)
-        if k1:
-            return {
-                "ok": False,
-                "repo": entry.name,
-                "summary": {"errors": len(k1), "warnings": 0, "infos": 0},
-                "issues": [i.to_dict() for i in k1],
-                "depth_stats": [],
-            }
+    result, exit_code = registry.query_service(entry).check(stats=stats)
+    data = result.data
+    return {
+        "ok": exit_code == 0,
+        "repo": entry.name,
+        "summary": {
+            "errors": data["summary"]["new_errors"],
+            "baselined": data["summary"]["baselined_errors"],
+            "warnings": data["summary"]["warnings"],
+            "infos": data["summary"]["infos"],
+        },
+        "issues": [*data["new_errors"], *data["baselined_errors"], *data["warnings"], *data["infos"]],
+        "inactive_rules": data["inactive_rules"],
+        "depth_stats": data.get("depth_stats", []),
+    }
 
-    with registry.open_ctx(entry) as ctx:
-        issues = evaluate_rules(ctx.conn, ctx.config, entry.root)
-        err_cnt = sum(1 for i in issues if i.severity == "error")
-        warn_cnt = sum(1 for i in issues if i.severity == "warning")
-        info_cnt = sum(1 for i in issues if i.severity == "info")
-        depth_list: list[dict[str, Any]] = []
-        if stats:
-            from codekeel.check.depth import compute_subsystem_depth
 
-            for sid in sorted(ctx.config.subsystems):
-                depth_list.append(compute_subsystem_depth(ctx.conn, entry.root, sid).to_dict())
-        return {
-            "ok": err_cnt == 0,
-            "repo": entry.name,
-            "summary": {"errors": err_cnt, "warnings": warn_cnt, "infos": info_cnt},
-            "issues": [i.to_dict() for i in issues],
-            "depth_stats": depth_list,
-        }
+def api_advise(registry: RepoRegistry, repo_name: str | None) -> dict[str, Any]:
+    """返回与 `codekeel advise` 相同的架构建议。"""
+    entry = registry.resolve_repo(repo_name)
+    return {"ok": True, "repo": entry.name, **registry.query_service(entry).advise().data}
 
 
 def api_resolve_link(

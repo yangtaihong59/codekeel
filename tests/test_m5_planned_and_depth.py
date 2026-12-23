@@ -5,8 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from codekeel.check import run_check
-from codekeel.view import CodeKeelQueryService
+from codekeel.check.runner import run_check
+from codekeel.service import CodeKeelQueryService
 
 
 def _write(root: Path, rel: str, content: str) -> None:

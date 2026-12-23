@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from codekeel.index.rollup import ancestor_at_level, build_parent_map
+from codekeel.index.rollup import NodeLookup, ancestor_at_level, build_parent_map
 from codekeel.index.schema import NodeRecord
 from codekeel.output import (
     LEVEL_BUDGETS,
@@ -17,6 +16,13 @@ from codekeel.output import (
     sanitize_source_text,
 )
 from codekeel.view.cards import IndexContext, QueryResult, load_all_nodes
+from codekeel.view.impact import (
+    find_unresolved_calls,
+    format_unresolved_site,
+    full_blind_spot_command,
+    is_test_file,
+    possible_callee_scope,
+)
 from codekeel.view.orient import render_candidates, render_not_found, resolve_target
 
 TRACE_EDGE_KINDS: tuple[str, ...] = ("call", "implement", "register", "provide", "consume")
@@ -71,20 +77,27 @@ def _traverse_direction(
     edges_by_key: dict[str, list[sqlite3.Row]],
     parents: dict[str, str | None],
     levels: dict[str, int],
-) -> tuple[list[TraceHop], set[str]]:
-    """Depth-bounded, cycle-safe DFS traversal returning ordered hops and traversed node IDs."""
+) -> tuple[list[TraceHop], set[str], set[str]]:
+    """Depth-bounded, cycle-safe DFS traversal returning ordered hops, visited and expanded node IDs."""
     hops: list[TraceHop] = []
     traversed: set[str] = {root_id}
     expanded: set[str] = set()
+
+    def _subsystem_of(node_id: str) -> str:
+        return ancestor_at_level(node_id, 1, parents, levels) if levels.get(node_id, 0) >= 1 else ""
 
     def _dfs(cur_id: str, depth: int, path_stack: set[str]) -> None:
         if depth > max_depth:
             return
         raw_edges = edges_by_key.get(cur_id, [])
-        # Deterministic, importance-first order (certain before inferred/declared, then path:line)
+        cur_sub = _subsystem_of(cur_id)
+        # Same order as the callers on the L4 card: production code, then other subsystems, then certainty.
+        # Callees keep certainty first: their edges all sit in the caller's own file.
         sorted_edges = sorted(
             raw_edges,
             key=lambda r: (
+                direction == "in" and is_test_file(r["path"]),
+                direction == "in" and _subsystem_of(r["src"]) == cur_sub,
                 _CONF_RANK.get(r["confidence"], 9),
                 r["path"],
                 int(r["line"]),
@@ -96,11 +109,7 @@ def _traverse_direction(
             neighbor = edge["src"] if direction == "in" else edge["dst"]
             is_cycle = neighbor in path_stack
             already_exp = (not is_cycle) and (neighbor in expanded)
-            n_sub = (
-                ancestor_at_level(neighbor, 1, parents, levels)
-                if levels.get(neighbor, 0) >= 1
-                else ""
-            )
+            n_sub = _subsystem_of(neighbor)
             hops.append(
                 TraceHop(
                     direction=direction,
@@ -128,47 +137,29 @@ def _traverse_direction(
 
     expanded.add(root_id)
     _dfs(root_id, 1, {root_id})
-    return hops, traversed
+    return hops, traversed, expanded
 
 
 def _collect_blind_spots(
     conn: sqlite3.Connection,
     nodes: dict[str, NodeRecord],
-    traversed_in: set[str],
+    expanded_in: set[str],
     traversed_out: set[str],
     all_traversed: set[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Collect unresolved calls and parse errors associated with traversed nodes."""
-    unres_seen: dict[tuple[str, str, int, str], dict[str, Any]] = {}
-    in_names = {
-        nodes[nid].name
-        for nid in traversed_in
-        if nid in nodes and nodes[nid].kind in ("function", "method", "class")
-    }
+    """Collect unresolved calls and parse errors associated with traversed nodes.
 
-    for row in conn.execute(
-        "SELECT src, called_name, path, line, reason, candidates FROM unresolved ORDER BY path, line"
-    ).fetchall():
-        matched = False
-        if row["src"] in traversed_out:
-            matched = True
-        elif traversed_in:
-            try:
-                cands = json.loads(row["candidates"]) if row["candidates"] else []
-            except (TypeError, json.JSONDecodeError):
-                cands = []
-            unqual = (row["called_name"] or "").rsplit(".", 1)[-1]
-            if any(c in traversed_in for c in cands) or (unqual and unqual in in_names):
-                matched = True
-        if matched:
-            key = (row["src"], row["path"], int(row["line"]), row["called_name"])
-            unres_seen[key] = {
-                "src": row["src"],
-                "called_name": row["called_name"],
-                "path": row["path"],
-                "line": int(row["line"]),
-                "reason": row["reason"],
-            }
+    Incoming blind spots are those of the nodes whose callers were looked up (`expanded_in`);
+    the outermost callers were only reached, so calls that may target them are not part of the answer.
+    """
+    target_ids: set[str] = set()
+    target_names: set[str] = set()
+    lookup = NodeLookup(conn)
+    for node_id in expanded_in & nodes.keys():
+        ids, names = possible_callee_scope(lookup, nodes[node_id])
+        target_ids |= ids
+        target_names |= names
+    unresolved_list = find_unresolved_calls(conn, target_ids, target_names, from_ids=traversed_out)
 
     traversed_paths = sorted({nodes[nid].path for nid in all_traversed if nid in nodes and nodes[nid].path})
     parse_errors: list[dict[str, str]] = []
@@ -180,7 +171,6 @@ def _collect_blind_spots(
         ).fetchall():
             parse_errors.append({"path": r["path"], "error": r["parse_error"]})
 
-    unresolved_list = sorted(unres_seen.values(), key=lambda u: (u["path"], u["line"], u["called_name"]))
     return unresolved_list, parse_errors
 
 
@@ -217,7 +207,10 @@ def trace_query(
     match_result = resolve_target(ctx.conn, ctx.config, node_query)
     if not match_result.matches:
         return render_not_found(ctx, node_query)
-    if len(match_result.matches) > 1:
+    if match_result.namesakes:
+        # Call chains exist only between symbols, so here the bare word means the symbol.
+        match_result = replace(match_result, matches=match_result.namesakes)
+    if len(match_result.matches) > 1 or match_result.tier == 5:
         return render_candidates(ctx, match_result, command_hint="codekeel trace")
 
     target = match_result.matches[0]
@@ -239,10 +232,11 @@ def trace_query(
     in_hops: list[TraceHop] = []
     out_hops: list[TraceHop] = []
     traversed_in: set[str] = set()
+    expanded_in: set[str] = set()
     traversed_out: set[str] = set()
 
     if direction in ("both", "in"):
-        in_hops, traversed_in = _traverse_direction(
+        in_hops, traversed_in, expanded_in = _traverse_direction(
             root_id=target.id,
             direction="in",
             max_depth=clamped_depth,
@@ -251,7 +245,7 @@ def trace_query(
             levels=levels,
         )
     if direction in ("both", "out"):
-        out_hops, traversed_out = _traverse_direction(
+        out_hops, traversed_out, _ = _traverse_direction(
             root_id=target.id,
             direction="out",
             max_depth=clamped_depth,
@@ -264,7 +258,7 @@ def trace_query(
     unresolved_list, parse_errors = _collect_blind_spots(
         ctx.conn,
         nodes,
-        traversed_in,
+        expanded_in,
         traversed_out,
         all_traversed,
     )
@@ -280,6 +274,10 @@ def trace_query(
         ]
     )
 
+    empty_line = "  无"
+    if target.kind == "subsystem":
+        empty_line = f"  子系统本身没有调用链；它的连接见 codekeel orient {target.id}"
+
     sections: list[TruncatableSection] = []
     if direction in ("both", "in"):
         sections.append(
@@ -289,7 +287,7 @@ def trace_query(
                 items=[_format_hop_line(h) for h in in_hops],
                 follow_up=f"codekeel trace {target.id} --in --depth 1",
                 priority=3,
-                empty_line="  无",
+                empty_line=empty_line,
                 item_unit="条入向边",
             )
         )
@@ -301,7 +299,7 @@ def trace_query(
                 items=[_format_hop_line(h) for h in out_hops],
                 follow_up=f"codekeel trace {target.id} --out --depth 1",
                 priority=2,
-                empty_line="  无",
+                empty_line=empty_line,
                 item_unit="条出向边",
             )
         )
@@ -310,14 +308,14 @@ def trace_query(
     for pe in parse_errors:
         blind_lines.append(f"  解析失败：{pe['path']} ({sanitize_source_text(pe['error'])})")
     for u in unresolved_list:
-        blind_lines.append(f"  {u['path']}:{u['line']}  {u['called_name']}  ({u['reason']})")
+        blind_lines.append(f"  {format_unresolved_site(u)}  ({u['reason']})")
     if blind_lines:
         sections.append(
             TruncatableSection(
                 key="blind_spots",
                 header=f"盲区（无法判定 {len(unresolved_list)}，解析失败 {len(parse_errors)}）",
                 items=blind_lines,
-                follow_up=f"codekeel orient {target.id}",
+                follow_up=full_blind_spot_command(target.id, direction, clamped_depth),
                 priority=1,
                 item_unit="处盲区",
             )

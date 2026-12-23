@@ -8,12 +8,12 @@
     plugin: 'codekeel',
     label: '龙骨',
     icon: 'notes',
-    launchItems: () => [{ hint: '分层代码地图与连接导图', state: { view: 'tree' } }],
+    launchItems: () => [{ hint: '分层代码地图：连接图、依赖矩阵、目录树', state: { view: 'graph' } }],
     create(host) {
       let winState = {
         repo: (host.state && host.state.repo) || '',
-        view: (host.state && host.state.view) || 'tree',
-        level: typeof (host.state && host.state.level) === 'number' ? host.state.level : 0,
+        view: (host.state && host.state.view) || 'graph',
+        level: typeof (host.state && host.state.level) === 'number' ? host.state.level : null,
         scope: (host.state && host.state.scope) || null,
         selectedNode: (host.state && host.state.selectedNode) || null,
       };

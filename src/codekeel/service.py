@@ -1,0 +1,201 @@
+"""命令行、MCP、网页和插件共用的查询服务：把一次请求交给对应的卡片或检查。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from codekeel.check.advice import run_advice
+from codekeel.check.runner import run_check
+from codekeel.index.rollup import ancestor_at_level, build_parent_map
+from codekeel.view.cards import (
+    IndexContext,
+    QueryError,
+    QueryResult,
+    load_all_nodes,
+    open_fresh_index,
+    render_l0,
+    render_l1,
+    render_l2,
+    render_l3,
+    render_l4,
+)
+from codekeel.view.notes_cmd import notes_todo_query
+from codekeel.view.orient import (
+    orient_query,
+    render_candidates,
+    render_node_card,
+    render_not_found,
+    resolve_target,
+)
+from codekeel.view.trace import trace_query
+
+
+class CodeKeelQueryService:
+    """Unified query service backing both `codekeel` CLI and stdio MCP server."""
+
+    def __init__(
+        self,
+        repo_root: str | Path,
+        *,
+        config_path: str | Path | None = None,
+        db_path: str | Path | None = None,
+        readonly_index: bool = False,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.config_path = Path(config_path) if config_path is not None else None
+        self.db_path = Path(db_path) if db_path is not None else None
+        self.readonly_index = readonly_index
+
+    def _open(self):
+        return open_fresh_index(
+            self.repo_root,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
+        )
+
+    def orient(self, query: str) -> QueryResult:
+        """Locate a target via 5-tier matching and render its card (or <= 8 candidates)."""
+        if not query or not query.strip():
+            raise QueryError("orient 需要提供目标或关键词")
+        with self._open() as ctx:
+            return orient_query(ctx, query)
+
+    def zoom(self, node: str | None = None, level: int | None = None) -> QueryResult:
+        """Browse the 5-level architecture map (L0-L4)."""
+        if level is not None and level not in (0, 1, 2, 3, 4):
+            raise QueryError(f"--level 必须是 0..4 之间的整数，收到：{level}")
+
+        with self._open() as ctx:
+            return self._zoom_in_ctx(ctx, node=node, level=level)
+
+    def _zoom_in_ctx(
+        self,
+        ctx: IndexContext,
+        *,
+        node: str | None,
+        level: int | None,
+    ) -> QueryResult:
+        nodes = load_all_nodes(ctx.conn)
+        parents, levels = build_parent_map(ctx.conn)
+
+        # L0 or default empty zoom
+        if level == 0 or (level is None and not node):
+            return render_l0(ctx)
+
+        # L1 with no node -> all subsystems across all zones
+        if level == 1 and not node:
+            return render_l1(ctx, zone_id=None)
+
+        if not node or not node.strip():
+            raise QueryError(f"L{level} 视图需要指定目标节点")
+
+        q = node.strip()
+
+        # Check direct zone match for L1 or unspecified level
+        zone_candidate = q if q.startswith("zone:") else f"zone:{q}"
+        if level == 1 and zone_candidate in nodes and nodes[zone_candidate].kind == "zone":
+            return render_l1(ctx, zone_id=zone_candidate)
+
+        match_result = resolve_target(ctx.conn, ctx.config, q)
+
+        # When level is None and q is an exact zone name with no exact (T1/T2) node match,
+        # open L1 for that zone instead of falling back to prefix candidates.
+        if (
+            level is None
+            and zone_candidate in nodes
+            and nodes[zone_candidate].kind == "zone"
+            and (not match_result.matches or match_result.tier > 2)
+        ):
+            return render_l1(ctx, zone_id=zone_candidate)
+
+        if not match_result.matches:
+            return render_not_found(ctx, q)
+        if len(match_result.matches) > 1 or match_result.tier == 5:
+            return render_candidates(ctx, match_result, command_hint="codekeel zoom")
+
+        target = match_result.matches[0]
+        if level is None:
+            return render_node_card(ctx, target)
+
+        if level == 1:
+            zid = ancestor_at_level(target.id, 0, parents, levels)
+            return render_l1(ctx, zone_id=zid)
+
+        if level == 2:
+            if target.kind == "subsystem":
+                return render_l2(ctx, target.id)
+            if levels.get(target.id, 0) >= 1:
+                sid = ancestor_at_level(target.id, 1, parents, levels)
+                if sid in nodes and nodes[sid].kind == "subsystem":
+                    return render_l2(ctx, sid)
+            raise QueryError(f"节点 {target.id} 无法展开为 L2 子系统卡片")
+
+        if level == 3:
+            if target.kind == "file":
+                return render_l3(ctx, target.id)
+            if target.path and target.path in nodes and nodes[target.path].kind == "file":
+                return render_l3(ctx, target.path)
+            raise QueryError(f"节点 {target.id} 不是文件或文件内符号，无法展示 L3 文件卡片")
+
+        # level == 4
+        if target.kind in ("function", "method", "class", "const", "type", "port", "http", "wsf_type", "wsf_script"):
+            return render_l4(ctx, target.id)
+        raise QueryError(f"节点 {target.id} 不是函数或类，无法展示 L4 卡片")
+
+    def trace(
+        self,
+        node: str,
+        *,
+        direction: str = "both",
+        depth: int = 2,
+    ) -> QueryResult:
+        """Trace incoming/outgoing call chains (depth 1..3) with cycle safety and blind spots."""
+        if not node or not node.strip():
+            raise QueryError("trace 需要指定目标节点")
+        with self._open() as ctx:
+            return trace_query(ctx, node, direction=direction, depth=depth)
+
+    def notes_todo(
+        self,
+        *,
+        subsystem: str | None = None,
+        limit: int = 20,
+    ) -> QueryResult:
+        """List prioritized public symbols used across subsystems that lack a summary note."""
+        with self._open() as ctx:
+            return notes_todo_query(ctx, subsystem=subsystem, limit=limit)
+
+    def check(
+        self,
+        *,
+        since: str | None = None,
+        write_baseline: bool = False,
+        update_lock: bool = False,
+        stats: bool = False,
+        compare_split: str | None = None,
+        subsystem: str | None = None,
+    ) -> tuple[QueryResult, int]:
+        """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, and depth checks."""
+        return run_check(
+            self.repo_root,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
+            since=since,
+            write_baseline_flag=write_baseline,
+            update_lock_flag=update_lock,
+            stats=stats,
+            compare_split=compare_split,
+            subsystem=subsystem,
+        )
+
+    def advise(self, *, subsystem: str | None = None) -> QueryResult:
+        """按架构经典给出四条建议（A1–A4）；只提醒，不影响 check 的结果。"""
+        return run_advice(
+            self.repo_root,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
+            subsystem=subsystem,
+        )
