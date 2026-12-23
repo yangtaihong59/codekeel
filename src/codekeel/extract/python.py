@@ -64,6 +64,8 @@ _ALIAS_CALL_METHODS: frozenset[str] = frozenset(
         "patch",
     }
 )
+# `d.get("key", x)` is far more often a mapping lookup than a route, so these need a "/path" literal.
+_HTTP_VERB_METHODS: frozenset[str] = frozenset({"get", "post", "put", "delete", "patch"})
 _HANDLER_KWARGS: frozenset[str] = frozenset(
     {"handler", "fn", "func", "callback", "endpoint", "run", "setup", "action"}
 )
@@ -77,7 +79,7 @@ _WRITE_SQL_RE = re.compile(
 )
 _READ_SQL_RE = re.compile(r"\bSELECT\b.+\bFROM\b", re.IGNORECASE | re.DOTALL)
 # Bump whenever FileFacts content changes so cached per-file facts are re-extracted.
-FACTS_VERSION = "6"
+FACTS_VERSION = "7"
 
 
 @dataclass(frozen=True)
@@ -187,7 +189,7 @@ class RegisteredAliasFact:
     scope_qualname: str | None
     target_expr: str | None
     alias: str
-    kind: str  # decorator | call | const | dispatch
+    kind: str  # decorator | call | dispatch | content (content = string held by a constant, not a registration)
     line: int
 
 
@@ -581,6 +583,22 @@ def _is_registration_literal(text: str) -> bool:
     return bool(_REG_TOKEN_RE.match(text))
 
 
+def _is_registering_name(name: str) -> bool:
+    return name.lower().lstrip("_").startswith("register") or name in ("command", "tool", "route")
+
+
+def _first_str_arg(call: ast.Call, kwargs: tuple[str, ...]) -> str | None:
+    """String literal passed first positionally, or else through one of `kwargs`."""
+    if call.args:
+        first = call.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return first.value
+    for kw in call.keywords:
+        if kw.arg in kwargs and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value
+    return None
+
+
 def _is_module_const_name(name: str, all_set: set[str]) -> bool:
     if name in ("__all__", "TYPE_CHECKING") or (name.startswith("__") and name.endswith("__")):
         return False
@@ -674,6 +692,7 @@ class _ModuleExtractor:
         self.registrations: list[RegistrationFact] = []
         self.object_hints: list[ObjectHintFact] = []
         self.registered_aliases: list[RegisteredAliasFact] = []
+        self.argparse_commands: dict[tuple[str | None, str], str | None] = {}
         self.name_refs: list[NameRefFact] = []
 
     def extract_module(self, tree: ast.Module) -> None:
@@ -933,6 +952,7 @@ class _ModuleExtractor:
                 for target in stmt.targets:
                     if isinstance(target, ast.Name) and _is_module_const_name(target.id, self.all_set):
                         self._record_module_const(target.id, None, stmt.value, stmt)
+            self._record_argparse_command(stmt, scope_qualname)
             self._handle_assign(
                 stmt,
                 var_bindings=var_bindings,
@@ -1414,15 +1434,9 @@ class _ModuleExtractor:
             )
         )
         for lit, handler in aliases:
-            self.registered_aliases.append(
-                RegisteredAliasFact(
-                    scope_qualname=name,
-                    target_expr=handler or name,
-                    alias=lit,
-                    kind="dispatch" if handler else "const",
-                    line=stmt.lineno,
-                )
-            )
+            self.registered_aliases.append(RegisteredAliasFact(name, name, lit, "content", stmt.lineno))
+            if handler:
+                self.registered_aliases.append(RegisteredAliasFact(None, handler, lit, "dispatch", stmt.lineno))
 
     def _extract_decorators(
         self,
@@ -1452,25 +1466,10 @@ class _ModuleExtractor:
                                 line=dec.lineno,
                             )
                         )
-                        # Extract string route / command / tool name from decorator args
-                        lit: str | None = None
-                        if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
-                            lit = dec.args[0].value
-                        else:
-                            for kw in dec.keywords:
-                                if kw.arg in ("name", "path") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                                    lit = kw.value.value
-                                    break
-                        if lit and _is_registration_literal(lit):
-                            self.registered_aliases.append(
-                                RegisteredAliasFact(
-                                    scope_qualname=scope_qualname,
-                                    target_expr=target_qualname,
-                                    alias=lit,
-                                    kind="decorator",
-                                    line=dec.lineno,
-                                )
-                            )
+                    if dec.func.attr in _DECORATOR_REGISTRATION_METHODS or _is_registering_name(dec.func.attr):
+                        self._record_decorator_alias(dec, scope_qualname, target_qualname)
+                elif isinstance(dec.func, ast.Name) and _is_registering_name(dec.func.id):
+                    self._record_decorator_alias(dec, scope_qualname, target_qualname)
             elif isinstance(dec, ast.Attribute):
                 container = _dotted_name(dec.value)
                 if container and dec.attr in _DECORATOR_REGISTRATION_METHODS:
@@ -1483,6 +1482,24 @@ class _ModuleExtractor:
                             line=dec.lineno,
                         )
                     )
+
+    def _record_decorator_alias(self, dec: ast.Call, scope_qualname: str | None, target_qualname: str) -> None:
+        lit = _first_str_arg(dec, ("name", "path"))
+        if lit and _is_registration_literal(lit):
+            self.registered_aliases.append(
+                RegisteredAliasFact(scope_qualname, target_qualname, lit, "decorator", dec.lineno)
+            )
+
+    def _record_argparse_command(self, stmt: ast.Assign, scope_qualname: str | None) -> None:
+        """Remember `x = sub.add_parser("cmd")` so a later `x.set_defaults(func=h)` can name `h`."""
+        call = stmt.value
+        is_parser = (
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "add_parser"
+        )
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                lit = _first_str_arg(call, ()) if is_parser else None
+                self.argparse_commands[(scope_qualname, target.id)] = lit
 
     def _handle_ann_assign(
         self,
@@ -1670,8 +1687,8 @@ class _ModuleExtractor:
                     dotted = _dotted_name(cur)
                     if dotted:
                         self.name_refs.append(NameRefFact(scope_qualname, dotted, cur.lineno))
-            elif isinstance(cur, ast.Dict) and scope_qualname is not None:
-                # Dispatch dicts inside functions mapping string literals -> callable names
+            elif isinstance(cur, ast.Dict):
+                # Possible dispatch table; the resolver keeps only values that name a repo callable or class.
                 for k, v in zip(cur.keys, cur.values, strict=False):
                     if (
                         isinstance(k, ast.Constant)
@@ -1714,7 +1731,7 @@ class _ModuleExtractor:
         decorated_target: str | None,
     ) -> None:
         arg_names: list[str] = []
-        handler_expr: str | None = None
+        handlers: list[str] = []
         for arg in node.args:
             d = _dotted_name(arg)
             if d:
@@ -1723,8 +1740,8 @@ class _ModuleExtractor:
             d = _dotted_name(kw.value)
             if d:
                 arg_names.append(d)
-                if kw.arg in _HANDLER_KWARGS and handler_expr is None:
-                    handler_expr = d
+                if kw.arg in _HANDLER_KWARGS:
+                    handlers.append(d)
 
         # Extract string-keyed registration aliases from general Python registration calls
         # (add_parser, add_command, register_tool, Route, ToolSpec(name=...), Plugin(name=...)).
@@ -1734,15 +1751,15 @@ class _ModuleExtractor:
                 if isinstance(node.func, ast.Attribute)
                 else (node.func.id if isinstance(node.func, ast.Name) else "")
             )
+            is_alias_call = callee_short in _ALIAS_CALL_METHODS or callee_short in ("Route", "WebSocketRoute")
             reg_lit: str | None = None
-            if callee_short in _ALIAS_CALL_METHODS or callee_short in ("Route", "WebSocketRoute"):
-                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    reg_lit = node.args[0].value
-                if handler_expr is None and len(node.args) >= 2:
-                    handler_expr = _dotted_name(node.args[1])
+            if is_alias_call:
+                reg_lit = _first_str_arg(node, ())
+                # add_command("x", build_parser, run): both callables belong to "x"; the caller picks.
+                handlers += [d for arg in node.args[1:] if (d := _dotted_name(arg))]
             if reg_lit is None and callee_short and (
                 callee_short[0].isupper()
-                or callee_short in _ALIAS_CALL_METHODS
+                or is_alias_call
                 or any(
                     w in callee_short.lower()
                     for w in ("tool", "plugin", "command", "route", "register", "spec", "parser")
@@ -1756,16 +1773,20 @@ class _ModuleExtractor:
                     ):
                         reg_lit = kw.value.value
                         break
+            if callee_short == "set_defaults" and isinstance(node.func, ast.Attribute):
+                parser_name = _dotted_name(node.func.value) or ""
+                reg_lit = self.argparse_commands.get((scope_qualname, parser_name))
+            if callee_short in _HTTP_VERB_METHODS and not (reg_lit or "").startswith("/"):
+                reg_lit = None
             if reg_lit and _is_registration_literal(reg_lit):
-                self.registered_aliases.append(
-                    RegisteredAliasFact(
-                        scope_qualname=scope_qualname,
-                        target_expr=handler_expr or scope_qualname,
-                        alias=reg_lit,
-                        kind="call",
-                        line=node.lineno,
-                    )
+                self.registered_aliases.extend(
+                    RegisteredAliasFact(scope_qualname, handler, reg_lit, "call", node.lineno) for handler in handlers
                 )
+                if is_alias_call and callee_short not in _HTTP_VERB_METHODS and scope_qualname:
+                    # Without a resolvable handler the name still helps to find where it is wired up.
+                    self.registered_aliases.append(
+                        RegisteredAliasFact(scope_qualname, scope_qualname, reg_lit, "content", node.lineno)
+                    )
 
         func = node.func
         if isinstance(func, ast.Name):
