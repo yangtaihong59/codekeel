@@ -1,0 +1,140 @@
+# CodeKeel 自己的架构意图。只写“应该怎样”；实际依赖由工具提取。初稿，待作者审定。
+schema: codekeel.v2
+thesis: 让 AI 代理先看一张可信的代码连接图，再只读需要改的几段源码；不知道的地方必须明说。
+
+library_groups:
+  web: [fastapi, starlette, http]
+  db: [sqlite3]
+  process: [subprocess]
+  parser: [tree_sitter, tree_sitter_typescript]
+
+layers:
+  0: {name: 基础, forbid: [web, process, parser]}
+  1: {name: 提取, forbid: [web, db, process]}
+  2: {name: 连接, forbid: [web, process, parser]}
+  3: {name: 查询与检查, forbid: [web, parser]}
+  4: {name: 入口, forbid: []}
+
+objects:
+  index-db:
+    kind: store
+    owner: base.store
+    aliases: [index.db]
+
+subsystems:
+  base.config:
+    layer: 0
+    role: 适配
+    paths: [src/codekeel/config.py]
+    claim: 读取架构意图，发现源码文件；没有配置时按目录划分，不编造层号与角色。
+    home: [架构意图, 子系统划分]
+  base.output:
+    layer: 0
+    role: 领域
+    paths: [src/codekeel/output.py]
+    claim: 统一执行字节上限与截断提示。
+    home: [字节上限]
+  base.store:
+    layer: 0
+    role: 存储
+    paths: [src/codekeel/index/schema.py]
+    claim: 定义节点、连接等固定数据结构及索引表，是各层交接的唯一格式。
+    home: [索引格式, 节点, 连接]
+
+  extract:
+    layer: 1
+    role: 领域
+    paths: [src/codekeel/extract]
+    claim: 只看单个文件，把源码变成可缓存的事实；不判断跨文件关系。
+    home: [单文件事实, 函数备注]
+    may_use: [base.config, base.store]
+
+  graph.resolve:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve]
+    claim: 把全部文件的事实拼成带可信度的连接；不能唯一确定的记为无法判定。
+    home: [可信度, 无法判定]
+    may_use: [extract, base.config, base.store]
+  graph.rollup:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/index/rollup.py, src/codekeel/check/depth.py]
+    claim: 由底层连接汇总出各层地图与结构事实，不丢失任何连接。
+    home: [逐层汇总, 模块深度]
+  graph.build:
+    layer: 2
+    role: 用例
+    paths: [src/codekeel/index/builder.py]
+    claim: 按文件哈希增量更新索引，结果与删库重建一致。
+    home: [增量更新, 过期检查]
+
+  query.view:
+    layer: 3
+    role: 用例
+    paths: [src/codekeel/view]
+    claim: 定位目标，生成各层卡片、调用链与影响面；索引过期时先更新。
+    home: [定位, 卡片, 影响面]
+  query.check:
+    layer: 3
+    role: 用例
+    paths: [src/codekeel/check]
+    claim: 对照架构意图运行规则，说明哪些规则没有生效。
+    home: [规则, 基线]
+
+  entry.cli:
+    layer: 4
+    role: 接口
+    paths: [src/codekeel/cli.py, src/codekeel/__init__.py]
+    claim: 命令行入口，只解析参数并转交。
+  entry.mcp:
+    layer: 4
+    role: 接口
+    paths: [src/codekeel/mcp_server.py]
+    claim: 通过标准输入输出为 AI 代理提供相同的查询。
+  entry.web:
+    layer: 4
+    role: 接口
+    paths: [src/codekeel/repos.py, src/codekeel/serve.py, src/codekeel/web]
+    claim: 登记多个仓库并限制可读路径，提供只读网页与接口。
+    home: [仓库登记]
+  entry.marglot:
+    layer: 4
+    role: 接口
+    paths: [src/codekeel/marglot_plugin]
+    claim: 接入 Marglot 的薄适配层，不含判断逻辑。
+
+  tooling.scripts:
+    layer: 4
+    role: 工具
+    paths: [scripts]
+    claim: 对比试验脚本，不属于发行内容。
+  tooling.tests:
+    layer: 4
+    role: 工具
+    paths: [tests]
+    claim: 回归测试。
+
+flows:
+  F1a:
+    title: 建图之一：逐个文件提取事实
+    steps:
+      - src/codekeel/index/builder.py::IndexBuilder.build
+      - src/codekeel/extract/python.py::extract_python_file
+  F1b:
+    title: 建图之二：全仓拼成连接
+    steps:
+      - src/codekeel/index/builder.py::IndexBuilder.build
+      - src/codekeel/resolve/python.py::resolve_python_repo
+  F2:
+    title: 定位一个目标
+    steps:
+      - src/codekeel/cli.py::main
+      - src/codekeel/view/__init__.py::CodeKeelQueryService.orient
+      - src/codekeel/view/impact.py::compute_impact
+  F3:
+    title: 检查架构
+    steps:
+      - src/codekeel/cli.py::main
+      - src/codekeel/view/__init__.py::CodeKeelQueryService.check
+      - src/codekeel/check/rules.py::evaluate_rules
