@@ -147,6 +147,7 @@ class ImportFact:
     is_type_only: bool
     is_local: bool
     line: int
+    is_script_only: bool = False  # under `if __name__ == "__main__":`, so importing the file skips it
 
 
 @dataclass(frozen=True)
@@ -438,6 +439,15 @@ def _is_type_checking_test(test: ast.expr) -> tuple[bool, bool]:
     if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
         return True, False
     return False, False
+
+
+def _script_only_lines(tree: ast.Module) -> set[int]:
+    """Lines inside top-level `if __name__ == "__main__":` bodies."""
+    lines: set[int] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "__name__ == '__main__'":
+            lines.update(range(stmt.body[0].lineno, (stmt.body[-1].end_lineno or 0) + 1))
+    return lines
 
 
 def _format_func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -1966,6 +1976,7 @@ def extract_python_source(
     has_all, all_names = _extract_all_names(tree)
     extractor = _ModuleExtractor(rel_path=rel_path, has_all=has_all, all_names=all_names)
     extractor.extract_module(tree)
+    script_lines = _script_only_lines(tree)
 
     return FileFacts(
         path=rel_path,
@@ -1978,7 +1989,9 @@ def extract_python_source(
         has_all=has_all,
         all_names=all_names,
         symbols=_merge_duplicate_symbols(extractor.symbols),
-        imports=tuple(extractor.imports),
+        imports=tuple(
+            replace(imp, is_script_only=True) if imp.line in script_lines else imp for imp in extractor.imports
+        ),
         calls=tuple(extractor.calls),
         type_refs=tuple(extractor.type_refs),
         registrations=tuple(extractor.registrations),

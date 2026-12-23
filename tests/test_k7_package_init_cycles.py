@@ -46,6 +46,19 @@ CASES = {
         cycle=("app/__init__.py", "app/runner.py", "lib_a/__init__.py"),
         says=("lib_a/__init__.py（导入 lib_a/inner/deep.py 时先执行）",),
     ),
+    "只在直接运行时才执行的导入": Case(
+        files={
+            "app/__init__.py": "",
+            "app/a.py": (
+                "from app.b import g\n\ndef f():\n    return g()\n\n"
+                "if __name__ == '__main__':\n    from app.c import h\n    h()\n"
+            ),
+            "app/b.py": "def g():\n    return 1\n",
+            "app/c.py": "from app.a import f\n\ndef h():\n    return f()\n",
+        },
+        imports={"app.a": True, "app.c": True},
+        cycle=(),
+    ),
     "同包兄弟模块互不回头": Case(
         files={
             "pkg/__init__.py": "from pkg.z import f\n",

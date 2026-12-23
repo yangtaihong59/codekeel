@@ -229,7 +229,7 @@ def test_auto_partitioned_marker_and_stale_warning_on_line_1(
 
     monkeypatch.setattr(IndexBuilder, "build", _fail_build)
     fallback_res = CodeKeelQueryService(tmp_path, readonly_index=False).zoom(level=0)
-    assert fallback_res.text.splitlines()[0] == "警告：索引有 2 个文件过期"
+    assert fallback_res.text.splitlines()[0].startswith("警告：索引有 2 个文件过期，更新失败（")
     assert fallback_res.data["stale_count"] == 2
 
 

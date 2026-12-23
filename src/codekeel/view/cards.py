@@ -19,7 +19,7 @@ from codekeel.index.rollup import (
     build_parent_map,
     rollup_edges,
 )
-from codekeel.index.schema import NodeRecord
+from codekeel.index.schema import LOCK_TIMEOUT_S, NodeRecord
 from codekeel.output import (
     LEVEL_BUDGETS,
     SOURCE_DATA_NOTICE,
@@ -117,20 +117,20 @@ def open_fresh_index(
             try:
                 builder.build()
             except (OSError, PermissionError, sqlite3.Error) as exc:
-                if not builder.db_path.exists():
+                if staleness.db_missing:
                     raise QueryError(f"无法创建或更新索引数据库 {builder.db_path}：{exc}") from exc
                 stale_count = staleness.stale_count
                 if stale_count > 0:
-                    stale_warning = f"警告：索引有 {stale_count} 个文件过期"
+                    stale_warning = f"警告：索引有 {stale_count} 个文件过期，更新失败（{exc}）"
                 elif staleness.config_changed:
-                    stale_warning = "警告：索引有 0 个文件过期（配置已变更）"
+                    stale_warning = f"警告：索引有 0 个文件过期（配置已变更），更新失败（{exc}）"
             except Exception as exc:
                 raise QueryError(f"更新索引失败：{exc}") from exc
 
     if not builder.db_path.exists():
         raise QueryError(f"索引数据库不存在：{builder.db_path}")
 
-    conn = sqlite3.connect(f"file:{builder.db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{builder.db_path}?mode=ro", uri=True, timeout=LOCK_TIMEOUT_S)
     conn.row_factory = sqlite3.Row
     try:
         indexed_files = [

@@ -318,12 +318,12 @@ def _dotted_parts(path: str) -> tuple[str, ...]:
     return parts[:-1] if parts[-1] == "__init__" else parts
 
 
-def _python_loads(ctx: RuleContext, edge: dict[str, Any]) -> tuple[str, list[str]]:
-    """返回 `(语句直接要的模块文件, 导入它之前要先执行的各层 __init__.py)`。"""
+def _python_loads(
+    ctx: RuleContext, edge: dict[str, Any], written: list[dict[str, Any]]
+) -> tuple[str, list[str]]:
+    """返回 `(语句直接要的模块文件, 导入它之前要先执行的各层 __init__.py)`；`written` 是该行的导入。"""
     importer = str(edge["src"])
     target = ctx.nodes[edge["dst"]].path
-    _, facts = ctx.facts_by_path[importer]
-    written = [f for f in facts.get("imports", ()) if f["line"] == edge["line"]]
 
     # 连接的终点是名称最终定义处；语句先执行的却是转导链上的第一个文件。
     # 例外是 `from pkg import 子模块`：包里还没有这个属性时，解释器会直接去加载子模块。
@@ -356,7 +356,7 @@ def _python_loads(ctx: RuleContext, edge: dict[str, Any]) -> tuple[str, list[str
 
 
 def _runtime_file_graph(ctx: RuleContext) -> dict[str, dict[str, _Load]]:
-    """`{文件: {导入它时会执行的文件: 由哪条语句引起}}`，只计模块顶层的运行时导入。"""
+    """`{文件: {导入它时会执行的文件: 由哪条语句引起}}`，只计模块顶层、被导入时也执行的导入。"""
     graph: dict[str, dict[str, _Load]] = {}
     for e in ctx.edges:
         if e["kind"] not in ("import", "reexport") or e["confidence"] != "确定":
@@ -368,7 +368,10 @@ def _runtime_file_graph(ctx: RuleContext) -> dict[str, dict[str, _Load]]:
         inits: list[str] = []
         module = ctx.nodes[e["dst"]].path
         if ctx.facts_by_path[src][0] == "python":
-            module, inits = _python_loads(ctx, e)
+            written = [f for f in ctx.facts_by_path[src][1].get("imports", ()) if f["line"] == e["line"]]
+            if written and all(f["is_script_only"] for f in written):
+                continue
+            module, inits = _python_loads(ctx, e, written)
         loads = {module: _Load(int(e["line"]))}
         loads.update((init, _Load(int(e["line"]), module)) for init in inits)
         for dst, load in loads.items():
