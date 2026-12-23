@@ -348,6 +348,143 @@ def _partial_keyword_fallback(
     return tuple(selected)
 
 
+def _row_to_node(row: sqlite3.Row) -> NodeRecord:
+    return NodeRecord(
+        id=row["id"],
+        parent=row["parent"],
+        level=int(row["level"]),
+        kind=row["kind"],
+        lang=row["lang"],
+        path=row["path"],
+        line_start=int(row["line_start"]),
+        line_end=int(row["line_end"]),
+        name=row["name"],
+        signature=row["signature"],
+        is_public=int(row["is_public"]),
+        is_planned=int(row["is_planned"]),
+        summary=row["summary"],
+        summary_source=row["summary_source"],
+    )
+
+
+def _filter_cpp_ctor_shadowing(matches: list[NodeRecord], query: str) -> list[NodeRecord]:
+    """Exclude C++ constructors `Cls::Cls` when `query` uniquely names their enclosing class `Cls`."""
+    cls_ids = {n.id for n in matches if n.kind == "class" and n.lang == "cpp" and n.name == query}
+    if not cls_ids:
+        return matches
+    filtered = [
+        n
+        for n in matches
+        if not (n.lang == "cpp" and n.kind == "method" and n.name == query and n.parent in cls_ids)
+    ]
+    return filtered or matches
+
+
+def _fast_resolve_tier1_tier2(
+    conn: sqlite3.Connection,
+    q: str,
+    norm_q: str,
+) -> MatchResult | None:
+    """Fast SQLite-indexed Tier 1 & Tier 2 resolution (avoids full-table scan on large repos)."""
+    # Tier 1a: Exact node ID
+    tier1: list[NodeRecord] = []
+    if "::" in q or q.startswith(("zone:", "object:", "http:", "wsf_type:", "wsf_script:")):
+        row = conn.execute("SELECT * FROM nodes WHERE id = ?", (q,)).fetchone()
+        if row is not None:
+            tier1.append(_row_to_node(row))
+        elif "::" in q:
+            left, right = q.split("::", 1)
+            norm_id = f"{normalize_rel_path(left)}::{right}"
+            row2 = conn.execute("SELECT * FROM nodes WHERE id = ?", (norm_id,)).fetchone()
+            if row2 is not None:
+                tier1.append(_row_to_node(row2))
+
+    # Tier 1b: `path:line`
+    if not tier1:
+        pl_match = _PATH_LINE_RE.match(q)
+        if pl_match:
+            cand_path = normalize_rel_path(pl_match.group(1))
+            line_no = int(pl_match.group(2))
+            frow = conn.execute(
+                "SELECT * FROM nodes WHERE id = ? AND kind = 'file'", (cand_path,)
+            ).fetchone()
+            if frow is not None:
+                enc_rows = conn.execute(
+                    """
+                    SELECT * FROM nodes
+                    WHERE path = ? AND kind IN ('function', 'method', 'class', 'const')
+                      AND line_start <= ? AND line_end >= ?
+                    """,
+                    (cand_path, line_no, line_no),
+                ).fetchall()
+                if enc_rows:
+                    enclosing = [_row_to_node(r) for r in enc_rows]
+                    best = min(
+                        enclosing,
+                        key=lambda n: (n.line_end - n.line_start, -n.level, -n.line_start, n.id),
+                    )
+                    tier1.append(best)
+                else:
+                    tier1.append(_row_to_node(frow))
+
+    # Tier 1c: Exact normalized file path
+    if not tier1:
+        frow = conn.execute(
+            "SELECT * FROM nodes WHERE id = ? AND kind = 'file'", (norm_q,)
+        ).fetchone()
+        if frow is not None:
+            tier1.append(_row_to_node(frow))
+
+    if tier1:
+        return MatchResult(query=q, tier=1, matches=_rank_matches(conn, tier1))
+
+    # Tier 2: Exact symbol/type/port/const/bridge name or qualname OR exact subsystem name
+    tier2: list[NodeRecord] = []
+    seen_ids: set[str] = set()
+    q_cpp_dot = q.replace("::", ".") if "::" in q else None
+
+    for row in conn.execute("SELECT * FROM nodes WHERE name = ?", (q,)).fetchall():
+        n = _row_to_node(row)
+        if n.kind in ("function", "method", "class", "type", "port", "const", "wsf_type", "wsf_script", "subsystem"):
+            tier2.append(n)
+            seen_ids.add(n.id)
+
+    if not tier2:
+        sub_row = conn.execute(
+            "SELECT * FROM nodes WHERE id = ? AND kind = 'subsystem'", (q,)
+        ).fetchone()
+        if sub_row is not None:
+            n = _row_to_node(sub_row)
+            tier2.append(n)
+            seen_ids.add(n.id)
+
+    # Qualname lookup (`Cls.method` or C++ `Cls::method`) via indexed `name` on trailing segment
+    if "." in q or "::" in q:
+        tail = (q_cpp_dot or q).rsplit(".", 1)[-1]
+        for row in conn.execute("SELECT * FROM nodes WHERE name = ?", (tail,)).fetchall():
+            n = _row_to_node(row)
+            if n.id in seen_ids:
+                continue
+            if n.kind not in ("function", "method", "class", "type", "port", "const", "wsf_type", "wsf_script"):
+                continue
+            qn = _qualname(n)
+            if (
+                qn == q
+                or (q_cpp_dot is not None and (qn == q_cpp_dot or qn.endswith(f"::{q_cpp_dot}")))
+            ):
+                tier2.append(n)
+                seen_ids.add(n.id)
+
+    if tier2:
+        tier2 = _filter_cpp_ctor_shadowing(tier2, q)
+        return MatchResult(
+            query=q,
+            tier=2,
+            matches=_rank_matches(conn, tier2, prefer_non_test="test" not in q.lower()),
+        )
+    return None
+
+
 def resolve_target(
     conn: sqlite3.Connection,
     config: CodeKeelConfig,
@@ -361,9 +498,13 @@ def resolve_target(
     if not q:
         return MatchResult(query=query, tier=0, matches=())
 
+    norm_q = normalize_rel_path(q)
+    fast = _fast_resolve_tier1_tier2(conn, q, norm_q)
+    if fast is not None:
+        return fast
+
     nodes = load_all_nodes(conn)
     aliases_by_node, nodes_by_alias = _load_registered_aliases(conn)
-    norm_q = normalize_rel_path(q)
 
     # ------------------------------------------------------------------
     # Tier 1: Exact node ID (`path::QualName`, `zone:...`, `object:...`, `http:...`),
@@ -372,7 +513,7 @@ def resolve_target(
     # ------------------------------------------------------------------
     tier1: list[NodeRecord] = []
 
-    if "::" in q or q.startswith(("zone:", "object:", "http:")):
+    if "::" in q or q.startswith(("zone:", "object:", "http:", "wsf_type:", "wsf_script:")):
         if q in nodes:
             tier1.append(nodes[q])
         else:
@@ -413,12 +554,18 @@ def resolve_target(
         return MatchResult(query=q, tier=1, matches=_rank_matches(conn, tier1))
 
     # ------------------------------------------------------------------
-    # Tier 2: Exact symbol/type/port/const name (or qualname) OR exact subsystem name
+    # Tier 2: Exact symbol/type/port/const/bridge name (or qualname) OR exact subsystem name
     # ------------------------------------------------------------------
     tier2: list[NodeRecord] = []
+    q_cpp_dot = q.replace("::", ".") if "::" in q else None
     for n in nodes.values():
-        if n.kind in ("function", "method", "class", "type", "port", "const"):
-            if n.name == q or _qualname(n) == q:
+        if n.kind in ("function", "method", "class", "type", "port", "const", "wsf_type", "wsf_script"):
+            qn = _qualname(n)
+            if (
+                n.name == q
+                or qn == q
+                or (q_cpp_dot is not None and (qn == q_cpp_dot or qn.endswith(f"::{q_cpp_dot}")))
+            ):
                 tier2.append(n)
         elif n.kind == "subsystem" and (n.id == q or n.name == q):
             tier2.append(n)
@@ -480,7 +627,19 @@ def resolve_target(
     tier5: list[NodeRecord] = []
     if tokens:
         for n in nodes.values():
-            if n.kind in ("function", "method", "class", "type", "port", "const", "http", "file", "subsystem"):
+            if n.kind in (
+                "function",
+                "method",
+                "class",
+                "type",
+                "port",
+                "const",
+                "http",
+                "wsf_type",
+                "wsf_script",
+                "file",
+                "subsystem",
+            ):
                 primary, path_txt, detail = _node_search_fields(n, config, file_syms, aliases_by_node)
                 haystack = f"{primary} {path_txt} {detail}"
                 if all(tok in haystack or _singularize(tok) in haystack for tok in tokens):
@@ -672,7 +831,7 @@ def render_candidates(
 
 def render_node_card(ctx: IndexContext, node: NodeRecord) -> QueryResult:
     """Dispatch a resolved single node to its natural card level (L4/L3/L2/L1)."""
-    if node.kind in ("function", "method", "class", "type", "port", "const", "http"):
+    if node.kind in ("function", "method", "class", "type", "port", "const", "http", "wsf_type", "wsf_script"):
         return render_l4(ctx, node.id)
     if node.kind == "file":
         return render_l3(ctx, node.id)

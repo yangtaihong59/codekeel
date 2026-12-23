@@ -207,12 +207,342 @@ def _classify_severity(
     return "中", "改前核对全部调用点"
 
 
+def _fetch_node_cached(
+    conn: sqlite3.Connection,
+    node_id: str,
+    cache: dict[str, NodeRecord | None],
+) -> NodeRecord | None:
+    if node_id not in cache:
+        row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        cache[node_id] = _row_to_node(row) if row is not None else None
+    return cache[node_id]
+
+
+def _node_subsystem_sql(
+    conn: sqlite3.Connection,
+    node_id: str,
+    config: CodeKeelConfig,
+    cache: dict[str, NodeRecord | None],
+    path_fallback: str = "",
+) -> str:
+    cur = _fetch_node_cached(conn, node_id, cache)
+    if cur is not None:
+        if cur.level >= 1:
+            while cur.level > 1 and cur.parent is not None:
+                par = _fetch_node_cached(conn, cur.parent, cache)
+                if par is None:
+                    break
+                cur = par
+        return cur.id
+    if path_fallback:
+        sub = config.path_to_subsystem(path_fallback)
+        if sub is not None:
+            return sub
+    return "unassigned"
+
+
+def _is_port_class_sql(
+    conn: sqlite3.Connection,
+    config: CodeKeelConfig,
+    cls_node: NodeRecord,
+    cache: dict[str, NodeRecord | None],
+) -> bool:
+    if cls_node.kind == "port":
+        return True
+    if cls_node.kind != "class":
+        return False
+    sub_id = _node_subsystem_sql(conn, cls_node.id, config, cache, cls_node.path)
+    sub_cfg = config.subsystems.get(sub_id)
+    if sub_cfg is not None and sub_cfg.role == "端口":
+        return True
+    if _PORT_SIG_RE.search(cls_node.signature or ""):
+        return True
+    if _is_abstract_or_protocol_in_facts(conn, cls_node):
+        return True
+    impl_row = conn.execute(
+        "SELECT 1 FROM edges WHERE dst = ? AND kind = 'implement' LIMIT 1",
+        (cls_node.id,),
+    ).fetchone()
+    return impl_row is not None
+
+
+def _compute_impact_fast_l4(
+    conn: sqlite3.Connection,
+    config: CodeKeelConfig,
+    target: NodeRecord,
+) -> ImpactReport:
+    """SQLite-indexed blast-radius computation for L4 symbol/class/bridge targets."""
+    cache: dict[str, NodeRecord | None] = {target.id: target}
+
+    # Direct descendants (at most 1 level below class/port -> methods)
+    target_descendants: set[str] = {target.id}
+    if target.kind in ("class", "port", "type"):
+        for r in conn.execute("SELECT * FROM nodes WHERE parent = ?", (target.id,)).fetchall():
+            child = _row_to_node(r)
+            cache[child.id] = child
+            target_descendants.add(child.id)
+
+    internal_files = (target.path,) if target.path else ()
+    internal_file_set = set(internal_files)
+
+    # 1. `只改内部` — related test files referencing target, descendants, parent class, or file
+    test_ref_targets: set[str] = set(target_descendants)
+    if target.parent and target.kind == "method":
+        test_ref_targets.add(target.parent)
+    if target.path:
+        test_ref_targets.add(target.path)
+
+    related_tests: set[str] = set()
+    ref_list = list(test_ref_targets)
+    for idx in range(0, len(ref_list), 400):
+        chunk = ref_list[idx : idx + 400]
+        ph = ",".join("?" for _ in chunk)
+        for edge in conn.execute(
+            f"SELECT src, path FROM edges WHERE dst IN ({ph})", chunk
+        ).fetchall():
+            src_path = edge["path"] or ""
+            if not src_path:
+                sn = _fetch_node_cached(conn, edge["src"], cache)
+                src_path = sn.path if sn else ""
+            if src_path and src_path not in internal_file_set and is_test_file(src_path):
+                related_tests.add(src_path)
+
+    # 2. `改签名` — 1-hop deduplicated sites across Rules 1..4
+    sites_map: dict[tuple[str, int, str], ImpactSite] = {}
+
+    def _add_site(src_id: str, path: str, line: int, kind: str, reason: str) -> None:
+        eff_path = path
+        if not eff_path:
+            sn = _fetch_node_cached(conn, src_id, cache)
+            eff_path = sn.path if sn else ""
+        eff_line = int(line)
+        sub_id = _node_subsystem_sql(conn, src_id, config, cache, eff_path)
+        key = (eff_path, eff_line, src_id)
+        if key not in sites_map:
+            sites_map[key] = ImpactSite(
+                src=src_id,
+                path=eff_path,
+                line=eff_line,
+                kind=kind,
+                subsystem=sub_id,
+                reason=reason,
+            )
+
+    direct_edges = conn.execute(
+        "SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE dst = ?",
+        (target.id,),
+    ).fetchall()
+
+    # Rule 1: Direct callers, importers, or inheritors of `t`
+    direct_kinds = (
+        _DIRECT_SIG_EDGE_KINDS | {"read"} if target.kind == "const" else _DIRECT_SIG_EDGE_KINDS
+    )
+    for edge in direct_edges:
+        if edge["src"] != target.id and edge["kind"] in direct_kinds:
+            _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "direct")
+
+    # Rule 2: Port class/interface or Port method
+    port_cls_id: str | None = None
+    is_port_target = False
+    if target.kind in ("class", "port") and _is_port_class_sql(conn, config, target, cache):
+        port_cls_id = target.id
+        is_port_target = True
+    elif target.kind == "method" and target.parent:
+        parent_cls = _fetch_node_cached(conn, target.parent, cache)
+        if parent_cls is not None and _is_port_class_sql(conn, config, parent_cls, cache):
+            port_cls_id = parent_cls.id
+            is_port_target = True
+
+    if is_port_target and port_cls_id is not None:
+        port_in_edges = (
+            direct_edges
+            if port_cls_id == target.id
+            else conn.execute(
+                "SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE dst = ?",
+                (port_cls_id,),
+            ).fetchall()
+        )
+        impl_class_ids: set[str] = set()
+        for edge in port_in_edges:
+            if edge["kind"] in ("implement", "inherit"):
+                impl_class_ids.add(edge["src"])
+                if target.kind in ("class", "port"):
+                    _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "port_implementer")
+
+        if target.kind == "method":
+            for impl_cls_id in sorted(impl_class_ids):
+                impl_m_rows = conn.execute(
+                    "SELECT * FROM nodes WHERE parent = ? AND kind = 'method' AND name = ?",
+                    (impl_cls_id, target.name),
+                ).fetchall()
+                if impl_m_rows:
+                    for mr in impl_m_rows:
+                        m = _row_to_node(mr)
+                        cache[m.id] = m
+                        _add_site(m.id, m.path, m.line_start, "implement", "port_implementer")
+                else:
+                    impl_cls = _fetch_node_cached(conn, impl_cls_id, cache)
+                    if impl_cls is not None:
+                        _add_site(
+                            impl_cls.id,
+                            impl_cls.path,
+                            impl_cls.line_start,
+                            "implement",
+                            "port_implementer",
+                        )
+
+            port_cls = _fetch_node_cached(conn, port_cls_id, cache)
+            port_cls_name = port_cls.name if port_cls else ""
+            port_method_ref = f"{port_cls_name}.{target.name}"
+            for edge in port_in_edges:
+                if edge["src"] == target.id or edge["src"] in impl_class_ids:
+                    continue
+                if edge["kind"] in ("call", "use_type"):
+                    _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "port_caller")
+            for edge in conn.execute(
+                "SELECT src, path, line, kind FROM edges WHERE via LIKE ?",
+                (f"%{port_method_ref}%",),
+            ).fetchall():
+                if edge["src"] == target.id or edge["src"] in impl_class_ids:
+                    continue
+                _add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "port_dispatch")
+        else:
+            port_method_ids = [nid for nid in target_descendants if nid != port_cls_id]
+            for idx in range(0, len(port_method_ids), 400):
+                chunk = port_method_ids[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                for edge in conn.execute(
+                    f"SELECT src, path, line, kind FROM edges WHERE dst IN ({ph})", chunk
+                ).fetchall():
+                    if edge["src"] != port_cls_id:
+                        _add_site(
+                            edge["src"], edge["path"], edge["line"], edge["kind"], "port_method_caller"
+                        )
+
+    # Rule 3: Class / Type / Port -> all `use_type` users
+    if target.kind in ("class", "type", "port", "interface"):
+        for edge in direct_edges:
+            if edge["kind"] == "use_type" and edge["src"] != target.id:
+                _add_site(edge["src"], edge["path"], edge["line"], "use_type", "type_user")
+
+    # Rule 4: `http:` / `wsf_type:` / `wsf_script:` bridge nodes & providers
+    if target.id.startswith(("http:", "wsf_type:", "wsf_script:")) or target.kind in (
+        "http",
+        "wsf_type",
+        "wsf_script",
+    ):
+        for edge in direct_edges:
+            if edge["kind"] == "consume":
+                _add_site(edge["src"], edge["path"], edge["line"], "consume", "bridge_consumer")
+    else:
+        provided_bridge_ids = [
+            r["dst"]
+            for r in conn.execute(
+                "SELECT dst FROM edges WHERE src = ? AND kind = 'provide'", (target.id,)
+            ).fetchall()
+        ]
+        if provided_bridge_ids:
+            ph = ",".join("?" for _ in provided_bridge_ids)
+            for edge in conn.execute(
+                f"SELECT src, path, line FROM edges WHERE dst IN ({ph}) AND kind = 'consume'",
+                provided_bridge_ids,
+            ).fetchall():
+                _add_site(edge["src"], edge["path"], edge["line"], "consume", "bridge_consumer")
+
+    sorted_sites = tuple(
+        sorted(sites_map.values(), key=lambda s: (s.subsystem, s.path, s.line, s.src))
+    )
+    sig_files = tuple(sorted({s.path for s in sorted_sites if s.path}))
+    sig_subsystems = tuple(sorted({s.subsystem for s in sorted_sites if s.subsystem}))
+
+    # 3. `无法判定` — indexed unresolved lookup by called_name / candidates
+    unresolved_matches: list[dict[str, Any]] = []
+    match_ids = target_descendants if target.kind == "class" else {target.id}
+    target_unqualified = target.name if target.kind in ("function", "method", "class") else ""
+
+    if target_unqualified:
+        cand_rows = conn.execute(
+            """
+            SELECT src, called_name, path, line, reason, candidates FROM unresolved
+            WHERE called_name = ? OR called_name LIKE ? OR called_name LIKE ? OR called_name LIKE ?
+            """,
+            (
+                target_unqualified,
+                f"%.{target_unqualified}",
+                f"%->{target_unqualified}",
+                f"%::{target_unqualified}",
+            ),
+        ).fetchall()
+        for row in cand_rows:
+            try:
+                cands = json.loads(row["candidates"]) if row["candidates"] else []
+            except (TypeError, json.JSONDecodeError):
+                cands = []
+            called_name = row["called_name"] or ""
+            unqualified = called_name.rsplit(".", 1)[-1].rsplit("->", 1)[-1].rsplit("::", 1)[-1]
+            if any(c in match_ids for c in cands) or unqualified == target_unqualified:
+                unresolved_matches.append(
+                    {
+                        "src": row["src"],
+                        "called_name": called_name,
+                        "path": row["path"],
+                        "line": int(row["line"]),
+                        "reason": row["reason"],
+                    }
+                )
+    unresolved_matches.sort(key=lambda u: (u["path"], u["line"], u["called_name"]))
+
+    inv_row = conn.execute(
+        "SELECT text FROM notes WHERE node_id = ? AND tag = 'Invariant' LIMIT 1",
+        (target.id,),
+    ).fetchone()
+    has_invariant = inv_row is not None
+    invariant_caveat = (
+        "存在 Invariant 约束（作者说明）：若改动可能破坏行为约定，须按「改签名」处理。"
+        if has_invariant
+        else ""
+    )
+
+    severity, advice = _classify_severity(
+        len(sig_files),
+        len(sig_subsystems),
+        len(unresolved_matches),
+    )
+
+    return ImpactReport(
+        target_id=target.id,
+        internal_files=internal_files,
+        related_test_files=tuple(sorted(related_tests)),
+        signature_sites=sorted_sites,
+        signature_files=sig_files,
+        signature_subsystems=sig_subsystems,
+        unresolved_count=len(unresolved_matches),
+        unresolved_locations=tuple(unresolved_matches),
+        severity=severity,
+        advice=advice,
+        has_invariant=has_invariant,
+        invariant_caveat=invariant_caveat,
+    )
+
+
 def compute_impact(
     conn: sqlite3.Connection,
     config: CodeKeelConfig,
     target: NodeRecord,
 ) -> ImpactReport:
     """Compute Section 5.5 Blast Radius (`影响面`) for `target` (1-hop deduplicated)."""
+    if target.kind in (
+        "function",
+        "method",
+        "class",
+        "type",
+        "port",
+        "const",
+        "http",
+        "wsf_type",
+        "wsf_script",
+    ):
+        return _compute_impact_fast_l4(conn, config, target)
     parents, levels = build_parent_map(conn)
     nodes_by_id: dict[str, NodeRecord] = {
         r["id"]: _row_to_node(r) for r in conn.execute("SELECT * FROM nodes").fetchall()
@@ -362,22 +692,26 @@ def compute_impact(
             if edge["dst"] == target.id and edge["kind"] == "use_type" and edge["src"] != target.id:
                 _add_site(edge["src"], edge["path"], edge["line"], "use_type", "type_user")
 
-    # Rule 4: `http:...` endpoint node -> all consumer locations;
-    #         also if target is a backend handler providing `http:...` endpoints -> include all consumers!
-    if target.id.startswith("http:") or target.kind == "http":
+    # Rule 4: `http:...` / `wsf_type:...` / `wsf_script:...` bridge node -> all consumer locations;
+    #         also if target is a provider of such bridge nodes -> include all consumers!
+    if target.id.startswith(("http:", "wsf_type:", "wsf_script:")) or target.kind in (
+        "http",
+        "wsf_type",
+        "wsf_script",
+    ):
         for edge in all_edges:
             if edge["dst"] == target.id and edge["kind"] == "consume":
-                _add_site(edge["src"], edge["path"], edge["line"], "consume", "http_consumer")
+                _add_site(edge["src"], edge["path"], edge["line"], "consume", "bridge_consumer")
     else:
-        provided_http_ids = {
+        provided_bridge_ids = {
             edge["dst"]
             for edge in all_edges
             if edge["src"] == target.id and edge["kind"] == "provide"
         }
-        if provided_http_ids:
+        if provided_bridge_ids:
             for edge in all_edges:
-                if edge["dst"] in provided_http_ids and edge["kind"] == "consume":
-                    _add_site(edge["src"], edge["path"], edge["line"], "consume", "http_consumer")
+                if edge["dst"] in provided_bridge_ids and edge["kind"] == "consume":
+                    _add_site(edge["src"], edge["path"], edge["line"], "consume", "bridge_consumer")
 
     sorted_sites = tuple(
         sorted(sites_map.values(), key=lambda s: (s.subsystem, s.path, s.line, s.src))

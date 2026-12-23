@@ -381,6 +381,210 @@ def parse_tsdoc(
     )
 
 
+_CPP_DECORATIVE_RE = re.compile(r"^[\s*=~#/\-_!@{}]+$")
+_DOXY_TAG_RE = re.compile(r"^[@\\]([A-Za-z][A-Za-z0-9_-]*)\b\s*(.*)$")
+_DOXY_PARAM_RE = re.compile(r"^(?:\[(?:in|out|in,out)\]\s+)?([A-Za-z_][A-Za-z0-9_]*)")
+_DOXY_GROUP_IGNORE: frozenset[str] = frozenset({"name", "ingroup", "defgroup", "addtogroup", "{", "}"})
+
+
+def _strip_cppdoc_with_lines(raw_comment: str, start_line: int) -> list[tuple[int, str]]:
+    """Strip C/C++ `//!`, `///`, `//`, `/** ... */`, `/* ... */` comment markers with line numbers."""
+    raw_lines = raw_comment.expandtabs().splitlines()
+    out: list[tuple[int, str]] = []
+    in_block = False
+    for idx, raw_line in enumerate(raw_lines):
+        s = raw_line.strip()
+        if not s:
+            out.append((start_line + idx, ""))
+            continue
+        if s.startswith(("/**", "/*!")):
+            in_block = True
+            s = s[3:]
+            if "*/" in s:
+                s = s.split("*/", 1)[0]
+                in_block = False
+        elif s.startswith("/*"):
+            in_block = True
+            s = s[2:]
+            if "*/" in s:
+                s = s.split("*/", 1)[0]
+                in_block = False
+        elif in_block:
+            if "*/" in s:
+                s = s.split("*/", 1)[0]
+                in_block = False
+            s = s.lstrip().removeprefix("*")
+        elif s.startswith(("///", "//!")):
+            s = s[3:]
+        elif s.startswith("//"):
+            s = s[2:]
+        s = s.strip()
+        if s.startswith(("@{", "@}", "\\{", "\\}")):
+            continue
+        if s and _CPP_DECORATIVE_RE.match(s):
+            continue
+        out.append((start_line + idx, s))
+    return out
+
+
+def parse_cppdoc(
+    node_id: str,
+    raw_comment: str | None,
+    comment_start_line: int = 1,
+) -> ParsedDocstring:
+    """Parse summary, Doxygen `@brief`/`@param`, and CodeKeel 4-tag notes from C/C++ comments."""
+    if not raw_comment or not raw_comment.strip():
+        return ParsedDocstring(
+            summary="",
+            summary_source="none",
+            notes=(),
+            effects=(),
+            dispatches=(),
+        )
+
+    lines = _strip_cppdoc_with_lines(raw_comment, comment_start_line)
+
+    summary = ""
+    summary_source = "none"
+    notes: list[NoteRecord] = []
+    effects: list[EffectSpec] = []
+    dispatches: list[DispatchSpec] = []
+    doc_params: list[str] = []
+    invalid_effects: list[tuple[int, str]] = []
+
+    i = 0
+    total = len(lines)
+    while i < total:
+        line_no, line = lines[i]
+        if not line:
+            i += 1
+            continue
+
+        doxy = _DOXY_TAG_RE.match(line)
+        if doxy:
+            raw_tag = doxy.group(1).lower()
+            rest = doxy.group(2).strip()
+            if raw_tag in _DOXY_GROUP_IGNORE:
+                i += 1
+                continue
+            if raw_tag == "brief":
+                if rest and not summary:
+                    summary = rest
+                    summary_source = "docstring"
+                i += 1
+                continue
+            if raw_tag == "param":
+                pm = _DOXY_PARAM_RE.match(rest)
+                if pm:
+                    pname = pm.group(1)
+                    if pname not in doc_params:
+                        doc_params.append(pname)
+                i += 1
+                continue
+            if raw_tag in TAG_CANONICAL:
+                tag = TAG_CANONICAL[raw_tag]
+                continuations: list[tuple[int, str]] = []
+                j = i + 1
+                while j < total:
+                    next_no, next_line = lines[j]
+                    if not next_line or _DOXY_TAG_RE.match(next_line) or _TAG_LINE_RE.match(next_line):
+                        break
+                    continuations.append((next_no, next_line))
+                    j += 1
+                if tag in ("Effects", "Dispatches") and not rest and continuations:
+                    for cont_no, cont_text in continuations:
+                        notes.append(NoteRecord(node_id=node_id, tag=tag, text=cont_text, line=cont_no))
+                        if tag == "Effects":
+                            eff = _parse_effect_line(cont_text, cont_no)
+                            if eff is not None:
+                                effects.append(eff)
+                            else:
+                                invalid_effects.append((cont_no, cont_text))
+                        else:
+                            disp = _parse_dispatch_line(cont_text, cont_no)
+                            if disp is not None:
+                                dispatches.append(disp)
+                else:
+                    parts = [rest] if rest else []
+                    parts.extend(ct for _, ct in continuations)
+                    full_text = " ".join(p for p in parts if p).strip()
+                    if full_text:
+                        notes.append(NoteRecord(node_id=node_id, tag=tag, text=full_text, line=line_no))
+                        if tag == "Effects":
+                            eff = _parse_effect_line(full_text, line_no)
+                            if eff is not None:
+                                effects.append(eff)
+                            else:
+                                invalid_effects.append((line_no, full_text))
+                        elif tag == "Dispatches":
+                            disp = _parse_dispatch_line(full_text, line_no)
+                            if disp is not None:
+                                dispatches.append(disp)
+                i = j
+                continue
+            i += 1
+            continue
+
+        colon_tag = _TAG_LINE_RE.match(line)
+        if colon_tag:
+            tag = TAG_CANONICAL[colon_tag.group(1).lower()]
+            rest = colon_tag.group(2).strip()
+            continuations = []
+            j = i + 1
+            while j < total:
+                next_no, next_line = lines[j]
+                if not next_line or _DOXY_TAG_RE.match(next_line) or _TAG_LINE_RE.match(next_line):
+                    break
+                continuations.append((next_no, next_line))
+                j += 1
+            if tag in ("Effects", "Dispatches") and not rest and continuations:
+                for cont_no, cont_text in continuations:
+                    notes.append(NoteRecord(node_id=node_id, tag=tag, text=cont_text, line=cont_no))
+                    if tag == "Effects":
+                        eff = _parse_effect_line(cont_text, cont_no)
+                        if eff is not None:
+                            effects.append(eff)
+                        else:
+                            invalid_effects.append((cont_no, cont_text))
+                    else:
+                        disp = _parse_dispatch_line(cont_text, cont_no)
+                        if disp is not None:
+                            dispatches.append(disp)
+            else:
+                parts = [rest] if rest else []
+                parts.extend(ct for _, ct in continuations)
+                full_text = " ".join(p for p in parts if p).strip()
+                if full_text:
+                    notes.append(NoteRecord(node_id=node_id, tag=tag, text=full_text, line=line_no))
+                    if tag == "Effects":
+                        eff = _parse_effect_line(full_text, line_no)
+                        if eff is not None:
+                            effects.append(eff)
+                        else:
+                            invalid_effects.append((line_no, full_text))
+                    elif tag == "Dispatches":
+                        disp = _parse_dispatch_line(full_text, line_no)
+                        if disp is not None:
+                            dispatches.append(disp)
+            i = j
+            continue
+
+        if not summary:
+            summary = line
+            summary_source = "docstring"
+        i += 1
+
+    return ParsedDocstring(
+        summary=summary,
+        summary_source=summary_source,
+        notes=tuple(notes),
+        effects=tuple(effects),
+        dispatches=tuple(dispatches),
+        documented_params=tuple(doc_params),
+        invalid_effects=tuple(invalid_effects),
+    )
+
+
 def diagnose_callable_notes(
     node_id: str,
     parsed: ParsedDocstring,

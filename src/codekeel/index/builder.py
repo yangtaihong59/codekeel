@@ -14,8 +14,15 @@ from pathlib import Path
 from codekeel.config import (
     CodeKeelConfig,
     discover_source_files,
+    is_cpp_path,
     is_typescript_path,
     load_config,
+)
+from codekeel.extract.cpp import (
+    CPP_FACTS_VERSION,
+    HAS_TREE_SITTER_CPP,
+    CppFileFacts,
+    extract_cpp_file,
 )
 from codekeel.extract.http import resolve_http_interfaces
 from codekeel.extract.python import FACTS_VERSION, FileFacts, extract_python_file
@@ -25,6 +32,7 @@ from codekeel.extract.typescript import (
     TSFileFacts,
     extract_typescript_file,
 )
+from codekeel.extract.wsf_bridge import resolve_wsf_bridge
 from codekeel.index.schema import (
     SCHEMA_VERSION,
     EdgeRecord,
@@ -35,10 +43,11 @@ from codekeel.index.schema import (
     default_db_path,
     open_index_db,
 )
+from codekeel.resolve.cpp import resolve_cpp_repo
 from codekeel.resolve.python import resolve_python_repo
 from codekeel.resolve.typescript import resolve_typescript_repo
 
-COMBINED_FACTS_VERSION = f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}"
+COMBINED_FACTS_VERSION = f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}:cpp{CPP_FACTS_VERSION}"
 
 
 @dataclass(frozen=True)
@@ -102,15 +111,17 @@ class IndexBuilder:
         *,
         extractor: Callable[[Path, str, str], FileFacts] | None = None,
         ts_extractor: Callable[[Path, str, str], TSFileFacts] | None = None,
+        cpp_extractor: Callable[[Path, str, str], CppFileFacts] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.config_path = Path(config_path) if config_path is not None else None
         self.db_path = Path(db_path).resolve() if db_path is not None else default_db_path(self.repo_root)
         self._extractor = extractor
         self._ts_extractor = ts_extractor
+        self._cpp_extractor = cpp_extractor
 
     def _scan_files(self) -> dict[str, str]:
-        rel_paths = discover_source_files(self.repo_root, include_typescript=True)
+        rel_paths = discover_source_files(self.repo_root, include_typescript=True, include_cpp=True)
         return {rel: _sha256_file(self.repo_root / rel) for rel in rel_paths}
 
     def _load_config(self, rel_paths: list[str]) -> CodeKeelConfig:
@@ -166,6 +177,7 @@ class IndexBuilder:
         cfg = self._load_config(rel_paths)
         py_parse_fn = self._extractor if self._extractor is not None else extract_python_file
         ts_parse_fn = self._ts_extractor if self._ts_extractor is not None else extract_typescript_file
+        cpp_parse_fn = self._cpp_extractor if self._cpp_extractor is not None else extract_cpp_file
 
         has_ts_files = any(is_typescript_path(p) for p in current_hashes)
         if has_ts_files and not HAS_TREE_SITTER and self._ts_extractor is None:
@@ -173,6 +185,17 @@ class IndexBuilder:
                 "CodeKeel warning: TypeScript files detected, but optional dependency "
                 "'tree-sitter' / 'tree-sitter-typescript' is not installed "
                 "(install with `pip install 'codekeel[ts]'`). TypeScript files will be recorded "
+                "with parse_error rather than silently skipped."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            sys.stderr.write(msg + "\n")
+
+        has_cpp_files = any(is_cpp_path(p) for p in current_hashes)
+        if has_cpp_files and not HAS_TREE_SITTER_CPP and self._cpp_extractor is None:
+            msg = (
+                "CodeKeel warning: C/C++ files detected, but optional dependency "
+                "'tree-sitter' / 'tree-sitter-cpp' is not installed "
+                "(install with `pip install 'codekeel[cpp]'`). C/C++ files will be recorded "
                 "with parse_error rather than silently skipped."
             )
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
@@ -190,20 +213,23 @@ class IndexBuilder:
 
             py_facts_by_path: dict[str, FileFacts] = {}
             ts_facts_by_path: dict[str, TSFileFacts] = {}
+            cpp_facts_by_path: dict[str, CppFileFacts] = {}
             updated_facts_json: dict[str, tuple[str, str]] = {}
             files_parsed = 0
             files_cached = 0
 
             for rel_path, sha in current_hashes.items():
                 is_ts = is_typescript_path(rel_path)
+                is_cpp = is_cpp_path(rel_path)
                 cached = cached_facts.get(rel_path)
                 if not force and cached is not None and cached[0] == sha:
                     raw_obj = json.loads(cached[1])
+                    payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
                     if is_ts:
-                        payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
                         ts_facts_by_path[rel_path] = TSFileFacts.from_dict(payload)
+                    elif is_cpp:
+                        cpp_facts_by_path[rel_path] = CppFileFacts.from_dict(payload)
                     else:
-                        payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
                         py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
                     files_cached += 1
                 else:
@@ -213,6 +239,13 @@ class IndexBuilder:
                         updated_facts_json[rel_path] = (
                             sha,
                             json.dumps({"lang": "typescript", "facts": tf.to_dict()}, ensure_ascii=True),
+                        )
+                    elif is_cpp:
+                        cf = cpp_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                        cpp_facts_by_path[rel_path] = cf
+                        updated_facts_json[rel_path] = (
+                            sha,
+                            json.dumps({"lang": "cpp", "facts": cf.to_dict()}, ensure_ascii=True),
                         )
                     else:
                         pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
@@ -249,6 +282,26 @@ class IndexBuilder:
                 merged_files.extend(ts_resolved.files)
                 all_parsed_docs.update(ts_resolved.parsed_docs)
 
+            # 2b. Resolve C/C++ if present
+            cpp_nodes_by_id: dict[str, NodeRecord] = {}
+            cpp_scope_to_node_id: dict[tuple[str, str], str] = {}
+            cpp_class_by_qual: dict[str, tuple[str, ...]] = {}
+            cpp_class_by_short: dict[str, tuple[str, ...]] = {}
+            if cpp_facts_by_path:
+                cpp_resolved = resolve_cpp_repo(self.repo_root, cpp_facts_by_path, cfg)
+                for n in cpp_resolved.nodes:
+                    if n.id not in merged_nodes_by_id:
+                        merged_nodes_by_id[n.id] = n
+                    cpp_nodes_by_id[n.id] = n
+                merged_edges.extend(cpp_resolved.edges)
+                merged_unresolved.extend(cpp_resolved.unresolved)
+                merged_notes.extend(cpp_resolved.notes)
+                merged_files.extend(cpp_resolved.files)
+                all_parsed_docs.update(cpp_resolved.parsed_docs)
+                cpp_scope_to_node_id = cpp_resolved.scope_to_node_id
+                cpp_class_by_qual = cpp_resolved.class_by_qual
+                cpp_class_by_short = cpp_resolved.class_by_short
+
             # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
             py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
             http_resolved = resolve_http_interfaces(
@@ -267,6 +320,25 @@ class IndexBuilder:
             merged_edges.extend(http_resolved.edges)
             merged_unresolved.extend(http_resolved.unresolved)
             merged_notes.extend(http_resolved.notes)
+
+            # 4. Resolve AFSIM WSF Type (`wsf_type:`) & UtScript (`wsf_script:`) cross-framework bridges
+            wsf_resolved = resolve_wsf_bridge(
+                self.repo_root,
+                cfg,
+                sorted(py_facts_by_path),
+                py_nodes_by_id,
+                cpp_facts_by_path,
+                cpp_nodes_by_id,
+                cpp_scope_to_node_id,
+                cpp_class_by_qual,
+                cpp_class_by_short,
+            )
+            for n in wsf_resolved.nodes:
+                if n.id not in merged_nodes_by_id:
+                    merged_nodes_by_id[n.id] = n
+            merged_edges.extend(wsf_resolved.edges)
+            merged_unresolved.extend(wsf_resolved.unresolved)
+            merged_notes.extend(wsf_resolved.notes)
 
             final_nodes = list(merged_nodes_by_id.values())
             merged_files.sort(key=lambda f: f.path)

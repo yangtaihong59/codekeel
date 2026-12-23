@@ -1272,19 +1272,52 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
 # ---------------------------------------------------------------------------
 
 
+def _fetch_node_sql(conn: sqlite3.Connection, node_id: str, cache: dict[str, NodeRecord | None]) -> NodeRecord | None:
+    if node_id not in cache:
+        row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        cache[node_id] = row_to_node(row) if row is not None else None
+    return cache[node_id]
+
+
+def _ancestor_at_level_sql(
+    conn: sqlite3.Connection,
+    node_id: str,
+    level: int,
+    cache: dict[str, NodeRecord | None],
+) -> str:
+    cur = _fetch_node_sql(conn, node_id, cache)
+    if cur is None:
+        return "unassigned"
+    while cur.level > level and cur.parent is not None:
+        par = _fetch_node_sql(conn, cur.parent, cache)
+        if par is None:
+            break
+        cur = par
+    return cur.id
+
+
 def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     """Render L4 Function/Method/Class/Constant Card per Section 5.3 & 5.5."""
     conn = ctx.conn
     config = ctx.config
-    nodes = load_all_nodes(conn)
-    parents, levels = build_parent_map(conn)
+    node_cache: dict[str, NodeRecord | None] = {}
 
-    node = nodes.get(node_id)
-    if node is None or node.kind not in ("function", "method", "class", "type", "port", "const", "http"):
+    node = _fetch_node_sql(conn, node_id, node_cache)
+    if node is None or node.kind not in (
+        "function",
+        "method",
+        "class",
+        "type",
+        "port",
+        "const",
+        "http",
+        "wsf_type",
+        "wsf_script",
+    ):
         raise QueryError(f"未找到函数或类节点：{node_id}")
 
-    sub_id = ancestor_at_level(node.id, 1, parents, levels) if levels.get(node.id, 0) >= 1 else "unassigned"
-    sub_node = nodes.get(sub_id)
+    sub_id = _ancestor_at_level_sql(conn, node.id, 1, node_cache) if node.level >= 1 else "unassigned"
+    sub_node = _fetch_node_sql(conn, sub_id, node_cache)
     zone_name = _strip_zone_prefix(sub_node.parent or "") if sub_node else ""
     role, layer = _subsystem_role_layer(config, sub_id)
 
@@ -1314,7 +1347,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         caller_kinds = {"call", "implement", "inherit", "register", "consume", "use_type"}
     elif node.kind == "const":
         caller_kinds = {"read", "import", "reexport"}
-    elif node.kind == "http":
+    elif node.kind in ("http", "wsf_type", "wsf_script"):
         caller_kinds = {"provide", "consume"}
     else:
         caller_kinds = {"call", "register", "consume"}
@@ -1328,8 +1361,8 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     for r in in_rows:
         if r["src"] == node.id:
             continue
-        src_node = nodes.get(r["src"])
-        src_sub = ancestor_at_level(r["src"], 1, parents, levels) if r["src"] in levels else "unassigned"
+        src_node = _fetch_node_sql(conn, r["src"], node_cache)
+        src_sub = _ancestor_at_level_sql(conn, r["src"], 1, node_cache) if src_node is not None else "unassigned"
         is_cross_sub = src_sub != sub_id
         entry = {
             "src": r["src"],
@@ -1385,7 +1418,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     bases_raw: list[dict[str, Any]] = []
     for r in out_rows:
         if r["kind"] in ("read", "write"):
-            dst_node = nodes.get(r["dst"])
+            dst_node = _fetch_node_sql(conn, r["dst"], node_cache)
             obj_name = dst_node.name if dst_node else r["dst"].removeprefix("object:")
             eff_str = f"{r['kind']} {obj_name}"
             if eff_str not in effects:
@@ -1406,7 +1439,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             if key in callees_by_key:
                 callees_by_key[key]["count"] += 1
                 continue
-            dst_node = nodes.get(r["dst"])
+            dst_node = _fetch_node_sql(conn, r["dst"], node_cache)
             entry = {
                 "dst": r["dst"],
                 "dst_name": _short_symbol_label(r["dst"]),
@@ -1432,14 +1465,15 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             via_suffix = f" [via {c['via']}]" if c["via"] else ""
             callee_lines.append(f"  {c['dst_name']}   {loc}   {c['confidence']}{via_suffix}{cnt_suffix}")
 
-    # Class / Port methods
+    # Class / Port methods (indexed lookup via idx_nodes_parent)
     method_lines: list[str] = []
     if node.kind in ("class", "port"):
-        methods = sorted(
-            (n for n in nodes.values() if n.parent == node.id and n.kind == "method"),
-            key=lambda m: (m.line_start, m.name),
-        )
-        for m in methods:
+        method_rows = conn.execute(
+            "SELECT * FROM nodes WHERE parent = ? AND kind = 'method' ORDER BY line_start, name",
+            (node.id,),
+        ).fetchall()
+        for mr in method_rows:
+            m = row_to_node(mr)
             method_lines.append(
                 f"  {m.name}   L{m.line_start}-{m.line_end}   {format_summary(m.summary, max_bytes=80)}"
             )
@@ -1465,8 +1499,10 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     if zone_name:
         pos_parts.append(zone_name)
     pos_parts.append(sub_id)
-    if node.kind == "method" and node.parent and node.parent in nodes:
-        pos_parts.append(nodes[node.parent].name)
+    if node.kind == "method" and node.parent:
+        parent_node = _fetch_node_sql(conn, node.parent, node_cache)
+        if parent_node is not None:
+            pos_parts.append(parent_node.name)
 
     header_lines = [
         sig_line,
