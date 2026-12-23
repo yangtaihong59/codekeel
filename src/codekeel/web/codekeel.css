@@ -75,10 +75,20 @@
 }
 
 .ck-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--ck-text);
   margin-right: 4px;
+}
+
+.ck-brand-mark {
+  width: 18px;
+  height: 18px;
+  flex: none;
 }
 
 .ck-seg {
