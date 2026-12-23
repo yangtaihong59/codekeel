@@ -30,7 +30,13 @@ from codekeel.output import (
     sanitize_source_text,
     truncate_utf8,
 )
-from codekeel.view.impact import compute_impact
+from codekeel.view.impact import (
+    ImpactReport,
+    compute_impact,
+    format_unresolved_site,
+    full_blind_spot_command,
+    is_test_file,
+)
 
 _CONF_RANK: dict[str, int] = {"确定": 0, "推断": 1, "声明": 2}
 _CALLER_KIND_RANK: dict[str, int] = {
@@ -247,6 +253,16 @@ def _has_call_path(
                 visited.add(nxt)
                 queue.append(nxt)
     return False
+
+
+def _signature_file_counts(impact: ImpactReport) -> str:
+    text = f"{len(impact.signature_files)} 个文件"
+    if not impact.signature_test_file_count:
+        return text
+    return (
+        f"{text}（生产 {impact.signature_production_file_count}，"
+        f"测试 {impact.signature_test_file_count}）"
+    )
 
 
 def _short_symbol_label(node_id: str) -> str:
@@ -1364,6 +1380,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
 
     callers_raw.sort(
         key=lambda c: (
+            is_test_file(c["path"]),
             0 if c["cross_subsystem"] else 1,
             _CONF_RANK.get(c["confidence"], 9),
             _CALLER_KIND_RANK.get(c["kind"], 9),
@@ -1373,8 +1390,22 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         )
     )
 
+    # Tests say how well a function is covered, not who depends on it, so they are only counted.
+    # A helper that lives in a test file has no other callers, so there they are the answer.
+    test_callers = (
+        [] if is_test_file(node.path) else [c for c in callers_raw if is_test_file(c["path"])]
+    )
+    test_caller_files = {c["path"] for c in test_callers}
+    listed_callers = callers_raw[: len(callers_raw) - len(test_callers)]
+    callers_header = f"调用方 {len(callers_raw)}"
+    if test_callers:
+        callers_header += (
+            f"（生产 {len(listed_callers)} 处；"
+            f"测试 {len(test_callers)} 处，{len(test_caller_files)} 个文件）"
+        )
+
     caller_lines: list[str] = []
-    for c in callers_raw:
+    for c in listed_callers:
         via_suffix = f" [via {c['via']}]" if c["via"] else ""
         kind_suffix = f" ({c['kind']})" if c["kind"] in ("import", "reexport", "provide", "consume") else ""
         caller_lines.append(
@@ -1511,7 +1542,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
     )
     sig_impact_line = (
         f"  改签名    {len(impact.signature_sites)} 个调用点，"
-        f"{len(impact.signature_files)} 个文件，"
+        f"{_signature_file_counts(impact)}，"
         f"{len(impact.signature_subsystems)} 个子系统{unres_clause}"
     )
     severity_line = f"  评级      {impact.severity}（{impact.advice}）"
@@ -1536,18 +1567,22 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             blind_items.append(f"文件解析失败：{sanitize_source_text(parse_error)}")
         suffix_lines.append(f"盲区    {'；'.join(blind_items)}")
     suffix_lines.extend(impact_lines)
-    suffix_lines.append(
+    next_step_line = (
         f"下一步  打开 {node.path}:{node.line_start}-{node.line_end} | codekeel trace {node.id} --in"
     )
 
     sections: list[TruncatableSection] = [
         TruncatableSection(
             key="callers",
-            header=f"调用方 {len(callers_raw)}",
+            header=callers_header,
             items=caller_lines,
             follow_up=f"codekeel trace {node.id} --in",
-            priority=3,
-            empty_line="  无",
+            priority=4,
+            empty_line=(
+                f"  无生产调用方；查看测试调用方：codekeel trace {node.id} --in"
+                if test_callers
+                else "  无"
+            ),
             max_items=8,
             item_unit="个调用方",
         ),
@@ -1572,6 +1607,26 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
                 item_unit="个成员",
             )
         )
+    if impact.unresolved_locations:
+        # The locations belong to the impact block, so everything above them becomes this header.
+        test_count = sum(is_test_file(u["path"]) for u in impact.unresolved_locations)
+        suffix_lines.append(
+            f"  无法判定的同名调用 {impact.unresolved_count} 处"
+            f"（生产 {impact.unresolved_count - test_count}，测试 {test_count}）"
+        )
+        sections.append(
+            TruncatableSection(
+                key="blind_spots",
+                header="\n".join(suffix_lines),
+                items=[f"    {format_unresolved_site(u)}" for u in impact.unresolved_locations],
+                follow_up=full_blind_spot_command(node.id),
+                priority=3,
+                max_items=6,
+                item_unit="处",
+            )
+        )
+        suffix_lines = []
+    suffix_lines.append(next_step_line)
 
     fitted = fit_to_budget(
         budget=LEVEL_BUDGETS["L4"],
@@ -1600,6 +1655,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         "bases": bases_raw,
         "callers_total": len(callers_raw),
         "callers": callers_raw[:8],
+        "test_callers": {"count": len(test_callers), "file_count": len(test_caller_files)},
         "callees_total": len(callees_raw),
         "callees": callees_raw,
         "impact": impact.to_dict(),
@@ -1654,7 +1710,7 @@ def render_compact_preview(ctx: IndexContext, node: NodeRecord) -> list[str]:
         )
         unres_str = f"；无法判定 {impact.unresolved_count}" if impact.unresolved_count > 0 else ""
         lines.append(
-            f"  影响  评级 {impact.severity}；改签名 {len(impact.signature_files)} 文件/{len(impact.signature_subsystems)} 子系统"
+            f"  影响  评级 {impact.severity}；改签名 {_signature_file_counts(impact)}/{len(impact.signature_subsystems)} 个子系统"
             f"；相关测试 {len(impact.related_test_files)} 个{test_str}{unres_str}"
         )
     elif node.kind == "file":
