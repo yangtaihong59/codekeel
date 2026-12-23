@@ -17,11 +17,6 @@ from codekeel.check.baseline import (
     write_baseline,
     write_lockfile,
 )
-from codekeel.check.depth import (
-    SplitComparison,
-    SubsystemDepthFacts,
-    compute_subsystem_depth,
-)
 from codekeel.check.history import (
     StaleNotePrompt,
     compute_since_stale_notes,
@@ -36,6 +31,11 @@ from codekeel.check.rules import (
     validate_yaml_k1,
 )
 from codekeel.config import ConfigError
+from codekeel.index.depth import (
+    SplitComparison,
+    SubsystemDepthFacts,
+    compute_subsystem_depth,
+)
 from codekeel.view.cards import QueryResult, open_fresh_index
 
 

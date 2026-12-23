@@ -11,14 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codekeel.check.depth import (
+from codekeel.config import is_typescript_path, load_config
+from codekeel.extract.typescript import HAS_TREE_SITTER, extract_typescript_source
+from codekeel.index.builder import IndexBuilder
+from codekeel.index.depth import (
     SplitComparison,
     compare_split_metrics,
     compute_subsystem_depth,
 )
-from codekeel.config import is_typescript_path, load_config
-from codekeel.extract.typescript import HAS_TREE_SITTER, extract_typescript_source
-from codekeel.index.builder import IndexBuilder
 from codekeel.index.schema import open_index_db
 from codekeel.view.cards import QueryError
 

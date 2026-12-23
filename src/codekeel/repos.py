@@ -442,40 +442,23 @@ def api_check(
     *,
     stats: bool = False,
 ) -> dict[str, Any]:
-    """Run strictly read-only K1-K8 + planned pre-flight check (zero writes, zero subprocess)."""
-    from codekeel.check.rules import evaluate_rules, validate_yaml_k1
-
+    """返回与 `codekeel check` 相同的检查结果；不写基线，也不写接口锁。"""
     entry = registry.resolve_repo(repo_name)
-    cfg_file = entry.config_path if entry.config_path is not None else (entry.root / "codekeel.yaml")
-    if cfg_file.is_file():
-        k1 = validate_yaml_k1(cfg_file)
-        if k1:
-            return {
-                "ok": False,
-                "repo": entry.name,
-                "summary": {"errors": len(k1), "warnings": 0, "infos": 0},
-                "issues": [i.to_dict() for i in k1],
-                "depth_stats": [],
-            }
-
-    with registry.open_ctx(entry) as ctx:
-        issues = evaluate_rules(ctx.conn, ctx.config, entry.root)
-        err_cnt = sum(1 for i in issues if i.severity == "error")
-        warn_cnt = sum(1 for i in issues if i.severity == "warning")
-        info_cnt = sum(1 for i in issues if i.severity == "info")
-        depth_list: list[dict[str, Any]] = []
-        if stats:
-            from codekeel.check.depth import compute_subsystem_depth
-
-            for sid in sorted(ctx.config.subsystems):
-                depth_list.append(compute_subsystem_depth(ctx.conn, entry.root, sid).to_dict())
-        return {
-            "ok": err_cnt == 0,
-            "repo": entry.name,
-            "summary": {"errors": err_cnt, "warnings": warn_cnt, "infos": info_cnt},
-            "issues": [i.to_dict() for i in issues],
-            "depth_stats": depth_list,
-        }
+    result, exit_code = registry.query_service(entry).check(stats=stats)
+    data = result.data
+    return {
+        "ok": exit_code == 0,
+        "repo": entry.name,
+        "summary": {
+            "errors": data["summary"]["new_errors"],
+            "baselined": data["summary"]["baselined_errors"],
+            "warnings": data["summary"]["warnings"],
+            "infos": data["summary"]["infos"],
+        },
+        "issues": [*data["new_errors"], *data["baselined_errors"], *data["warnings"], *data["infos"]],
+        "inactive_rules": data["inactive_rules"],
+        "depth_stats": data.get("depth_stats", []),
+    }
 
 
 def api_resolve_link(

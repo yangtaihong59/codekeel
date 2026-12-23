@@ -233,7 +233,9 @@
       const warns = (data.summary && data.summary.warnings) || 0;
       checkPill.classList.toggle('is-ok', errs === 0);
       checkPill.classList.toggle('is-err', errs > 0);
-      checkPill.textContent = errs > 0 ? `K1-K8: ${errs} 错误 / ${warns} 警告` : `K1-K8: 通过 (${warns} 警告)`;
+      const idle = new Set((data.inactive_rules || []).filter((g) => g.status === 'inactive').map((g) => g.rule)).size;
+      const note = idle ? ` · ${idle} 条规则未生效` : '';
+      checkPill.textContent = (errs > 0 ? `检查：${errs} 错误 / ${warns} 警告` : `检查：未发现新增错误`) + note;
     }
 
     async function loadTreeRoot() {
@@ -612,11 +614,18 @@
       const ck = state.checkData;
       if (!ck) return;
       const items = ck.issues || [];
+      const gapHtml = (ck.inactive_rules || []).length
+        ? '<div class="ck-card-section"><h4>没有完全生效的规则</h4>' +
+          ck.inactive_rules
+            .map((g) => `<div>${escHtml(g.rule)} ${g.status === 'inactive' ? '未生效' : '部分未生效'}：${escHtml(g.reason)}</div>`)
+            .join('') +
+          '</div>'
+        : '';
       const rows = items
         .map(
           (i) =>
             `<div style="padding:5px 0;border-bottom:1px solid var(--ck-border)">` +
-            `<span class="ck-badge ${i.severity === 'error' ? 'is-err' : 'is-warn'}">${escHtml(i.rule)} ${escHtml(i.code)}</span> ` +
+            `<span class="ck-badge ${i.severity === "error" && !i.baselined ? "is-err" : i.severity === "info" ? "" : "is-warn"}">${escHtml(i.rule)} ${escHtml(i.code)}</span> ` +
             `<span style="font-family:var(--ck-font-mono);font-size:11.5px">${escHtml(i.src)} → ${escHtml(i.dst)}</span>` +
             `<div style="color:var(--ck-muted);font-size:12px;margin-top:2px">${escHtml(i.message)}</div>` +
             '</div>'
@@ -627,7 +636,8 @@
         `  <div class="ck-card-title">K1-K8 只读规则检查 (${escHtml(state.repo)})</div>`,
         `  <div class="ck-card-sub">错误 ${(ck.summary && ck.summary.errors) || 0} · 警告 ${(ck.summary && ck.summary.warnings) || 0} · 提示 ${(ck.summary && ck.summary.infos) || 0}</div>`,
         '</div>',
-        `<div class="ck-card-section">${rows || '<div class="ck-empty">所有规则检查通过。</div>'}</div>`,
+        gapHtml,
+        `<div class="ck-card-section">${rows || '<div class="ck-empty">已生效的规则未发现问题。</div>'}</div>`,
       ].join('\n');
     }
 

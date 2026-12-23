@@ -18,6 +18,7 @@ from codekeel.repos import (
     RepoLookupError,
     RepoRegistry,
     RepoSecurityError,
+    api_check,
     api_resolve_link,
     resolve_safe_path,
     validate_repo_name,
@@ -268,3 +269,22 @@ def test_frontend_js_syntax_and_marglot_plugin_static_invariants(tmp_path: Path)
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel-core.js").is_file()
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel.js").is_file()
     assert (fake_marglot / "static" / "codekeel.css").is_file()
+
+
+def test_web_check_reports_the_same_result_as_the_cli(tmp_path: Path) -> None:
+    """网页曾自己跑规则：不认基线，也不说明哪些规则没有生效。"""
+    root = tmp_path / "demo"
+    for rel, text in {"a/__init__.py": "", "a/m.py": "def _x():\n    return 1\n", "b/n.py": "from a.m import _x\n"}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    registry = RepoRegistry.from_single_dir(root, db_path=tmp_path / "index.db")
+
+    before = api_check(registry, None)
+    assert before["summary"]["errors"] == 1 and not before["ok"]
+    assert {g["rule"] for g in before["inactive_rules"]} == {"K1", "K2", "K3", "K4", "K5", "K6"}
+    assert not (root / ".codekeel" / "baseline.json").exists()
+
+    registry.query_service(registry.resolve_repo(None)).check(write_baseline=True)
+    after = api_check(registry, None)
+    assert after["ok"] and after["summary"]["baselined"] == 1

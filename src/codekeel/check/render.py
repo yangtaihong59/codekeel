@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from codekeel.check.baseline import BASELINABLE_RULES, LockDiff
-from codekeel.check.depth import SplitComparison, SubsystemDepthFacts
 from codekeel.check.history import StaleNotePrompt
 from codekeel.check.model import CheckIssue, RuleGap
+from codekeel.index.depth import SplitComparison, SubsystemDepthFacts
 from codekeel.output import (
     OUTPUT_LIMIT,
     SOURCE_DATA_NOTICE,

@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codekeel.check.depth import compute_subsystem_depth
 from codekeel.config import CodeKeelConfig, format_position, load_config
 from codekeel.index.builder import IndexBuilder
+from codekeel.index.depth import compute_subsystem_depth
 from codekeel.index.rollup import (
     RolledEdge,
     ancestor_at_level,

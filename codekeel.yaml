@@ -59,7 +59,7 @@ subsystems:
   graph.rollup:
     layer: 2
     role: 领域
-    paths: [src/codekeel/index/rollup.py, src/codekeel/check/depth.py]
+    paths: [src/codekeel/index/rollup.py, src/codekeel/index/depth.py]
     claim: 由底层连接汇总出各层地图与结构事实，不丢失任何连接。
     home: [逐层汇总, 模块深度]
   graph.build:
@@ -137,4 +137,5 @@ flows:
     steps:
       - src/codekeel/cli.py::main
       - src/codekeel/view/__init__.py::CodeKeelQueryService.check
+      - src/codekeel/check/runner.py::run_check
       - src/codekeel/check/rules.py::evaluate_rules
