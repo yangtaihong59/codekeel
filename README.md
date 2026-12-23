@@ -1,5 +1,10 @@
 # CodeKeel（龙骨）
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+  <img src="docs/brand/logo.svg" alt="CodeKeel 龙骨" height="56">
+</picture>
+
 给 AI 编码代理用的代码地图：从整个系统一路展开到单个函数，说明**改哪里、谁在用它、改了会影响什么**，让代理先看图，再只读需要的那几段源码。
 
 支持 Python、TypeScript 与 C/C++。只做静态分析，不执行、不导入被分析的代码，不需要 Node.js。

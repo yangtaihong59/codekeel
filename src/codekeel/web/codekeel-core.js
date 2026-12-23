@@ -32,6 +32,14 @@
     };
   }
 
+  // Same drawing as docs/brand/mark.svg; the trunk follows the theme accent.
+  const BRAND_MARK =
+    '<svg class="ck-brand-mark" viewBox="0 0 64 64" aria-hidden="true">' +
+    '<path fill="none" stroke="currentColor" stroke-width="6.5" stroke-linejoin="round" d="M49 12L28 32L49 52"/>' +
+    '<g fill="currentColor"><circle cx="28" cy="32" r="5"/><circle cx="49" cy="12" r="7.5"/><circle cx="49" cy="52" r="7.5"/></g>' +
+    '<rect fill="var(--ck-accent)" x="9" y="4.5" width="9" height="55" rx="4.5"/>' +
+    '</svg>';
+
   const VIEWS = ['tree', 'graph', 'matrix'];
   const asView = (v) => (VIEWS.includes(v) ? v : 'graph');
 
@@ -84,7 +92,7 @@
     container.dataset.theme = state.theme;
     container.innerHTML = [
       '<div class="ck-toolbar">',
-      '  <span class="ck-brand">龙骨 CodeKeel</span>',
+      '  <span class="ck-brand">' + BRAND_MARK + 'CodeKeel 龙骨</span>',
       opts.hideRepoPicker
         ? ''
         : '  <select class="ck-select ck-repo-select" aria-label="选择仓库"></select>',

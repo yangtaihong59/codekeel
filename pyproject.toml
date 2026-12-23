@@ -46,7 +46,7 @@ where = ["src"]
 namespaces = true
 
 [tool.setuptools.package-data]
-codekeel = ["web/*.js", "web/*.css", "web/*.html"]
+codekeel = ["web/*.js", "web/*.css", "web/*.html", "web/*.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

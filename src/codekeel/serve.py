@@ -33,6 +33,7 @@ _STATIC_FILES: dict[str, tuple[str, str]] = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/codekeel-core.js": ("codekeel-core.js", "application/javascript; charset=utf-8"),
     "/codekeel-graph.js": ("codekeel-graph.js", "application/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/codekeel.css": ("codekeel.css", "text/css; charset=utf-8"),
 }
 
