@@ -234,7 +234,7 @@ def test_readonly_serve_http_endpoints_and_missing_link_status(tmp_path: Path) -
 
 def test_frontend_js_syntax_and_marglot_plugin_static_invariants(tmp_path: Path) -> None:
     web_dir = Path(__file__).resolve().parents[1] / "src" / "codekeel" / "web"
-    for js_file in ("codekeel-core.js", "marglot-codekeel.js"):
+    for js_file in ("codekeel-graph.js", "codekeel-core.js", "marglot-codekeel.js"):
         proc = subprocess.run(
             ["node", "--check", str(web_dir / js_file)],
             capture_output=True,
@@ -263,7 +263,8 @@ def test_frontend_js_syntax_and_marglot_plugin_static_invariants(tmp_path: Path)
     fake_marglot = tmp_path / "marglot_root"
     fake_marglot.mkdir()
     written = install_marglot_assets(fake_marglot)
-    assert len(written) == 3
+    assert len(written) == 4
+    assert (fake_marglot / "static" / "shell" / "apps" / "codekeel-graph.js").is_file()
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel-core.js").is_file()
     assert (fake_marglot / "static" / "shell" / "apps" / "codekeel.js").is_file()
     assert (fake_marglot / "static" / "codekeel.css").is_file()

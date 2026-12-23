@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from codekeel.graph_view import api_graph
 from codekeel.repos import (
     AmbiguousRepoError,
     RepoLookupError,
@@ -18,7 +19,6 @@ from codekeel.repos import (
     api_card,
     api_check,
     api_edge_drilldown,
-    api_graph,
     api_list_repos,
     api_resolve_link,
     api_tree,
@@ -31,6 +31,7 @@ _STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/codekeel-core.js": ("codekeel-core.js", "application/javascript; charset=utf-8"),
+    "/codekeel-graph.js": ("codekeel-graph.js", "application/javascript; charset=utf-8"),
     "/codekeel.css": ("codekeel.css", "text/css; charset=utf-8"),
 }
 
@@ -128,7 +129,7 @@ def create_server(
 
                 if route == "/api/codekeel/graph":
                     lvl_raw = _q("level")
-                    lvl = int(lvl_raw) if lvl_raw is not None else 0
+                    lvl = int(lvl_raw) if lvl_raw is not None else None
                     payload = api_graph(registry, _q("repo"), level=lvl, scope=_q("scope"))
                     self._send_json(HTTPStatus.OK, payload)
                     return

@@ -32,6 +32,9 @@
     };
   }
 
+  const VIEWS = ['tree', 'graph', 'matrix'];
+  const asView = (v) => (VIEWS.includes(v) ? v : 'graph');
+
   function mount(rootEl, adapter) {
     const opts = adapter || {};
     const apiBase = typeof opts.apiBase === 'string' ? opts.apiBase : '/api/codekeel';
@@ -40,9 +43,9 @@
     const state = {
       repo: opts.initialRepo || '',
       repos: [],
-      view: opts.initialView === 'graph' ? 'graph' : 'tree',
+      view: asView(opts.initialView),
       theme: opts.theme || 'obsidian-dark',
-      level: typeof opts.initialLevel === 'number' ? opts.initialLevel : 0,
+      level: typeof opts.initialLevel === 'number' ? opts.initialLevel : null, // null：由后端选择入口层级
       scope: opts.initialScope || null,
       selectedNode: opts.initialNode || null,
       expanded: new Set(),
@@ -56,6 +59,9 @@
       zoom: 1,
       panX: 24,
       panY: 24,
+      showAll: false,
+      showSupport: false,
+      layout: null,
       destroyed: false,
     };
 
@@ -82,8 +88,9 @@
         ? ''
         : '  <select class="ck-select ck-repo-select" aria-label="选择仓库"></select>',
       '  <div class="ck-seg" role="group" aria-label="视图切换">',
-      '    <button type="button" class="ck-btn ck-view-btn" data-view="tree">可折叠树</button>',
-      '    <button type="button" class="ck-btn ck-view-btn" data-view="graph">连接导图</button>',
+      '    <button type="button" class="ck-btn ck-view-btn" data-view="graph">连接图</button>',
+      '    <button type="button" class="ck-btn ck-view-btn" data-view="matrix">依赖矩阵</button>',
+      '    <button type="button" class="ck-btn ck-view-btn" data-view="tree">目录树</button>',
       '  </div>',
       '  <input type="search" class="ck-input ck-search-input" placeholder="orient: 函数名 / 路径 / 概念…" aria-label="orient 搜索">',
       '  <button type="button" class="ck-btn ck-search-btn">定位</button>',
@@ -101,13 +108,16 @@
       '    <div class="ck-subbar">',
       '      <div class="ck-breadcrumbs"></div>',
       '      <div class="ck-graph-controls" hidden>',
+      '        <label class="ck-check"><input type="checkbox" class="ck-show-support"> 测试与工具</label>',
+      '        <label class="ck-check"><input type="checkbox" class="ck-show-all"> 全部连接</label>',
       '        <button type="button" class="ck-btn ck-zoom-out" title="缩小">−</button>',
-      '        <button type="button" class="ck-btn ck-zoom-reset" title="重置视图">100%</button>',
+      '        <button type="button" class="ck-btn ck-zoom-reset" title="适应窗口">100%</button>',
       '        <button type="button" class="ck-btn ck-zoom-in" title="放大">+</button>',
       '      </div>',
       '    </div>',
       '    <div class="ck-tree-scroll"></div>',
       '    <div class="ck-graph-wrap" hidden></div>',
+      '    <div class="ck-graph-legend" hidden></div>',
       '    <div class="ck-drilldown-panel" hidden></div>',
       '  </section>',
       '  <aside class="ck-card-pane" aria-label="节点详情卡片"></aside>',
@@ -124,6 +134,9 @@
     const graphControlsEl = container.querySelector('.ck-graph-controls');
     const treeScrollEl = container.querySelector('.ck-tree-scroll');
     const graphWrapEl = container.querySelector('.ck-graph-wrap');
+    const legendEl = container.querySelector('.ck-graph-legend');
+    const showAllEl = container.querySelector('.ck-show-all');
+    const showSupportEl = container.querySelector('.ck-show-support');
     const drilldownEl = container.querySelector('.ck-drilldown-panel');
     const cardPaneEl = container.querySelector('.ck-card-pane');
 
@@ -139,10 +152,12 @@
       for (const btn of container.querySelectorAll('.ck-view-btn')) {
         btn.classList.toggle('is-active', btn.dataset.view === state.view);
       }
-      const isGraph = state.view === 'graph';
+      const isGraph = state.view !== 'tree';
+      container.dataset.view = state.view;
       treeScrollEl.hidden = isGraph;
       graphWrapEl.hidden = !isGraph;
       graphControlsEl.hidden = !isGraph;
+      legendEl.hidden = !isGraph;
       if (!isGraph) {
         drilldownEl.hidden = true;
       }
@@ -194,6 +209,8 @@
     }
 
     async function refreshRepo() {
+      treeScrollEl.innerHTML = '<div class="ck-empty">正在载入目录…</div>';
+      graphWrapEl.innerHTML = '<div class="ck-empty">正在载入连接图…</div>';
       state.expanded.clear();
       state.treeChildren.clear();
       state.drilldownData = null;
@@ -260,9 +277,10 @@
       const data = await fetchJson('/graph' + qs({ repo: state.repo, level: state.level, scope: state.scope }));
       if (state.destroyed) return;
       state.graphData = data;
-      state.zoom = 1;
-      state.panX = 24;
-      state.panY = 24;
+      if (data.ok) {
+        state.level = data.level;
+        state.scope = data.scope || null;
+      }
       renderBreadcrumbs();
       renderGraph();
       notifyState();
@@ -277,13 +295,13 @@
       }
       renderCard();
       renderTree();
-      renderGraph();
+      applyFocus(null);
       notifyState();
     }
 
     async function loadEdgeDrilldown(edge) {
       state.selectedEdgeKey = `${edge.src}=>${edge.dst}`;
-      renderGraph();
+      applyFocus(null);
       const data = await fetchJson(
         '/edge-drilldown' +
           qs({
@@ -303,19 +321,29 @@
     // ------------------------------------------------------------------
     function renderBreadcrumbs() {
       const crumbs = (state.graphData && state.graphData.breadcrumbs) || [{ id: null, level: 0, label: '系统 (L0)' }];
-      const levelNames = ['L0 大区', 'L1 子系统', 'L2 文件', 'L3 符号'];
       const html = crumbs
         .map((c, idx) => {
           const isLast = idx === crumbs.length - 1;
-          const targetLevel = c.id === null ? 0 : Math.min(3, c.level + 1);
+          const targetLevel = c.id === null ? '' : Math.min(3, c.level + 1);
           return (
             `<button type="button" class="ck-crumb ${isLast ? 'is-current' : ''}" ` +
             `data-crumb-level="${targetLevel}" data-crumb-scope="${escHtml(c.id || '')}">${escHtml(c.label)}</button>`
           );
         })
         .join('<span style="color:var(--ck-muted)">/</span>');
-      const levelTag = `<span class="ck-badge">${escHtml(levelNames[state.level] || 'L' + state.level)}</span>`;
-      breadcrumbsEl.innerHTML = html + ' ' + levelTag;
+      const levelSwitch = state.scope
+        ? `<span class="ck-badge">${escHtml(['大区', '子系统', '文件', '函数与类'][state.level] || '')}</span>`
+        : '<span class="ck-seg ck-seg-small" role="group" aria-label="展示层级">' +
+          ['大区', '子系统']
+            .map((name, lvl) => `<button type="button" class="ck-btn ck-entry-level ${state.level === lvl ? 'is-active' : ''}" data-entry-level="${lvl}">${name}</button>`)
+            .join('') +
+          '</span>';
+      breadcrumbsEl.innerHTML = html + ' ' + levelSwitch;
+    }
+
+    function positionLabel(d) {
+      const layer = typeof d.layer === 'number' ? `第 ${d.layer} 层` : '层未指定';
+      return `${d.role || '角色未指定'} · ${layer}`;
     }
 
     function renderTreeNodes(items) {
@@ -328,8 +356,7 @@
             const isSelected = state.selectedNode === item.id;
             const toggleChar = item.has_children ? (isOpen ? '▾' : '▸') : '·';
             const badges = [];
-            if (item.role) badges.push(`<span class="ck-badge">${escHtml(item.role)} L${escHtml(item.layer)}</span>`);
-            else badges.push(`<span class="ck-badge">L${escHtml(item.level)} ${escHtml(item.kind)}</span>`);
+            if (item.kind === 'subsystem') badges.push(`<span class="ck-badge">${escHtml(positionLabel(item))}</span>`);
             if (item.is_planned) badges.push('<span class="ck-badge is-planned">待建</span>');
             if (item.issue_count > 0) badges.push(`<span class="ck-badge is-err">${item.issue_count} 问题</span>`);
             const drillBtn =
@@ -365,116 +392,101 @@
 
     function renderGraph() {
       const g = state.graphData;
+      legendEl.textContent = '';
+      state.layout = null;
       if (!g || !g.ok) {
         graphWrapEl.innerHTML = `<div class="ck-empty">${escHtml((g && g.error) || '暂无导图数据')}</div>`;
         return;
       }
-      const nodes = g.nodes || [];
-      const edges = g.edges || [];
+      const inner = (g.nodes || []).filter((n) => !n.is_external);
+      // 范围内全是测试时不隐藏，否则会得到一张空图
+      const hideSupport = !state.showSupport && !inner.every((n) => n.is_support);
+      const nodes = (g.nodes || []).filter((n) => !(hideSupport && n.is_support));
+      const shown = new Set(nodes.map((n) => n.id));
+      const edges = (g.edges || []).filter((e) => shown.has(e.src) && shown.has(e.dst));
       if (!nodes.length) {
-        graphWrapEl.innerHTML = '<div class="ck-empty">当前层级无节点。</div>';
+        graphWrapEl.innerHTML = '<div class="ck-empty">当前范围没有可展示的内容。</div>';
         return;
       }
-
-      // Deterministic layered column layout grouped by `layer` (or kind/external)
-      const colMap = new Map();
-      for (const n of nodes) {
-        const colKey = n.is_external ? 99 : typeof n.layer === 'number' ? n.layer : 0;
-        if (!colMap.has(colKey)) colMap.set(colKey, []);
-        colMap.get(colKey).push(n);
+      const lay = global.CodeKeelGraph.layout(nodes, edges, { layers: g.layers });
+      state.layout = lay;
+      if (state.view === 'matrix') {
+        graphWrapEl.innerHTML = global.CodeKeelGraph.renderMatrix(lay, nodes, edges);
+      } else {
+        graphWrapEl.innerHTML = global.CodeKeelGraph.renderSvg(lay, nodes, state.selectedNode);
+        fitGraph();
+        applyFocus(null);
       }
-      const colKeys = [...colMap.keys()].sort((a, b) => a - b);
-      const NODE_W = 210;
-      const NODE_H = 56;
-      const COL_GAP = 100;
-      const ROW_GAP = 22;
+      renderLegend(lay, (g.nodes || []).length - nodes.length);
+    }
 
-      const pos = new Map();
-      colKeys.forEach((ck, ci) => {
-        const colNodes = colMap.get(ck);
-        colNodes.forEach((n, ri) => {
-          pos.set(n.id, {
-            x: 20 + ci * (NODE_W + COL_GAP),
-            y: 20 + ri * (NODE_H + ROW_GAP),
-            w: NODE_W,
-            h: NODE_H,
-          });
-        });
-      });
+    function renderLegend(lay, hiddenNodes) {
+      const count = (kind) => lay.edges.filter((r) => r.kind === kind).length;
+      const parts = [
+        state.view === 'matrix'
+          ? '<span>行使用列；正常依赖都在对角线右上方，数字为连接数</span>'
+          : '<span><i class="ck-key is-main"></i>上方使用下方</span>',
+      ];
+      if (count('cycle')) parts.push(`<span class="is-odd"><i class="ck-key is-cycle"></i>互相依赖 ${count('cycle')} 处</span>`);
+      if (count('upward')) parts.push(`<span class="is-odd"><i class="ck-key is-upward"></i>内层依赖外层 ${count('upward')} 处</span>`);
+      if (state.view === 'graph') {
+        if (count('implied') && !state.showAll) {
+          parts.push(`<span>另有 ${count('implied')} 条连接已收起（两端已有间接路径），选中节点时显示</span>`);
+        }
+        parts.push('<span><i class="ck-key is-out"></i>它使用的</span><span><i class="ck-key is-in"></i>使用它的</span>');
+      }
+      if (hiddenNodes > 0) parts.push(`<span>已隐藏 ${hiddenNodes} 个测试或工具节点</span>`);
+      legendEl.innerHTML = parts.join('');
+    }
 
-      const edgeSvgs = edges
-        .map((e) => {
-          const a = pos.get(e.src);
-          const b = pos.get(e.dst);
-          if (!a || !b) return '';
-          const forward = a.x <= b.x;
-          const x1 = forward ? a.x + a.w : a.x;
-          const y1 = a.y + a.h / 2;
-          const x2 = forward ? b.x : b.x + b.w;
-          const y2 = b.y + b.h / 2;
-          const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
-          const cx1 = forward ? x1 + dx : x1 - dx;
-          const cx2 = forward ? x2 - dx : x2 + dx;
-          const sameCol = a.x === b.x;
-          const d = sameCol
-            ? `M ${a.x + a.w} ${y1} C ${a.x + a.w + 68} ${y1}, ${b.x + b.w + 68} ${y2}, ${b.x + b.w} ${y2}`
-            : `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`;
-          const mx = sameCol ? a.x + a.w + 52 : (x1 + x2) / 2;
-          const my = (y1 + y2) / 2;
-          const strokeW = Math.min(5, 1.4 + Math.log2((e.width || 1) + 1));
-          const conf = e.by_confidence || {};
-          const onlySoft = (conf['确定'] || 0) === 0;
-          const dash = onlySoft ? 'stroke-dasharray="5 3"' : '';
-          const eKey = `${e.src}=>${e.dst}`;
-          const selCls = state.selectedEdgeKey === eKey ? 'is-selected' : '';
-          return (
-            `<g class="ck-edge-group ${selCls}" data-edge-src="${escHtml(e.src)}" data-edge-dst="${escHtml(e.dst)}">` +
-            `  <path class="ck-edge-path" d="${d}" stroke-width="${strokeW.toFixed(2)}" ${dash} marker-end="url(#ck-arrow)"></path>` +
-            `  <rect class="ck-edge-pill" x="${mx - 18}" y="${my - 10}" width="36" height="20"></rect>` +
-            `  <text class="ck-edge-label" x="${mx}" y="${my}">${escHtml(e.width)}</text>` +
-            `</g>`
-          );
-        })
-        .join('\n');
+    /** 缩放到刚好放下整张图；小图不放大，过大的图保留可读下限，由用户拖动查看。 */
+    function fitGraph() {
+      const lay = state.layout;
+      const box = graphWrapEl.getBoundingClientRect();
+      if (!lay || !box.width || !box.height) return;
+      const pad = 20;
+      const fit = Math.min((box.width - pad * 2) / lay.width, (box.height - pad * 2) / lay.height);
+      state.zoom = Math.max(0.55, Math.min(1, fit));
+      state.panX = (box.width - lay.width * state.zoom) / 2;
+      state.panY = Math.max(pad, (box.height - lay.height * state.zoom) / 2);
+      applyViewportTransform();
+    }
 
-      const nodeSvgs = nodes
-        .map((n) => {
-          const p = pos.get(n.id);
-          if (!p) return '';
-          const classes = ['ck-node-group'];
-          if (state.selectedNode === n.id) classes.push('is-selected');
-          if (n.is_planned) classes.push('is-planned');
-          if (n.is_external) classes.push('is-external');
-          const title = n.name.length > 24 ? n.name.slice(0, 23) + '…' : n.name;
-          const metaParts = [];
-          if (n.role) metaParts.push(`${n.role} L${n.layer}`);
-          else metaParts.push(`L${n.level} ${n.kind}`);
-          if (n.is_planned) metaParts.push('待建');
-          if (n.issue_count > 0) metaParts.push(`${n.issue_count} 问题`);
-          const drillHint = n.can_drill && !n.is_external ? ' · 双击下钻' : '';
-          return (
-            `<g class="${classes.join(' ')}" data-graph-node="${escHtml(n.id)}" data-node-level="${n.level}" data-can-drill="${n.can_drill ? '1' : '0'}" transform="translate(${p.x},${p.y})">` +
-            `  <rect class="ck-node-box" width="${p.w}" height="${p.h}"></rect>` +
-            `  <text class="ck-node-title" x="12" y="23">${escHtml(title)}</text>` +
-            `  <text class="ck-node-meta" x="12" y="42">${escHtml(metaParts.join(' · ') + drillHint)}</text>` +
-            `</g>`
-          );
-        })
-        .join('\n');
+    function zoomAt(factor, clientX, clientY) {
+      const box = graphWrapEl.getBoundingClientRect();
+      const x = clientX == null ? box.width / 2 : clientX - box.left;
+      const y = clientY == null ? box.height / 2 : clientY - box.top;
+      const next = Math.max(0.25, Math.min(2.5, state.zoom * factor));
+      state.panX = x - ((x - state.panX) * next) / state.zoom;
+      state.panY = y - ((y - state.panY) * next) / state.zoom;
+      state.zoom = next;
+      applyViewportTransform();
+    }
 
-      graphWrapEl.innerHTML = [
-        '<svg class="ck-svg" role="img" aria-label="CodeKeel 分层连接导图">',
-        '  <defs>',
-        '    <marker id="ck-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">',
-        '      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="currentColor" style="color:var(--ck-edge-certain)"></path>',
-        '    </marker>',
-        '  </defs>',
-        `  <g class="ck-viewport" transform="translate(${state.panX},${state.panY}) scale(${state.zoom})">`,
-        edgeSvgs,
-        nodeSvgs,
-        '  </g>',
-        '</svg>',
-      ].join('\n');
+    /** 突出一个节点的上下游；hoverId 为空时回到当前选中项。只改样式，不重画。 */
+    function applyFocus(hoverId) {
+      const svg = graphWrapEl.querySelector('.ck-svg');
+      if (!svg) return;
+      svg.classList.toggle('is-all', state.showAll);
+      const nodeEls = [...svg.querySelectorAll('.ck-node')];
+      const has = (id) => id && nodeEls.some((el) => el.dataset.graphNode === id);
+      const focus = has(hoverId) ? hoverId : has(state.selectedNode) ? state.selectedNode : null;
+      const near = new Set([focus]);
+      for (const el of svg.querySelectorAll('.ck-edge')) {
+        const { edgeSrc, edgeDst } = el.dataset;
+        const out = focus !== null && edgeSrc === focus;
+        const inc = focus !== null && edgeDst === focus;
+        if (out) near.add(edgeDst);
+        if (inc) near.add(edgeSrc);
+        el.classList.toggle('is-out', out);
+        el.classList.toggle('is-in', inc);
+        el.classList.toggle('is-picked', `${edgeSrc}=>${edgeDst}` === state.selectedEdgeKey);
+      }
+      svg.classList.toggle('has-focus', focus !== null);
+      for (const el of nodeEls) {
+        el.classList.toggle('is-near', near.has(el.dataset.graphNode));
+        el.classList.toggle('is-selected', el.dataset.graphNode === state.selectedNode);
+      }
     }
 
     function applyViewportTransform() {
@@ -540,9 +552,9 @@
         return;
       }
       const d = res.data || {};
-      const title = d.signature || d.id || d.zone || res.level || '系统概览';
+      const title = d.signature || d.id || d.zone || '系统总览';
       const loc = d.path ? `${d.path}${d.line_start ? ':' + d.line_start + '-' + d.line_end : ''}` : '';
-      const meta = [res.level, d.role ? `${d.role} · 第 ${d.layer} 层` : '', loc].filter(Boolean).join('   ');
+      const meta = [res.level, 'role' in d ? positionLabel(d) : '', loc].filter(Boolean).join('   ');
 
       const issuesHtml =
         res.issues && res.issues.length
@@ -626,7 +638,7 @@
       repoSelect.addEventListener('change', () => {
         if (repoSelect.value) {
           state.repo = repoSelect.value;
-          state.level = 0;
+          state.level = null;
           state.scope = null;
           state.selectedNode = null;
           void refreshRepo();
@@ -648,8 +660,9 @@
 
       const viewBtn = t.closest('.ck-view-btn');
       if (viewBtn) {
-        state.view = viewBtn.dataset.view === 'graph' ? 'graph' : 'tree';
+        state.view = asView(viewBtn.dataset.view);
         updateViewButtons();
+        renderGraph();
         notifyState();
         return;
       }
@@ -680,9 +693,17 @@
 
       const crumbBtn = t.closest('.ck-crumb');
       if (crumbBtn) {
-        const lvl = Number(crumbBtn.dataset.crumbLevel || 0);
+        const lvl = crumbBtn.dataset.crumbLevel === '' ? null : Number(crumbBtn.dataset.crumbLevel);
+        state.selectedNode = null;
         const sc = crumbBtn.dataset.crumbScope || null;
         void loadGraph(lvl, sc);
+        return;
+      }
+
+      const entryLevel = t.closest('.ck-entry-level');
+      if (entryLevel) {
+        state.selectedNode = null;
+        void loadGraph(Number(entryLevel.dataset.entryLevel), null);
         return;
       }
 
@@ -690,7 +711,7 @@
       if (closeDd) {
         drilldownEl.hidden = true;
         state.selectedEdgeKey = null;
-        renderGraph();
+        applyFocus(null);
         return;
       }
 
@@ -700,7 +721,7 @@
         return;
       }
 
-      const edgeGroup = t.closest('.ck-edge-group');
+      const edgeGroup = t.closest('[data-edge-src]');
       if (edgeGroup && edgeGroup.dataset.edgeSrc && edgeGroup.dataset.edgeDst) {
         void loadEdgeDrilldown({
           src: edgeGroup.dataset.edgeSrc,
@@ -709,35 +730,42 @@
         return;
       }
 
-      const graphNode = t.closest('.ck-node-group');
+      const graphNode = t.closest('.ck-node');
       if (graphNode && graphNode.dataset.graphNode) {
         state.selectedNode = graphNode.dataset.graphNode;
         void loadCard({ node: graphNode.dataset.graphNode });
         return;
       }
 
-      if (t.closest('.ck-zoom-in')) {
-        state.zoom = Math.min(2.5, +(state.zoom + 0.15).toFixed(2));
-        applyViewportTransform();
-        return;
-      }
-      if (t.closest('.ck-zoom-out')) {
-        state.zoom = Math.max(0.4, +(state.zoom - 0.15).toFixed(2));
-        applyViewportTransform();
-        return;
-      }
-      if (t.closest('.ck-zoom-reset')) {
-        state.zoom = 1;
-        state.panX = 24;
-        state.panY = 24;
-        applyViewportTransform();
+      if (t.closest('.ck-zoom-in')) return zoomAt(1.2);
+      if (t.closest('.ck-zoom-out')) return zoomAt(1 / 1.2);
+      if (t.closest('.ck-zoom-reset')) return fitGraph();
+      if (t.closest('.ck-svg') && !dragged && state.selectedNode) {
+        state.selectedNode = null;
+        applyFocus(null);
+        notifyState();
       }
     });
+
+    showAllEl.addEventListener('change', () => {
+      state.showAll = showAllEl.checked;
+      renderGraph();
+    });
+    showSupportEl.addEventListener('change', () => {
+      state.showSupport = showSupportEl.checked;
+      renderGraph();
+    });
+
+    graphWrapEl.addEventListener('mouseover', (ev) => {
+      const node = ev.target instanceof Element && ev.target.closest('.ck-node');
+      applyFocus(node ? node.dataset.graphNode : null);
+    });
+    graphWrapEl.addEventListener('mouseleave', () => applyFocus(null));
 
     graphWrapEl.addEventListener('dblclick', (ev) => {
       const t = ev.target;
       if (!(t instanceof Element)) return;
-      const gn = t.closest('.ck-node-group');
+      const gn = t.closest('.ck-node');
       if (gn && gn.dataset.graphNode && gn.dataset.canDrill === '1') {
         const nextLevel = Math.min(3, Number(gn.dataset.nodeLevel || 0) + 1);
         void loadGraph(nextLevel, gn.dataset.graphNode);
@@ -746,15 +774,17 @@
 
     // Pan & wheel zoom on SVG canvas
     let panning = false;
+    let dragged = false; // 拖动结束时也会触发 click，不能当成“点空白取消选中”
     let panStartX = 0;
     let panStartY = 0;
     let originX = 0;
     let originY = 0;
     graphWrapEl.addEventListener('mousedown', (ev) => {
-      if (ev.target instanceof Element && (ev.target.closest('.ck-node-group') || ev.target.closest('.ck-edge-group'))) {
+      if (ev.target instanceof Element && ev.target.closest('.ck-node, .ck-edge, .ck-dsm-scroll')) {
         return;
       }
       panning = true;
+      dragged = false;
       panStartX = ev.clientX;
       panStartY = ev.clientY;
       originX = state.panX;
@@ -763,6 +793,7 @@
     });
     const onMouseMove = (ev) => {
       if (!panning) return;
+      if (Math.abs(ev.clientX - panStartX) + Math.abs(ev.clientY - panStartY) > 4) dragged = true;
       state.panX = originX + (ev.clientX - panStartX);
       state.panY = originY + (ev.clientY - panStartY);
       applyViewportTransform();
@@ -778,10 +809,9 @@
     graphWrapEl.addEventListener(
       'wheel',
       (ev) => {
+        if (state.view !== 'graph') return;
         ev.preventDefault();
-        const delta = ev.deltaY < 0 ? 0.1 : -0.1;
-        state.zoom = Math.max(0.4, Math.min(2.5, +(state.zoom + delta).toFixed(2)));
-        applyViewportTransform();
+        zoomAt(ev.deltaY < 0 ? 1.12 : 1 / 1.12, ev.clientX, ev.clientY);
       },
       { passive: false }
     );
@@ -797,6 +827,10 @@
     });
     checkPill.addEventListener('click', renderCheckPanel);
 
+    // 窗口大小变化后重新适应；用户手动缩放过也照此处理，保证整张图可见
+    const resizeWatch = new ResizeObserver(() => fitGraph());
+    resizeWatch.observe(graphWrapEl);
+
     updateViewButtons();
     void loadRepos();
 
@@ -804,15 +838,16 @@
       async setRepo(repoName) {
         if (!repoName || repoName === state.repo) return;
         state.repo = repoName;
-        state.level = 0;
+        state.level = null;
         state.scope = null;
         state.selectedNode = null;
         if (repoSelect) repoSelect.value = repoName;
         await refreshRepo();
       },
       setView(view) {
-        state.view = view === 'graph' ? 'graph' : 'tree';
+        state.view = asView(view);
         updateViewButtons();
+        renderGraph();
         notifyState();
       },
       async openTarget(target) {
@@ -849,6 +884,7 @@
       },
       destroy() {
         state.destroyed = true;
+        resizeWatch.disconnect();
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
         container.remove();

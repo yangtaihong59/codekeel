@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from codekeel.graph_view import api_graph
 from codekeel.repos import (
     AmbiguousRepoError,
     RepoLookupError,
@@ -15,7 +16,6 @@ from codekeel.repos import (
     api_card,
     api_check,
     api_edge_drilldown,
-    api_graph,
     api_list_repos,
     api_resolve_link,
     api_tree,
@@ -26,6 +26,7 @@ from codekeel.view.cards import load_all_nodes
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 MARGLOT_ASSET_MAP: tuple[tuple[str, str], ...] = (
+    ("codekeel-graph.js", "static/shell/apps/codekeel-graph.js"),
     ("codekeel-core.js", "static/shell/apps/codekeel-core.js"),
     ("marglot-codekeel.js", "static/shell/apps/codekeel.js"),
     ("codekeel.css", "static/codekeel.css"),
@@ -90,7 +91,7 @@ def setup(ctx: Any) -> None:
             return _call(lambda: api_tree(_get_registry(), repo, parent=parent))
 
         @app.get("/api/codekeel/graph")
-        def get_graph(repo: str | None = None, level: int = 0, scope: str | None = None) -> dict[str, Any]:
+        def get_graph(repo: str | None = None, level: int | None = None, scope: str | None = None) -> dict[str, Any]:
             return _call(lambda: api_graph(_get_registry(), repo, level=level, scope=scope))
 
         @app.get("/api/codekeel/card")
@@ -243,6 +244,7 @@ def setup(ctx: Any) -> None:
         query=("symbol",),
         resolve=resolve_link,
     )
+    ctx.add_script("static/shell/apps/codekeel-graph.js")
     ctx.add_script("static/shell/apps/codekeel-core.js")
     ctx.add_script("static/shell/apps/codekeel.js")
     ctx.add_style("static/codekeel.css")

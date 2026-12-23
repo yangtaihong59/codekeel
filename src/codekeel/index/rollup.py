@@ -206,6 +206,24 @@ def drill_down_raw(
     return tuple(matched)
 
 
+def drill_down_between(
+    conn: sqlite3.Connection,
+    src_ancestor: str,
+    dst_ancestor: str,
+) -> tuple[DrillDownEdge, ...]:
+    """列出两个节点之间的全部底层连接；两端可以处在不同层级。"""
+    parents, _ = build_parent_map(conn)
+    matched = [
+        DrillDownEdge(src=src, dst=dst, kind=kind, confidence=conf, path=path, line=int(line), via=via)
+        for src, dst, kind, conf, path, line, via in conn.execute(
+            "SELECT src, dst, kind, confidence, path, line, via FROM edges"
+        )
+        if _is_descendant_or_self(src, src_ancestor, parents)
+        and _is_descendant_or_self(dst, dst_ancestor, parents)
+    ]
+    return tuple(sorted(matched, key=lambda e: (e.path, e.line, e.src, e.dst, e.kind)))
+
+
 def drill_down(
     conn: sqlite3.Connection,
     src_ancestor: str,
