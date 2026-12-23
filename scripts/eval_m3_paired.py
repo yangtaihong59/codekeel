@@ -7,9 +7,9 @@ screen   Find fail-to-pass (F2P) tests of a historical commit and a 1-minimal
          ground-truth file set (greedy per-file reversion).
 prepare  Build leak-free task bases from parent commits (single-commit git repo,
          no future history), prebuilt CodeKeel index, static manifest for Arm 2.
-run      Execute real `pi` agent trials (3 arms x N tasks x R repeats) with
-         bounded concurrency in isolated /tmp sandboxes.
-score    Parse `pi --mode json` events + final diff + held-out pytest per trial.
+run      Execute real agent trials (3 arms x N tasks x R repeats) with bounded
+         concurrency in per-trial copies. `M3_AGENT` picks `pi` (default) or `agy`.
+score    Parse the agent's JSON events + final diff + held-out pytest per trial.
 report   Aggregate per-task means, paired medians, bootstrap CIs, Wilcoxon.
 
 All sandboxes live under EVAL_ROOT (default /tmp/codekeel_m3_eval). Live
@@ -38,9 +38,11 @@ from typing import Any
 
 EVAL_ROOT = Path(os.environ.get("M3_EVAL_ROOT", "/tmp/codekeel_m3_eval"))
 VENV = EVAL_ROOT / "venv"
+AGENT = os.environ.get("M3_AGENT", "pi")  # pi | agy
 PI_BIN = os.environ.get("M3_PI_BIN", "/home/user/.local/bin/pi")
-MODEL = "deepseek/deepseek-flash"
-THINKING = "low"
+AGY_BIN = os.environ.get("M3_AGY_BIN", "agy-mihomo")
+MODEL = os.environ.get("M3_MODEL", "deepseek/deepseek-flash" if AGENT == "pi" else "gemini-4-neon-high")
+THINKING = "low" if AGENT == "pi" else MODEL.rsplit("-", 1)[-1]
 ARMS = ("grep_read", "static_manifest", "codekeel")
 MAX_TOOL_CALLS = 60          # identical hard budget for every arm
 WALL_CLOCK_S = 900           # identical wall-clock budget for every arm
@@ -461,8 +463,11 @@ def arm_context(arm: str, tdir: Path) -> str:
 def _make_bin(trial: Path, ws: Path, arm: str) -> Path:
     bindir = trial / "bin"
     bindir.mkdir(parents=True, exist_ok=True)
+    # Exec wrappers, not symlinks: Python finds its venv next to the path it was started from.
     for name in ("python", "python3", "pytest"):
-        (bindir / name).symlink_to(VENV / "bin" / name)
+        wrapper = bindir / name
+        wrapper.write_text(f'#!/bin/sh\nexec {VENV / "bin" / name} "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
     rg = shutil.which("rg")
     if rg:
         (bindir / "rg").symlink_to(rg)
@@ -480,6 +485,32 @@ def _make_bin(trial: Path, ws: Path, arm: str) -> Path:
             encoding="utf-8")
         wrapper.chmod(0o755)
     return bindir
+
+
+def agent_command(prompt: str, ctx: str, ctx_path: Path) -> list[str]:
+    if AGENT == "agy":  # no system-prompt option: every arm's context goes in front of the prompt
+        allow = {"permissions": {"allow": ["command(*)", "read_file(*)", "write_file(*)", "search(*)"]}}
+        return [AGY_BIN, "-p", f"{ctx}\n\n{prompt}" if ctx else prompt, "--model", MODEL, "--mode", "accept-edits",
+                "--disable-slash-commands", "--settings", json.dumps(allow), "--output-format", "stream-json"]
+    cmd = [PI_BIN, "-p", "--mode", "json", "--no-session", "--no-context-files", "--no-mcp", "--no-skills",
+           "--no-extensions", "--no-prompt-templates", "--model", MODEL, "--thinking", THINKING]
+    if ctx:
+        cmd += ["--append-system-prompt", str(ctx_path)]
+    return [*cmd, prompt]
+
+
+def _is_streaming_noise(event: dict[str, Any]) -> bool:
+    step = event.get("step_update") or {}
+    return event.get("type") == "message_update" or (step.get("state") == "ACTIVE" and step.get("step_type") != "tool")
+
+
+def _new_tool_calls(event: dict[str, Any]) -> int:
+    step = event.get("step_update") or {}
+    if step:
+        return int(step.get("step_type") == "tool" and step.get("state") == "DONE")
+    if event.get("type") == "message_end" and event["message"].get("role") == "assistant":
+        return sum(1 for c in event["message"].get("content", []) if c.get("type") == "toolCall")
+    return 0
 
 
 def run_trial(task: dict[str, Any], arm: str, rep: int, phase: str) -> dict[str, Any]:
@@ -503,12 +534,8 @@ def run_trial(task: dict[str, Any], arm: str, rep: int, phase: str) -> dict[str,
     (trial / "context.md").write_text(ctx, encoding="utf-8")
     prompt = BASE_PROMPT.format(task=task["prompt"], test_hint=task["test_hint"], max_calls=MAX_TOOL_CALLS)
     (trial / "prompt.txt").write_text(prompt, encoding="utf-8")
-    cmd = [PI_BIN, "-p", "--mode", "json", "--no-session", "--no-context-files", "--no-mcp", "--no-skills",
-           "--no-extensions", "--no-prompt-templates", "--model", MODEL, "--thinking", THINKING]
-    if ctx:
-        cmd += ["--append-system-prompt", str(trial / "context.md")]
-    cmd.append(prompt)
-    env = dict(os.environ)
+    cmd = agent_command(prompt, ctx, trial / "context.md")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ORCA_", "CLAUDE"))}
     env["PATH"] = f"{bindir}:/usr/local/bin:/usr/bin:/bin"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     for k in ("VIRTUAL_ENV", "PYTHONPATH", "CONDA_PREFIX"):
@@ -544,14 +571,13 @@ def run_trial(task: dict[str, Any], arm: str, rep: int, phase: str) -> dict[str,
                 e = json.loads(buf)
             except json.JSONDecodeError:
                 continue
-            if e.get("type") == "message_update":
-                continue  # streaming deltas are redundant with message_end
+            if _is_streaming_noise(e):
+                continue
             ev.write(buf if buf.endswith("\n") else buf + "\n")
-            if e.get("type") == "message_end" and e["message"].get("role") == "assistant":
-                n_calls += sum(1 for c in e["message"].get("content", []) if c.get("type") == "toolCall")
-                if n_calls > MAX_TOOL_CALLS:
-                    killed = "tool_budget"
-                    break
+            n_calls += _new_tool_calls(e)
+            if n_calls > MAX_TOOL_CALLS:
+                killed = "tool_budget"
+                break
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             try:
@@ -688,7 +714,52 @@ def parse_events(path: Path) -> list[dict[str, Any]]:
             continue
         if e.get("type") == "message_end":
             msgs.append(e["message"])
+        elif (e.get("step_update") or {}).get("state") == "DONE":
+            _append_agy_step(msgs, e["step_update"])
     return msgs
+
+
+AGY_EDIT_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
+
+
+def _append_agy_step(msgs: list[dict[str, Any]], step: dict[str, Any]) -> None:
+    """Rewrite one finished `agy` step in the `pi` message shape that `score_events` reads."""
+    if step.get("step_type") == "agent_response":
+        u = step.get("usage") or {}
+        usage = {"input": u.get("input_tokens", 0), "output": u.get("output_tokens", 0),
+                 "cacheRead": u.get("cache_read_tokens", 0)}
+        msgs.append({"role": "assistant", "usage": usage, "content": []})
+    elif step.get("step_type") == "tool":
+        params = (step.get("tool_info") or {}).get("parameters") or {}
+        name = str(step.get("tool_name"))
+        path = next((str(params[k]) for k in ("Path", "TargetFile", "AbsolutePath") if params.get(k)), "")
+        if name in AGY_EDIT_TOOLS:
+            call = {"name": "edit", "arguments": {"path": path}}
+        elif name in ("read_file", "view_file"):
+            call = {"name": "read", "arguments": {"path": path}}
+        elif name == "run_command":
+            call = {"name": "bash", "arguments": {"command": str(params.get("CommandLine", ""))}}
+        else:
+            call = {"name": name, "arguments": params}
+        output = str((step.get("tool_info") or {}).get("output") or "")
+        call_id = str(step.get("step_index"))
+        if not msgs:
+            msgs.append({"role": "assistant", "content": []})
+        owner = next(m for m in reversed(msgs) if m["role"] == "assistant")
+        owner["content"].append({"type": "toolCall", "id": call_id, **call})
+        msgs.append({"role": "toolResult", "toolCallId": call_id, "content": [{"type": "text", "text": output}]})
+
+
+def outside_accesses(calls: list[dict[str, Any]], trial: Path) -> list[str]:
+    """Tool calls that reach beyond the sandbox copy (other checkouts, the network): the run may have seen the answer."""
+    found = []
+    for c in calls:
+        text = json.dumps(c["args"], ensure_ascii=False).replace(str(trial), "").replace(str(VENV), "")
+        text = re.sub(r"/root/\.gemini/\S*/\.system_generated/", "", text)  # agy's own log of a long command
+        if re.search(r"/mnt/|/root/|https?://(?!127\.0\.0\.1|localhost)|\bgh\s|git\s+(?:clone|fetch|pull)|\bcurl\b", text) \
+                or c["name"] in ("read_url_content", "search_web", "invoke_subagent"):
+            found.append(f"{c['name']}: {text[:200]}")
+    return found
 
 
 def score_events(trial: Path, task: dict[str, Any], ws: Path) -> dict[str, Any]:
@@ -738,6 +809,9 @@ def score_events(trial: Path, task: dict[str, Any], ws: Path) -> dict[str, Any]:
     # API prompt tokens: sum of per-turn prompt sizes up to and including the turn that issued the first edit.
     upto = calls[first_edit]["turn"] + 1 if first_edit is not None else len(prompt_tokens_cum)
     api_prompt = sum(prompt_tokens_cum[:upto])
+    # `agy` does not log what a file read returned, so measure how much the prompt grew before the first edit.
+    if AGENT == "agy" and prompt_tokens_cum:
+        tool_out_tokens = prompt_tokens_cum[min(upto, len(prompt_tokens_cum)) - 1] - prompt_tokens_cum[0]
     ck_cmds = [str(c["args"].get("command", "")) for c in calls if c["name"] == "bash"
                and re.search(r"\bcodekeel\s+(\S+\s+)*?(orient|zoom|trace)\b", str(c["args"].get("command", "")))]
     ck_pre_bytes = sum(len(c["result"].encode()) for c in pre if c["name"] == "bash"
@@ -755,6 +829,7 @@ def score_events(trial: Path, task: dict[str, Any], ws: Path) -> dict[str, Any]:
             usage_total["cost"] += float((u.get("cost") or {}).get("total", 0.0))
     return {
         "n_tool_calls": len(calls),
+        "outside_accesses": outside_accesses(calls, trial),
         "first_edit_index": first_edit,
         "edited": first_edit is not None,
         "opened_before_first_edit": sorted(opened),
@@ -807,6 +882,7 @@ METRICS = ("file_hit_rate", "localization_tokens", "localization_tool_output_tok
 
 def aggregate(results: list[dict[str, Any]], tasks: list[dict[str, Any]]) -> dict[str, Any]:
     per_task: dict[str, dict[str, dict[str, Any]]] = {}
+    present = [a for a in ARMS if any(r["arm"] == a for r in results)]
     for t in tasks:
         per_task[t["id"]] = {}
         for arm in ARMS:
@@ -820,8 +896,8 @@ def aggregate(results: list[dict[str, Any]], tasks: list[dict[str, Any]]) -> dic
             row["codekeel_used"] = statistics.fmean(float(r["codekeel_used"]) for r in rs)
             per_task[t["id"]][arm] = row
     summary: dict[str, Any] = {"arms": {}, "paired": {}}
-    complete = [tid for tid, arms in per_task.items() if all(a in arms for a in ARMS)]
-    for arm in ARMS:
+    complete = [tid for tid, arms in per_task.items() if all(a in arms for a in present)]
+    for arm in present:
         s: dict[str, Any] = {}
         for m in METRICS:
             vals = [per_task[tid][arm][m] for tid in complete if per_task[tid][arm][m] is not None]
@@ -834,6 +910,8 @@ def aggregate(results: list[dict[str, Any]], tasks: list[dict[str, Any]]) -> dic
         s["n_runs"] = len(rs)
         summary["arms"][arm] = s
     for a, b in (("codekeel", "grep_read"), ("codekeel", "static_manifest")):
+        if b not in present:
+            continue
         pair: dict[str, Any] = {}
         for m in METRICS:
             rows = [(per_task[t][a][m], per_task[t][b][m]) for t in complete
@@ -864,19 +942,21 @@ def aggregate(results: list[dict[str, Any]], tasks: list[dict[str, Any]]) -> dic
                                                   ratios[int(0.975 * len(ratios)) - 1]) if ratios else None
             pair[m] = entry
         summary["paired"][f"{a}-{b}"] = pair
-    A3, A1, A2 = (summary["arms"][x] for x in ("codekeel", "grep_read", "static_manifest"))
+    A3, A1, A2 = (summary["arms"].get(x) for x in ("codekeel", "grep_read", "static_manifest"))
     p31 = summary["paired"]["codekeel-grep_read"]
     gate = {
         "loc_token_median_reduction_vs_arm1": p31["localization_tokens"]["median_reduction"],
         "loc_token_reduction_ge_30pct": (p31["localization_tokens"]["median_reduction"] or 0) >= 0.30,
         "file_hit_not_lower_vs_arm1": A3["file_hit_rate"]["mean"] >= A1["file_hit_rate"]["mean"],
         "success_not_lower_vs_arm1": A3["success"]["mean"] >= A1["success"]["mean"],
-        "beats_arm2_file_hit": A3["file_hit_rate"]["mean"] > A2["file_hit_rate"]["mean"],
-        "beats_arm2_loc_tokens": A3["localization_tokens"]["median"] < A2["localization_tokens"]["median"],
     }
-    gate["beats_arm2_on_one"] = gate["beats_arm2_file_hit"] or gate["beats_arm2_loc_tokens"]
-    gate["passed"] = all(gate[k] for k in ("loc_token_reduction_ge_30pct", "file_hit_not_lower_vs_arm1",
-                                          "success_not_lower_vs_arm1", "beats_arm2_on_one"))
+    needed = ["loc_token_reduction_ge_30pct", "file_hit_not_lower_vs_arm1", "success_not_lower_vs_arm1"]
+    if A2 is not None:
+        gate["beats_arm2_file_hit"] = A3["file_hit_rate"]["mean"] > A2["file_hit_rate"]["mean"]
+        gate["beats_arm2_loc_tokens"] = A3["localization_tokens"]["median"] < A2["localization_tokens"]["median"]
+        gate["beats_arm2_on_one"] = gate["beats_arm2_file_hit"] or gate["beats_arm2_loc_tokens"]
+        needed.append("beats_arm2_on_one")
+    gate["passed"] = all(gate[k] for k in needed)
     summary["gate"] = gate
     summary["complete_tasks"] = len(complete)
     return {"per_task": per_task, "summary": summary}

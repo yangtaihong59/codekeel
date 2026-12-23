@@ -168,7 +168,9 @@ def _imports_ok(repo: Path, module: str) -> bool:
         timeout=60,
         check=False,
     )
-    assert done.returncode == 0 or "partially initialized module" in done.stderr, done.stderr
+    # 3.13 起不再说 “partially initialized module”，但仍以“cannot import name”报出循环导入
+    circular = "partially initialized module" in done.stderr or "cannot import name" in done.stderr
+    assert done.returncode == 0 or circular, done.stderr
     return done.returncode == 0
 
 
