@@ -217,7 +217,7 @@ def trace_query(
     match_result = resolve_target(ctx.conn, ctx.config, node_query)
     if not match_result.matches:
         return render_not_found(ctx, node_query)
-    if len(match_result.matches) > 1:
+    if len(match_result.matches) > 1 or match_result.tier == 5:
         return render_candidates(ctx, match_result, command_hint="codekeel trace")
 
     target = match_result.matches[0]
