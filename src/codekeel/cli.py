@@ -22,7 +22,8 @@ from codekeel.mcp_server import run_mcp_server
 from codekeel.output import OutputLimitExceededError, emit_output
 from codekeel.repos import RepoLookupError, RepoRegistry, RepoSecurityError
 from codekeel.serve import run_serve
-from codekeel.view import CodeKeelQueryService, QueryError
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import QueryError
 
 EXIT_OK = 0
 EXIT_CHECK_FAILED = 1

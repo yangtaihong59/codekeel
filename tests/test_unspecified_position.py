@@ -10,7 +10,7 @@ import yaml
 from codekeel.check.rules import validate_yaml_k1
 from codekeel.cli import _build_starter_yaml_dict
 from codekeel.config import ConfigError, format_position, load_config, parse_config_dict
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 
 
 def _config(**sub: object) -> dict:

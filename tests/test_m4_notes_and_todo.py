@@ -12,7 +12,7 @@ from codekeel.extract.notes import diagnose_callable_notes, parse_docstring, par
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.schema import open_index_db
 from codekeel.mcp_server import CodeKeelMCPServer
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 
 
 def _write(root: Path, rel: str, content: str) -> None:

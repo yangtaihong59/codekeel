@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 from codekeel.view.cards import open_fresh_index
 
 FILES = {

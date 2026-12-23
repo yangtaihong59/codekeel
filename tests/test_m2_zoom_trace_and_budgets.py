@@ -19,7 +19,7 @@ from codekeel.output import (
     emit_output,
     utf8_len,
 )
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 
 
 def _create_full_repo(root: Path) -> Path:

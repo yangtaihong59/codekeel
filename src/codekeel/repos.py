@@ -20,7 +20,8 @@ from codekeel.index.rollup import (
     drill_down_between,
 )
 from codekeel.index.schema import default_db_path
-from codekeel.view import CodeKeelQueryService, QueryError
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import QueryError
 from codekeel.view.cards import load_all_nodes, open_fresh_index
 
 REPO_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")

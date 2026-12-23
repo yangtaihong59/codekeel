@@ -22,6 +22,12 @@ objects:
     aliases: [index.db]
 
 subsystems:
+  base.version:
+    layer: 0
+    role: 领域
+    paths: [src/codekeel/__init__.py]
+    claim: 版本号的唯一出处。
+    home: [版本号]
   base.config:
     layer: 0
     role: 适配
@@ -81,11 +87,17 @@ subsystems:
     paths: [src/codekeel/check]
     claim: 对照架构意图运行规则，说明哪些规则没有生效。
     home: [规则, 基线]
+  query.service:
+    layer: 3
+    role: 用例
+    paths: [src/codekeel/service.py]
+    claim: 各入口共用的查询服务，把请求交给对应的卡片或检查。
+    home: [查询服务]
 
   entry.cli:
     layer: 4
     role: 接口
-    paths: [src/codekeel/cli.py, src/codekeel/__init__.py]
+    paths: [src/codekeel/cli.py]
     claim: 命令行入口，只解析参数并转交。
   entry.mcp:
     layer: 4
@@ -130,12 +142,12 @@ flows:
     title: 定位一个目标
     steps:
       - src/codekeel/cli.py::main
-      - src/codekeel/view/__init__.py::CodeKeelQueryService.orient
+      - src/codekeel/service.py::CodeKeelQueryService.orient
       - src/codekeel/view/impact.py::compute_impact
   F3:
     title: 检查架构
     steps:
       - src/codekeel/cli.py::main
-      - src/codekeel/view/__init__.py::CodeKeelQueryService.check
+      - src/codekeel/service.py::CodeKeelQueryService.check
       - src/codekeel/check/runner.py::run_check
       - src/codekeel/check/rules.py::evaluate_rules

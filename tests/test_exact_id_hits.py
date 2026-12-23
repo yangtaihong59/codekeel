@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 
 CONFIG = """schema: codekeel.v2
 subsystems:

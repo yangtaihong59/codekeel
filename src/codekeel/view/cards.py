@@ -179,29 +179,23 @@ def load_all_nodes(conn: sqlite3.Connection) -> dict[str, NodeRecord]:
 
 
 def _read_story_thesis(repo_root: Path) -> str:
-    """Extract a one-line thesis from KEEL_STORY.md if present."""
-    story_path = repo_root / "KEEL_STORY.md"
-    if not story_path.is_file():
-        return ""
+    """取 `KEEL_STORY.md` 里“主旨”小节的第一行正文；没有这个小节时取全文第一行正文。"""
     try:
-        raw = story_path.read_text(encoding="utf-8", errors="replace")
+        raw = (repo_root / "KEEL_STORY.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    first_heading = ""
+    first = ""
+    in_thesis = False
     for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped in ("---", "***", "```"):
-            continue
-        if stripped.startswith("#"):
-            if not first_heading:
-                first_heading = stripped.lstrip("#").strip()
-            continue
-        cleaned = sanitize_source_text(stripped.lstrip("> ").strip())
-        if cleaned:
-            return truncate_utf8(cleaned, 180)
-    if first_heading:
-        return truncate_utf8(sanitize_source_text(first_heading), 180)
-    return ""
+        text = line.strip()
+        if text.startswith("#"):
+            # 一级标题常写成“某某主旨”，那是文件名，不是小节
+            in_thesis = text.startswith("##") and "主旨" in text
+        elif text and text not in ("---", "***", "```") and not text.startswith(">"):
+            if in_thesis:
+                return truncate_utf8(sanitize_source_text(text), 180)
+            first = first or text
+    return truncate_utf8(sanitize_source_text(first), 180)
 
 
 def _format_rolled_edge_meta(edge: RolledEdge) -> str:
@@ -324,10 +318,24 @@ def render_l0(ctx: IndexContext) -> QueryResult:
         traffic_by_zone[e.src] = traffic_by_zone.get(e.src, 0) + e.width
         traffic_by_zone[e.dst] = traffic_by_zone.get(e.dst, 0) + e.width
 
-    zones_ranked = sorted(
-        zones,
-        key=lambda z: (-traffic_by_zone.get(z.id, 0), -file_count_by_zone.get(z.id, 0), z.name),
-    )
+    # 声明了层号就从外到内排，工具与测试放最后；没有层号时按连接数排
+    declared: dict[str, list[Any]] = {}
+    for s in subsystems:
+        if s.parent and s.id in config.subsystems:
+            declared.setdefault(s.parent, []).append(config.subsystems[s.id])
+
+    def _zone_rank(z: Any) -> tuple[Any, ...]:
+        subs = declared.get(z.id, [])
+        layers = [sub.layer for sub in subs if sub.layer is not None]
+        return (
+            bool(subs) and all(sub.role == "工具" for sub in subs),
+            -max(layers, default=-1),
+            -traffic_by_zone.get(z.id, 0),
+            -file_count_by_zone.get(z.id, 0),
+            z.name,
+        )
+
+    zones_ranked = sorted(zones, key=_zone_rank)
 
     # Verify flows (Section 6)
     flow_adj: dict[str, set[str]] = {}
@@ -384,7 +392,7 @@ def render_l0(ctx: IndexContext) -> QueryResult:
     header_lines = [f"系统总览 (L0){auto_tag}"]
     if yaml_thesis:
         header_lines.append(f"主旨    {yaml_thesis}")
-    if story_thesis:
+    if story_thesis and story_thesis != yaml_thesis:
         header_lines.append(f"故事    {story_thesis}")
 
     zone_lines = [

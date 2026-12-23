@@ -6,12 +6,10 @@ import sqlite3
 from pathlib import Path
 
 from codekeel.index.builder import IndexBuilder
-from codekeel.view import (
-    CodeKeelQueryService,
-    compute_impact,
-    open_fresh_index,
-    resolve_target,
-)
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import compute_impact
+from codekeel.view.cards import open_fresh_index
+from codekeel.view.orient import resolve_target
 
 
 def _build_rich_repo(root: Path) -> Path:

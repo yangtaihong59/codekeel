@@ -16,7 +16,8 @@ from codekeel.output import (
     fit_json_to_budget,
     utf8_len,
 )
-from codekeel.view import CodeKeelQueryService, QueryError
+from codekeel.service import CodeKeelQueryService
+from codekeel.view import QueryError
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 

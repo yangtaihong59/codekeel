@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from codekeel.output import LEVEL_BUDGETS, utf8_len
-from codekeel.view import CodeKeelQueryService
+from codekeel.service import CodeKeelQueryService
 from codekeel.view.impact import is_test_file
 
 CONFIG = """schema: codekeel.v2
