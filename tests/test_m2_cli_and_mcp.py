@@ -243,6 +243,7 @@ def test_mcp_stdio_roundtrip_matches_cli_identically(tmp_path: Path) -> None:
         "codekeel_trace",
         "codekeel_notes_todo",
         "codekeel_check",
+        "codekeel_advise",
     }
 
     # tools/call parity with CLI

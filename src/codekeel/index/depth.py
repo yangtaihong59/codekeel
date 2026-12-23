@@ -197,6 +197,25 @@ def compute_subsystem_depth(
     )
 
 
+def find_passthrough_functions(conn: sqlite3.Connection, repo_root: Path) -> dict[str, tuple[int, list[str]]]:
+    """逐个文件给出 `{路径: (公开函数数, 只原样转交参数的公开函数编号)}`；没有这类函数的文件不列。"""
+    public: dict[tuple[str, str], list[str]] = {}
+    for row in conn.execute(
+        "SELECT id, path, lang FROM nodes WHERE is_public = 1 AND is_planned = 0"
+        " AND kind IN ('function', 'method') ORDER BY path, line_start, id"
+    ):
+        public.setdefault((str(row["path"]), str(row["lang"])), []).append(str(row["id"]))
+    callers = {str(row["src"]) for row in conn.execute("SELECT DISTINCT src FROM edges WHERE kind = 'call'")}
+    found: dict[str, tuple[int, list[str]]] = {}
+    for (path, lang), functions in public.items():
+        if callers.isdisjoint(functions):
+            continue
+        shapes = callable_shapes(repo_root / path, path, lang, callers)
+        if passthrough := [f for f in functions if shapes.get(f, (0, False))[1]]:
+            found[path] = (len(functions), passthrough)
+    return found
+
+
 def compare_split_metrics(
     scope: str,
     before: list[SubsystemDepthFacts],

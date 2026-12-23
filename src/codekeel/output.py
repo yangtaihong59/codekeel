@@ -20,6 +20,7 @@ LEVEL_BUDGETS: dict[str, int] = {
     "L4": 4096,          # 4 KiB
     "trace": 8192,       # 8 KiB
     "candidates": 4096,  # 4 KiB
+    "advise": 8192,      # 8 KiB
 }
 
 # Global output hard cap (Section 5.1 & 7): 32 KiB unless stdout is a regular file

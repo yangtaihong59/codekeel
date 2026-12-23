@@ -2,7 +2,7 @@
 
 给 AI 编码代理用的代码地图：从整个系统一路展开到单个函数，说明**改哪里、谁在用它、改了会影响什么**，让代理先看图，再只读需要的那几段源码。
 
-支持 Python 与 TypeScript。只做静态分析，不执行、不导入被分析的代码，不需要 Node.js。
+支持 Python、TypeScript 与 C/C++。只做静态分析，不执行、不导入被分析的代码，不需要 Node.js。
 
 ## 安装
 
@@ -10,7 +10,7 @@
 
 ```bash
 git clone https://github.com/yangtaihong59/codekeel
-pip install -e "codekeel[ts]"     # 不分析 TypeScript 时可去掉 [ts]
+pip install -e "codekeel[all]"    # 只分析 Python 时可去掉 [all]
 ```
 
 ## 三分钟上手
@@ -53,6 +53,14 @@ codekeel check     # 按 8 条规则检查，如依赖方向、循环导入、�
 
 函数备注沿用 Google docstring 或 TSDoc，另加四个可选标签：`Why`、`Invariant`、`Effects`、`Dispatches`。写法见[设计规范第 4 节](docs/DESIGN_V2.md)。
 
+## 听听架构经典怎么说
+
+```bash
+codekeel advise
+```
+
+列出四类值得留意的地方：模块太浅、子系统互相依赖、总是一起改却分在两处、很多人依赖的部分经常变。每条都写明事实与位置、出自哪本书、什么情况下可以不听。它只是提醒，不会让检查失败；决定不改的，把理由写进 `codekeel.yaml` 的 `accepted_advice`，以后就不再重复。
+
 ## 接入 AI 代理
 
 - **技能文件**：把 `skills/codekeel/` 复制到代理的技能目录。
@@ -69,7 +77,7 @@ codekeel check     # 按 8 条规则检查，如依赖方向、循环导入、�
 ## 开发
 
 ```bash
-pip install -e ".[ts,dev]"
+pip install -e ".[all,dev]"
 pytest -q
 ruff check src tests
 ```

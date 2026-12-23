@@ -161,6 +161,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "codekeel_advise",
+        "description": (
+            "Architecture advice drawn from the classics, with evidence, source and when to ignore it: shallow "
+            "modules, mutually dependent subsystems, files that always change together across subsystems, and "
+            "widely used files that keep changing. Advisory only; never fails a check. Use before restructuring."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subsystem": {"type": "string", "description": "Only advice that involves this subsystem ID."},
+                "repo": {"type": "string"},
+                "db_path": {"type": "string"},
+                "readonly_index": {"type": "boolean"},
+            },
+        },
+    },
 ]
 
 
@@ -260,6 +277,11 @@ class CodeKeelMCPServer:
                     return self._error_response(req_id, -32602, "'subsystem' must be a string")
                 stats_flag = bool(arguments.get("stats", False))
                 result, _ = service.check(since=since, stats=stats_flag, subsystem=subsystem)
+            elif name == "codekeel_advise":
+                subsystem = arguments.get("subsystem")
+                if subsystem is not None and not isinstance(subsystem, str):
+                    return self._error_response(req_id, -32602, "'subsystem' must be a string")
+                result = service.advise(subsystem=subsystem)
             else:
                 return self._error_response(req_id, -32602, f"Unknown tool: {name}")
 

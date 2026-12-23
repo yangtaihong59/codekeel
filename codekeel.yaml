@@ -2,6 +2,8 @@
 schema: codekeel.v2
 thesis: 让 AI 代理管好整个项目的架构：先看可信的代码连接图，再按架构经典给出的约束与建议动手；不知道的地方必须明说。
 
+wsf_bridge: false  # AFSIM 名称只出现在测试样例里，不是本仓的连接
+
 library_groups:
   web: [fastapi, starlette, http]
   db: [sqlite3]
@@ -85,8 +87,8 @@ subsystems:
     layer: 3
     role: 用例
     paths: [src/codekeel/check]
-    claim: 对照架构意图运行规则，说明哪些规则没有生效。
-    home: [规则, 基线]
+    claim: 对照架构意图运行规则，说明哪些规则没有生效；另按架构经典给出建议，不影响检查结果。
+    home: [规则, 基线, 架构建议]
   query.service:
     layer: 3
     role: 用例
@@ -151,3 +153,10 @@ flows:
       - src/codekeel/service.py::CodeKeelQueryService.check
       - src/codekeel/check/runner.py::run_check
       - src/codekeel/check/rules.py::evaluate_rules
+  F4:
+    title: 给出架构建议
+    steps:
+      - src/codekeel/cli.py::main
+      - src/codekeel/service.py::CodeKeelQueryService.advise
+      - src/codekeel/check/advice.py::run_advice
+      - src/codekeel/check/git_log.py::read_change_history

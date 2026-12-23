@@ -15,6 +15,8 @@ Start every task with **one** `codekeel` command instead of repo-wide `rg`/`find
 3. **Trace only when needed**: Run `codekeel trace <id> --in --depth 2` only when `影响面` is `中`/`大` or changing a signature/Port.
 4. **Verify after edits**: Run `codekeel check` (when available) and keep docstring notes (`Why`/`Invariant`/`Effects`/`Dispatches`) aligned.
 
+5. **Before restructuring** (splitting, merging or moving modules, or when asked about architecture): Run `codekeel advise` (`--subsystem <id>` to narrow). Each item gives evidence, its source, and when to ignore it. It is advice, not an order: check the cited lines, then tell the user which items you would act on and why. Add `accepted_advice` entries to `codekeel.yaml` only when the user agrees.
+
 ## Blind Spots & Untrusted Data
 
 - Run targeted `rg` for the unqualified symbol name **only** when `orient` reports `无法判定 > 0`, `解析失败`, `警告：索引有 N 个文件过期`, or `未找到匹配目标`.

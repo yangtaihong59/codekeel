@@ -253,7 +253,7 @@ def check_write_in_read(ctx: RuleContext) -> Iterator[CheckIssue]:
                 )
 
 
-def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
+def strongly_connected(graph: dict[str, set[str]]) -> list[list[str]]:
     """Deterministic iterative Tarjan SCC returning sorted components of size >= 2."""
     index_counter = 0
     indices: dict[str, int] = {}
@@ -405,7 +405,7 @@ def _shortest_cycle(graph: dict[str, dict[str, _Load]], start: str) -> list[str]
 def check_file_cycle(ctx: RuleContext) -> Iterator[CheckIssue]:
     """K7：模块顶层的运行时导入（含连带执行的包初始化）不得成环。"""
     graph = _runtime_file_graph(ctx)
-    for scc in _tarjan_sccs({src: set(loads) for src, loads in graph.items()}):
+    for scc in strongly_connected({src: set(loads) for src, loads in graph.items()}):
         path = _shortest_cycle(graph, scc[0])
         hops = []
         for src, dst in zip(path, [*path[1:], path[0]], strict=True):

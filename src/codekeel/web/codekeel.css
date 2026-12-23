@@ -153,6 +153,13 @@
   cursor: pointer;
 }
 
+.ck-status-pill + .ck-status-pill { margin-left: 0; }
+.ck-advice-rule { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 0 0 8px; font-size: 12px; }
+.ck-advice-rule dt { color: var(--ck-muted); }
+.ck-advice-rule dd { margin: 0; }
+.ck-advice-cases { margin: 0; padding: 0; list-style: none; }
+.ck-advice-cases li { padding: 6px 0; border-top: 1px solid var(--ck-border); }
+.ck-advice-facts { color: var(--ck-muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ck-status-pill.is-ok { color: var(--ck-ok); }
 .ck-status-pill.is-err { color: var(--ck-err); border-color: var(--ck-err); }
 

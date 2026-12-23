@@ -462,6 +462,12 @@ def api_check(
     }
 
 
+def api_advise(registry: RepoRegistry, repo_name: str | None) -> dict[str, Any]:
+    """返回与 `codekeel advise` 相同的架构建议。"""
+    entry = registry.resolve_repo(repo_name)
+    return {"ok": True, "repo": entry.name, **registry.query_service(entry).advise().data}
+
+
 def api_resolve_link(
     registry: RepoRegistry,
     *,

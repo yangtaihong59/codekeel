@@ -54,6 +54,7 @@
       graphData: null,
       cardData: null,
       checkData: null,
+      adviceData: null,
       drilldownData: null,
       selectedEdgeKey: null,
       zoom: 1,
@@ -102,6 +103,7 @@
           '  </select>'
         : '',
       '  <button type="button" class="ck-status-pill ck-check-pill" title="查看 K1-K8 检查结果">检查中…</button>',
+      '  <button type="button" class="ck-status-pill ck-advice-pill" title="按架构经典给出的建议；只供参考，不算检查失败">建议…</button>',
       '</div>',
       '<div class="ck-body">',
       '  <section class="ck-main-pane">',
@@ -130,6 +132,7 @@
     const searchInput = container.querySelector('.ck-search-input');
     const searchBtn = container.querySelector('.ck-search-btn');
     const checkPill = container.querySelector('.ck-check-pill');
+    const advicePill = container.querySelector('.ck-advice-pill');
     const breadcrumbsEl = container.querySelector('.ck-breadcrumbs');
     const graphControlsEl = container.querySelector('.ck-graph-controls');
     const treeScrollEl = container.querySelector('.ck-tree-scroll');
@@ -217,6 +220,7 @@
       state.selectedEdgeKey = null;
       drilldownEl.hidden = true;
       notifyState();
+      void loadAdvice(); // 要读 Git 历史，比其余几项慢，不让卡片等它
       await Promise.all([loadTreeRoot(), loadGraph(state.level, state.scope), loadCheckSummary()]);
       if (state.selectedNode) {
         await loadCard({ node: state.selectedNode });
@@ -236,6 +240,16 @@
       const idle = new Set((data.inactive_rules || []).filter((g) => g.status === 'inactive').map((g) => g.rule)).size;
       const note = idle ? ` · ${idle} 条规则未生效` : '';
       checkPill.textContent = (errs > 0 ? `检查：${errs} 错误 / ${warns} 警告` : `检查：未发现新增错误`) + note;
+    }
+
+    async function loadAdvice() {
+      state.adviceData = null;
+      advicePill.textContent = '建议…';
+      const repo = state.repo;
+      const data = await fetchJson('/advise' + qs({ repo }));
+      if (state.destroyed || repo !== state.repo) return;
+      state.adviceData = data;
+      advicePill.textContent = data.ok ? `建议：${data.advice.length} 条` : '建议：读取失败';
     }
 
     async function loadTreeRoot() {
@@ -641,6 +655,48 @@
       ].join('\n');
     }
 
+    function renderAdvicePanel() {
+      const data = state.adviceData;
+      if (!data) return;
+      if (!data.ok) {
+        cardPaneEl.innerHTML = `<div class="ck-empty">${escHtml(data.error || '架构建议读取失败')}</div>`;
+        return;
+      }
+      const byRule = new Map();
+      for (const a of data.advice) byRule.set(a.rule, [...(byRule.get(a.rule) || []), a]);
+      const groups = [...byRule.values()].map((items) => {
+        const rule = items[0];
+        const cases = items
+          .map((a) => {
+            const links = a.about
+              .map((id) => `<button type="button" class="ck-link-btn" data-card-node="${escHtml(id)}">${escHtml(id)}</button>`)
+              .join(' ');
+            return `<li>${links}<div class="ck-advice-facts">${a.facts.map(escHtml).join('\n')}</div></li>`;
+          })
+          .join('');
+        return [
+          `<div class="ck-card-section"><h4>${escHtml(rule.rule)} ${escHtml(rule.title)}（${items.length}）</h4>`,
+          `<dl class="ck-advice-rule"><dt>原则</dt><dd>${escHtml(rule.principle)}。${escHtml(rule.source)}</dd>`,
+          `<dt>可以不听</dt><dd>${escHtml(rule.ignore_when)}</dd>`,
+          `<dt>可选做法</dt><dd>${escHtml(rule.options)}</dd></dl>`,
+          `<ul class="ck-advice-cases">${cases}</ul></div>`,
+        ].join('');
+      });
+      const notes = [
+        ...data.accepted.map((a) => `已接受：${a.rule} ${a.about.join('、')}；理由：${a.why}`),
+        ...data.accepted_outdated.map((a) => `已接受但不再出现，可删去：${a.rule} ${a.about.join('、')}`),
+        ...data.limits.map((line) => `范围：${line}`),
+      ];
+      cardPaneEl.innerHTML = [
+        '<div class="ck-card-header">',
+        `  <div class="ck-card-title">架构建议（${escHtml(state.repo)}）</div>`,
+        `  <div class="ck-card-sub">${data.advice.length} 条 · 只供参考，不算检查失败</div>`,
+        '</div>',
+        groups.join('') || '<div class="ck-empty">没有新的建议。</div>',
+        `<div class="ck-card-section ck-advice-facts">${notes.map(escHtml).join('\n')}</div>`,
+      ].join('\n');
+    }
+
     // ------------------------------------------------------------------
     // Event Wiring
     // ------------------------------------------------------------------
@@ -836,6 +892,7 @@
       if (ev.key === 'Enter') runSearch();
     });
     checkPill.addEventListener('click', renderCheckPanel);
+    advicePill.addEventListener('click', renderAdvicePanel);
 
     // 窗口大小变化后重新适应；用户手动缩放过也照此处理，保证整张图可见
     const resizeWatch = new ResizeObserver(() => fitGraph());

@@ -13,6 +13,7 @@ from codekeel.repos import (
     RepoLookupError,
     RepoRegistry,
     RepoSecurityError,
+    api_advise,
     api_card,
     api_check,
     api_edge_drilldown,
@@ -33,7 +34,7 @@ MARGLOT_ASSET_MAP: tuple[tuple[str, str], ...] = (
 )
 
 # Strictly <= 256 UTF-8 bytes (Section 11.1)
-MCP_INSTRUCTIONS = "用 codekeel.orient 定位符号或概念，zoom 查看层级地图，trace 查调用链，check 核对规则。"
+MCP_INSTRUCTIONS = "用 codekeel.orient 定位符号或概念，zoom 查看层级地图，trace 查调用链，check 核对规则，advise 查看架构建议。"
 
 
 def install_marglot_assets(marglot_root: str | Path) -> list[Path]:
@@ -126,6 +127,10 @@ def setup(ctx: Any) -> None:
         def get_check(repo: str | None = None, stats: bool = False) -> dict[str, Any]:
             return _call(lambda: api_check(_get_registry(), repo, stats=stats))
 
+        @app.get("/api/codekeel/advise")
+        def get_advise(repo: str | None = None) -> dict[str, Any]:
+            return _call(lambda: api_advise(_get_registry(), repo))
+
         @app.get("/api/codekeel/link")
         def get_link(repo: str, subsystem: str, symbol: str | None = None) -> dict[str, Any]:
             payload = api_resolve_link(_get_registry(), repo=repo, subsystem=subsystem, symbol=symbol)
@@ -134,9 +139,9 @@ def setup(ctx: Any) -> None:
             return payload
 
     def add_parser(subparsers: Any, add_common: Any) -> None:
-        p = subparsers.add_parser("codekeel", help="只读查询 CodeKeel 代码地图（orient / zoom / trace / check）")
+        p = subparsers.add_parser("codekeel", help="只读查询 CodeKeel 代码地图（orient / zoom / trace / check / advise）")
         add_common(p)
-        p.add_argument("action", choices=["repos", "orient", "zoom", "trace", "check"], default="repos", nargs="?")
+        p.add_argument("action", choices=["repos", "orient", "zoom", "trace", "check", "advise"], default="repos", nargs="?")
         p.add_argument("target", nargs="?", default=None, help="目标符号、路径、子系统或关键词")
         p.add_argument("--repo", default=None, help="已登记的仓库名")
         p.add_argument("--level", type=int, choices=[0, 1, 2, 3, 4], default=None)
@@ -174,6 +179,8 @@ def setup(ctx: Any) -> None:
                 payload = {"ok": True, "repo": entry.name, "text": res.text, "data": res.data}
             elif action == "check":
                 payload = api_check(registry, repo_name, stats=False)
+            elif action == "advise":
+                payload = api_advise(registry, repo_name)
             else:
                 raise QueryError(f"未知操作：{action}")
         except AmbiguousRepoError as exc:

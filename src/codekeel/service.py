@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from codekeel.check.advice import run_advice
 from codekeel.check.runner import run_check
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.view.cards import (
@@ -138,7 +139,7 @@ class CodeKeelQueryService:
             raise QueryError(f"节点 {target.id} 不是文件或文件内符号，无法展示 L3 文件卡片")
 
         # level == 4
-        if target.kind in ("function", "method", "class", "const", "type", "port", "http"):
+        if target.kind in ("function", "method", "class", "const", "type", "port", "http", "wsf_type", "wsf_script"):
             return render_l4(ctx, target.id)
         raise QueryError(f"节点 {target.id} 不是函数或类，无法展示 L4 卡片")
 
@@ -186,5 +187,15 @@ class CodeKeelQueryService:
             update_lock_flag=update_lock,
             stats=stats,
             compare_split=compare_split,
+            subsystem=subsystem,
+        )
+
+    def advise(self, *, subsystem: str | None = None) -> QueryResult:
+        """按架构经典给出四条建议（A1–A4）；只提醒，不影响 check 的结果。"""
+        return run_advice(
+            self.repo_root,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
             subsystem=subsystem,
         )

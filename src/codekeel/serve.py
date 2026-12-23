@@ -16,6 +16,7 @@ from codekeel.repos import (
     RepoLookupError,
     RepoRegistry,
     RepoSecurityError,
+    api_advise,
     api_card,
     api_check,
     api_edge_drilldown,
@@ -170,6 +171,10 @@ def create_server(
                     stats_flag = (_q("stats") or "").lower() in ("1", "true", "yes")
                     payload = api_check(registry, _q("repo"), stats=stats_flag)
                     self._send_json(HTTPStatus.OK, payload)
+                    return
+
+                if route == "/api/codekeel/advise":
+                    self._send_json(HTTPStatus.OK, api_advise(registry, _q("repo")))
                     return
 
                 if route == "/api/codekeel/link":

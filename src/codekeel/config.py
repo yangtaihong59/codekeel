@@ -109,6 +109,21 @@ class FlowConfig:
     steps: tuple[str, ...]
 
 
+ADVICE_RULES: tuple[str, ...] = ("A1", "A2", "A3", "A4")
+
+
+@dataclass(frozen=True)
+class AcceptedAdvice:
+    """看过后决定不改的一条架构建议；`about` 与 `codekeel advise` 列出的对象一致，次序不限。"""
+
+    rule: str
+    about: tuple[str, ...]
+    why: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"rule": self.rule, "about": list(self.about), "why": self.why}
+
+
 @dataclass(frozen=True)
 class CodeKeelConfig:
     schema: str = SCHEMA_V2
@@ -118,6 +133,7 @@ class CodeKeelConfig:
     objects: dict[str, ObjectConfig] = field(default_factory=dict)
     subsystems: dict[str, SubsystemConfig] = field(default_factory=dict)
     flows: dict[str, FlowConfig] = field(default_factory=dict)
+    accepted_advice: tuple[AcceptedAdvice, ...] = ()
     http_clients: tuple[str, ...] = ()
     openapi: str | None = None
     wsf_bridge: bool | None = None
@@ -157,6 +173,25 @@ def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
 
 def _zone_from_subsystem_id(sub_id: str) -> str:
     return sub_id.split(".", 1)[0] if "." in sub_id else sub_id
+
+
+def _parse_accepted_advice(raw: Any) -> tuple[AcceptedAdvice, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ConfigError("'accepted_advice' must be a list of mappings")
+    accepted: list[AcceptedAdvice] = []
+    for number, item in enumerate(raw):
+        where = f"accepted_advice[{number}]"
+        about = tuple(sorted(_as_str_tuple(item.get("about"), f"{where}.about")))
+        why = str(item.get("why") or "").strip()
+        if item.get("rule") not in ADVICE_RULES:
+            raise ConfigError(f"{where}.rule must be one of {list(ADVICE_RULES)}, got {item.get('rule')!r}")
+        # 没有理由的接受，以后没人知道当时为什么不改，也就没法重新判断。
+        if not about or not why:
+            raise ConfigError(f"{where} must define a non-empty 'about' list and 'why'")
+        accepted.append(AcceptedAdvice(str(item["rule"]), about, why))
+    return tuple(accepted)
 
 
 def parse_config_dict(
@@ -303,6 +338,7 @@ def parse_config_dict(
         objects=objects,
         subsystems=subsystems,
         flows=flows,
+        accepted_advice=_parse_accepted_advice(data.get("accepted_advice")),
         http_clients=http_clients,
         openapi=openapi,
         wsf_bridge=wsf_bridge,

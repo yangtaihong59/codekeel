@@ -205,6 +205,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split 配合筛选单个子系统")
 
+    # advise
+    p_advise = subparsers.add_parser(
+        "advise", help="按架构经典给出建议：模块太浅、互相依赖、总是一起改、被依赖多却常变；只提醒，不算失败"
+    )
+    _add_common_options(p_advise, is_subparser=True)
+    p_advise.add_argument("--subsystem", default=None, help="只看涉及该子系统的建议")
+
     # notes
     p_notes = subparsers.add_parser("notes", help="查看缺备注优先清单与备注诊断")
     _add_common_options(p_notes, is_subparser=True)
@@ -325,6 +332,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 emit_output(result.text)
             return exit_code
+        elif args.command == "advise":
+            result = service.advise(subsystem=args.subsystem)
         elif args.command == "notes":
             if not args.todo:
                 raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")
