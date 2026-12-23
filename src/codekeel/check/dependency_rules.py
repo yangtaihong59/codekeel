@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
 
 from codekeel.check.model import DEPENDENCY_KINDS, IMPORT_KINDS, CheckIssue, RuleContext
 
@@ -301,35 +304,122 @@ def _tarjan_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
     return sccs
 
 
-def check_file_cycle(ctx: RuleContext) -> Iterator[CheckIssue]:
-    """K7：模块顶层的运行时导入不得成环。"""
-    file_graph: dict[str, set[str]] = {}
+@dataclass(frozen=True)
+class _Load:
+    """一条导入语句让解释器执行的一个文件。"""
+
+    line: int
+    imported: str = ""  # 语句真正要的模块；非空表示本文件只是它外层包的初始化
+
+
+def _dotted_parts(path: str) -> tuple[str, ...]:
+    parts = PurePosixPath(path).with_suffix("").parts
+    return parts[:-1] if parts[-1] == "__init__" else parts
+
+
+def _python_loads(ctx: RuleContext, edge: dict[str, Any]) -> tuple[str, list[str]]:
+    """返回 `(语句直接要的模块文件, 导入它之前要先执行的各层 __init__.py)`。"""
+    importer = str(edge["src"])
+    target = ctx.nodes[edge["dst"]].path
+    _, facts = ctx.facts_by_path[importer]
+    written = [f for f in facts.get("imports", ()) if f["line"] == edge["line"]]
+
+    # 连接的终点是名称最终定义处；语句先执行的却是转导链上的第一个文件。
+    # 例外是 `from pkg import 子模块`：包里还没有这个属性时，解释器会直接去加载子模块。
+    first = str(edge["via"]).split(" -> ", 1)[0] or target
+    is_submodule = edge["dst"] == target and any(
+        _dotted_parts(target) == (*_dotted_parts(first), f["name"]) for f in written
+    )
+    module = target if is_submodule else first
+    parts = _dotted_parts(module)
+
+    # 绝对导入只初始化语句里写到的那几层；源码根目录（如 src/）即使有 __init__.py 也不会执行。
+    root_depth = 0
+    for f in written:
+        dotted = tuple(str(f["module"] or "").split("."))
+        if f["level"] == 0:
+            spelled = next((d for d in (dotted, (*dotted, f["name"])) if parts[-len(d) :] == d), None)
+            if spelled:
+                root_depth = len(parts) - len(spelled)
+                break
+
+    # 导入方自己所在的各层包此时已经开始初始化，解释器不会再执行一遍，因此不算新的依赖。
+    own_packages = PurePosixPath(importer).parents
+    inits = []
+    for depth in range(root_depth + 1, len(parts)):
+        package = PurePosixPath(*parts[:depth])
+        init = str(package / "__init__.py")
+        if package not in own_packages and init in ctx.nodes:
+            inits.append(init)
+    return module, inits
+
+
+def _runtime_file_graph(ctx: RuleContext) -> dict[str, dict[str, _Load]]:
+    """`{文件: {导入它时会执行的文件: 由哪条语句引起}}`，只计模块顶层的运行时导入。"""
+    graph: dict[str, dict[str, _Load]] = {}
     for e in ctx.edges:
         if e["kind"] not in ("import", "reexport") or e["confidence"] != "确定":
             continue
         src = str(e["src"])
-        dst = str(e["dst"])
-        # Strictly module top-level imports (`src` is a file node; excludes function-local imports)
-        if src not in ctx.nodes or ctx.nodes[src].kind != "file":
+        # 函数内导入的 src 是符号而不是文件，在这里被排除。
+        if src not in ctx.nodes or ctx.nodes[src].kind != "file" or e["dst"] not in ctx.nodes:
             continue
-        if dst not in ctx.nodes:
-            continue
-        dst_file = ctx.nodes[dst].path
-        if not dst_file or dst_file == src or dst_file not in ctx.nodes or ctx.nodes[dst_file].kind != "file":
-            continue
-        file_graph.setdefault(src, set()).add(dst_file)
+        inits: list[str] = []
+        module = ctx.nodes[e["dst"]].path
+        if ctx.facts_by_path[src][0] == "python":
+            module, inits = _python_loads(ctx, e)
+        loads = {module: _Load(int(e["line"]))}
+        loads.update((init, _Load(int(e["line"]), module)) for init in inits)
+        for dst, load in loads.items():
+            if dst == src or dst not in ctx.nodes or ctx.nodes[dst].kind != "file":
+                continue
+            known = graph.setdefault(src, {}).get(dst)
+            # 同一依赖既有直接写明的语句又有连带执行的，提示里引用写明的那条更好找。
+            if known is None or (known.imported and not load.imported):
+                graph[src][dst] = load
+    return graph
 
-    for scc in _tarjan_sccs(file_graph):
-        cycle_label = " -> ".join(scc)
+
+def _shortest_cycle(graph: dict[str, dict[str, _Load]], start: str) -> list[str]:
+    """从 `start` 出发回到 `start` 的最短路径（末尾不重复 `start`）；`start` 必须在某个循环里。"""
+    came_from: dict[str, str] = {}
+    queue = deque([start])
+    while queue:
+        cur = queue.popleft()
+        for nxt in sorted(graph.get(cur, ())):
+            if nxt == start:
+                path = [cur]
+                while path[-1] != start:
+                    path.append(came_from[path[-1]])
+                return path[::-1]
+            if nxt not in came_from:
+                came_from[nxt] = cur
+                queue.append(nxt)
+    raise ValueError(f"{start} 不在任何循环里")
+
+
+def check_file_cycle(ctx: RuleContext) -> Iterator[CheckIssue]:
+    """K7：模块顶层的运行时导入（含连带执行的包初始化）不得成环。"""
+    graph = _runtime_file_graph(ctx)
+    for scc in _tarjan_sccs({src: set(loads) for src, loads in graph.items()}):
+        path = _shortest_cycle(graph, scc[0])
+        hops = []
+        for src, dst in zip(path, [*path[1:], path[0]], strict=True):
+            load = graph[src][dst]
+            why = f"（导入 {load.imported} 时先执行）" if load.imported else ""
+            hops.append(f"{src}:{load.line} -> {dst}{why}")
+        scope = f"{len(scc)} 个文件"
+        if len(path) < len(scc):
+            scope += f"互相可达，其中一条经过 {len(path)} 个文件"
         yield CheckIssue(
             rule="K7",
             code="file_cycle",
             severity="error",
             src=scc[0],
-            dst=cycle_label,
-            message=f"模块顶层运行时导入形成循环（{len(scc)} 个文件）：{cycle_label} -> {scc[0]}",
-            path=scc[0],
-            line=1,
+            dst=" -> ".join(scc),  # 基线按 (src, dst) 认同一个循环，用排好序的成员才不随路径变化
+            message=f"模块顶层运行时导入存在循环（{scope}；是否报错取决于先导入谁）：{'；'.join(hops)}",
+            path=path[0],
+            line=graph[path[0]][[*path, path[0]][1]].line,
             confidence="确定",
         )
 
