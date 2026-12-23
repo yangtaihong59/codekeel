@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from codekeel.check.model import DEPENDENCY_KINDS, IMPORT_KINDS, CheckIssue, RuleContext
+from codekeel.view.impact import is_test_file
 
 # 起点 -> 可直接到达的节点
 _Adjacency = dict[str, list[str]]
@@ -430,8 +431,18 @@ def _is_private_symbol_name(name: str) -> bool:
     return not (name.startswith("__") and name.endswith("__"))
 
 
+def _private_import_hint(ctx: RuleContext, src_file: str, src_sub: str) -> str:
+    """测试和工具脚本常要直接碰内部实现，不算破坏生产代码的边界；返回降级说明，空串表示不降。"""
+    if is_test_file(src_file):
+        return "（测试文件，降为提示）"
+    spec = ctx.config.subsystems.get(src_sub)  # 不属于任何子系统的文件没有角色，不降级
+    if spec is not None and spec.role == "工具":
+        return "（工具子系统，降为提示）"
+    return ""
+
+
 def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
-    """K8：不得跨子系统导入以下划线开头的名称（`__dunder__` 除外）。"""
+    """K8：不得跨子系统导入以下划线开头的名称（`__dunder__` 除外）；测试与工具导入时只作提示。"""
     seen_k8: set[tuple[str, str]] = set()
     for e, src_sub, dst_sub in ctx.cross_subsystem_edges(IMPORT_KINDS):
         dst = e["dst"]
@@ -442,14 +453,15 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
                 key = (src_file, dst)
                 if key not in seen_k8:
                     seen_k8.add(key)
+                    hint = _private_import_hint(ctx, src_file, src_sub)
                     sev = "error" if e["confidence"] == "确定" else "warning"
                     yield CheckIssue(
                         rule="K8",
                         code="private_import",
-                        severity=sev,
+                        severity="info" if hint else sev,
                         src=src_file,
                         dst=dst,
-                        message=f"跨子系统（{src_sub} -> {dst_sub}）导入私有符号 {dst}",
+                        message=f"跨子系统（{src_sub} -> {dst_sub}）导入私有符号 {dst}{hint}",
                         path=src_file,
                         line=int(e["line"]),
                         confidence=str(e["confidence"]),
@@ -484,13 +496,14 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
             key = (rel_path, dst_id)
             if key not in seen_k8:
                 seen_k8.add(key)
+                hint = _private_import_hint(ctx, rel_path, src_sub)
                 yield CheckIssue(
                     rule="K8",
                     code="private_import",
-                    severity="error",
+                    severity="info" if hint else "error",
                     src=rel_path,
                     dst=dst_id,
-                    message=f"跨子系统（{src_sub} -> {dst_sub}）导入私有名称 {dst_id}",
+                    message=f"跨子系统（{src_sub} -> {dst_sub}）导入私有名称 {dst_id}{hint}",
                     path=rel_path,
                     line=ln,
                     confidence="确定",
