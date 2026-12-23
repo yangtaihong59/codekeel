@@ -6,7 +6,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from typing import Any
 
-from codekeel.index.rollup import ancestor_at_level, build_parent_map
+from codekeel.index.rollup import NodeLookup, ancestor_at_level, build_parent_map
 from codekeel.index.schema import NodeRecord
 from codekeel.output import (
     LEVEL_BUDGETS,
@@ -143,7 +143,6 @@ def _traverse_direction(
 def _collect_blind_spots(
     conn: sqlite3.Connection,
     nodes: dict[str, NodeRecord],
-    parents: dict[str, str | None],
     expanded_in: set[str],
     traversed_out: set[str],
     all_traversed: set[str],
@@ -155,8 +154,9 @@ def _collect_blind_spots(
     """
     target_ids: set[str] = set()
     target_names: set[str] = set()
+    lookup = NodeLookup(conn)
     for node_id in expanded_in & nodes.keys():
-        ids, names = possible_callee_scope(nodes[node_id], parents)
+        ids, names = possible_callee_scope(lookup, nodes[node_id])
         target_ids |= ids
         target_names |= names
     unresolved_list = find_unresolved_calls(conn, target_ids, target_names, from_ids=traversed_out)
@@ -258,7 +258,6 @@ def trace_query(
     unresolved_list, parse_errors = _collect_blind_spots(
         ctx.conn,
         nodes,
-        parents,
         expanded_in,
         traversed_out,
         all_traversed,

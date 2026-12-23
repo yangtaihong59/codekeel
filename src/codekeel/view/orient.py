@@ -26,6 +26,7 @@ from codekeel.view.cards import (
     render_l2,
     render_l3,
     render_l4,
+    row_to_node,
 )
 from codekeel.view.impact import is_test_file
 from codekeel.view.search import (
@@ -52,10 +53,14 @@ _KIND_LABEL: dict[str, str] = {
     "method": "L4 方法",
     "const": "L4 常量",
     "http": "L4 接口",
+    "wsf_type": "L4 WSF 类型",
+    "wsf_script": "L4 脚本接口",
     "object": "L2 对象",
 }
 
-_NAMED_KINDS: frozenset[str] = frozenset({"function", "method", "class", "type", "port", "const"})
+_NAMED_KINDS: frozenset[str] = frozenset(
+    {"function", "method", "class", "type", "port", "const", "wsf_type", "wsf_script"}
+)
 
 
 @dataclass(frozen=True)
@@ -78,12 +83,11 @@ def _qualname(node: NodeRecord) -> str:
 
 def _rank_matches(
     conn: sqlite3.Connection,
-    nodes: dict[str, NodeRecord],
     matches: list[NodeRecord],
     *,
     prefer_non_test: bool = False,
 ) -> tuple[NodeRecord, ...]:
-    use_counts = production_use_counts(conn, nodes)
+    use_counts = production_use_counts(conn, matches)
     dedup: dict[str, NodeRecord] = {}
     for n in matches:
         dedup[n.id] = n
@@ -116,6 +120,74 @@ def _load_registered_aliases(conn: sqlite3.Connection) -> tuple[dict[str, list[s
     return by_node, by_alias
 
 
+def _filter_cpp_ctor_shadowing(matches: list[NodeRecord], query: str) -> list[NodeRecord]:
+    """Exclude C++ constructors `Cls::Cls` when `query` uniquely names their enclosing class `Cls`."""
+    cls_ids = {n.id for n in matches if n.kind == "class" and n.lang == "cpp" and n.name == query}
+    if not cls_ids:
+        return matches
+    filtered = [
+        n
+        for n in matches
+        if not (n.lang == "cpp" and n.kind == "method" and n.name == query and n.parent in cls_ids)
+    ]
+    return filtered or matches
+
+
+def _match_exact_id(conn: sqlite3.Connection, q: str) -> NodeRecord | None:
+    """Tier 1: a node ID, a file path, or `path:line` (innermost definition there, else the file)."""
+
+    def by_id(node_id: str) -> NodeRecord | None:
+        row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        return row_to_node(row) if row is not None else None
+
+    node = by_id(q)
+    if node is None and "::" in q:
+        path, symbol = q.split("::", 1)
+        node = by_id(f"{normalize_rel_path(path)}::{symbol}")
+    if node is not None:
+        return node
+
+    located = _PATH_LINE_RE.match(q)
+    file_node = by_id(normalize_rel_path(located.group(1) if located else q))
+    if file_node is None or file_node.kind != "file":
+        return None
+    if located is None:
+        return file_node
+    line = int(located.group(2))
+    enclosing = [
+        row_to_node(row)
+        for row in conn.execute(
+            """
+            SELECT * FROM nodes
+            WHERE path = ? AND kind IN ('function', 'method', 'class', 'const')
+              AND line_start <= ? AND line_end >= ?
+            """,
+            (file_node.path, line, line),
+        )
+    ]
+    return min(
+        enclosing,
+        key=lambda n: (n.line_end - n.line_start, -n.level, -n.line_start, n.id),
+        default=file_node,
+    )
+
+
+def _match_exact_name(conn: sqlite3.Connection, q: str) -> list[NodeRecord]:
+    """Tier 2: nodes named `q`, or whose qualified name is `q` (`Cls.method`, C++ `Cls::method`)."""
+    dotted = q.replace("::", ".")
+    names = {q, dotted.rsplit(".", 1)[-1]}
+    rows = conn.execute(f"SELECT * FROM nodes WHERE name IN ({','.join('?' * len(names))})", sorted(names))
+    matches = []
+    for node in map(row_to_node, rows):
+        if node.kind == "subsystem" and node.name == q:
+            matches.append(node)
+        elif node.kind in _NAMED_KINDS:
+            qualname = _qualname(node)
+            if node.name == q or qualname in (q, dotted) or qualname.endswith(f"::{dotted}"):
+                matches.append(node)
+    return _filter_cpp_ctor_shadowing(matches, q)
+
+
 def resolve_target(
     conn: sqlite3.Connection,
     config: CodeKeelConfig,
@@ -130,75 +202,23 @@ def resolve_target(
     if not q:
         return MatchResult(query=query, tier=0, matches=())
 
-    nodes = load_all_nodes(conn)
-    aliases_by_node, nodes_by_alias = _load_registered_aliases(conn)
-    norm_q = normalize_rel_path(q)
-
-    # ------------------------------------------------------------------
-    # Tier 1: Exact node ID (`path::QualName`, subsystem, `zone:...`, `object:...`, `http:...`),
-    #         `path:line` (enclosing function/class at line, else file),
-    #         or exact normalized file path.
-    # ------------------------------------------------------------------
-    tier1: list[NodeRecord] = []
-
-    if q in nodes:
-        tier1.append(nodes[q])
-    elif "::" in q:
-        # Also try normalizing leading ./ before ::
-        left, right = q.split("::", 1)
-        norm_id = f"{normalize_rel_path(left)}::{right}"
-        if norm_id in nodes:
-            tier1.append(nodes[norm_id])
-
-    if not tier1:
-        pl_match = _PATH_LINE_RE.match(q)
-        if pl_match:
-            raw_path, raw_line = pl_match.group(1), pl_match.group(2)
-            cand_path = normalize_rel_path(raw_path)
-            line_no = int(raw_line)
-            if cand_path in nodes and nodes[cand_path].kind == "file":
-                enclosing = [
-                    n
-                    for n in nodes.values()
-                    if n.path == cand_path
-                    and n.kind in ("function", "method", "class", "const")
-                    and n.line_start <= line_no <= n.line_end
-                ]
-                if enclosing:
-                    best = min(
-                        enclosing,
-                        key=lambda n: (n.line_end - n.line_start, -n.level, -n.line_start, n.id),
-                    )
-                    tier1.append(best)
-                else:
-                    tier1.append(nodes[cand_path])
-
-    if not tier1 and norm_q in nodes and nodes[norm_q].kind == "file":
-        tier1.append(nodes[norm_q])
-
-    if tier1:
+    # Tiers 1 and 2 answer most queries, so they read single rows instead of the whole node table.
+    exact = _match_exact_id(conn, q)
+    if exact is not None:
         # A subsystem ID is a bare word, so it is the only ID that can also be a symbol's name.
-        namesakes: tuple[NodeRecord, ...] = ()
-        if tier1[0].kind == "subsystem":
-            same_name = [n for n in nodes.values() if n.kind in _NAMED_KINDS and n.name == q]
-            namesakes = _rank_matches(conn, nodes, same_name, prefer_non_test=True)
+        same_name = _match_exact_name(conn, q) if exact.kind == "subsystem" else []
+        namesakes = _rank_matches(conn, [n for n in same_name if n.id != exact.id], prefer_non_test=True)
+        return MatchResult(query=q, tier=1, matches=(exact,), namesakes=namesakes)
+
+    prefer_non_test = "test" not in q.lower()
+    named = _match_exact_name(conn, q)
+    if named:
         return MatchResult(
-            query=q, tier=1, matches=_rank_matches(conn, nodes, tier1), namesakes=namesakes
+            query=q, tier=2, matches=_rank_matches(conn, named, prefer_non_test=prefer_non_test)
         )
 
-    # ------------------------------------------------------------------
-    # Tier 2: Exact symbol/type/port/const name (or qualname) OR exact subsystem name
-    # ------------------------------------------------------------------
-    tier2: list[NodeRecord] = []
-    for n in nodes.values():
-        if n.kind in _NAMED_KINDS:
-            if n.name == q or _qualname(n) == q:
-                tier2.append(n)
-        elif n.kind == "subsystem" and n.name == q:
-            tier2.append(n)
-
-    if tier2:
-        return MatchResult(query=q, tier=2, matches=_rank_matches(conn, nodes, tier2, prefer_non_test="test" not in q.lower()))
+    nodes = load_all_nodes(conn)
+    aliases_by_node, nodes_by_alias = _load_registered_aliases(conn)
 
     # ------------------------------------------------------------------
     # Tier 3: Registered `home` concept, `objects` name/alias, or string-keyed `registered_name`
@@ -224,7 +244,7 @@ def resolve_target(
         return MatchResult(
             query=q,
             tier=3,
-            matches=_rank_matches(conn, nodes, tier3, prefer_non_test="test" not in q_lower),
+            matches=_rank_matches(conn, tier3, prefer_non_test=prefer_non_test),
         )
 
     # ------------------------------------------------------------------
@@ -232,7 +252,7 @@ def resolve_target(
     # ------------------------------------------------------------------
     tier4: list[NodeRecord] = []
     for n in nodes.values():
-        if n.kind in ("function", "method", "class", "type", "port", "const"):
+        if n.kind in _NAMED_KINDS:
             if n.name.lower().startswith(q_lower) or _qualname(n).lower().startswith(q_lower):
                 tier4.append(n)
         elif n.kind == "subsystem" and (
@@ -247,14 +267,14 @@ def resolve_target(
         others = [
             n
             for n in nodes.values()
-            if n.kind in ("function", "method", "class", "type", "port", "const")
+            if n.kind in _NAMED_KINDS
             and n.id != tier4[0].id
             and fragment in normalize_name(n.name)
             and not is_test_file(n.path)
         ]
-        return MatchResult(query=q, tier=4, matches=(tier4[0], *_rank_matches(conn, nodes, others)))
+        return MatchResult(query=q, tier=4, matches=(tier4[0], *_rank_matches(conn, others)))
     if tier4:
-        return MatchResult(query=q, tier=4, matches=_rank_matches(conn, nodes, tier4, prefer_non_test="test" not in q_lower))
+        return MatchResult(query=q, tier=4, matches=_rank_matches(conn, tier4, prefer_non_test=prefer_non_test))
 
     # ------------------------------------------------------------------
     # Tier 5: Keyword search. Evidence of relevance, never of identity: callers must present
@@ -334,9 +354,9 @@ def render_candidates(
 ) -> QueryResult:
     """Render at most 8 disambiguation candidates without ever guessing."""
     parents, levels = build_parent_map(ctx.conn)
-    uses = production_use_counts(ctx.conn, load_all_nodes(ctx.conn))
     total = len(match_result.matches)
     shown = match_result.matches[:MAX_CANDIDATES]
+    uses = production_use_counts(ctx.conn, shown)
     omitted = max(0, total - len(shown))
 
     cand_lines: list[str] = []
@@ -481,7 +501,7 @@ def render_candidates(
 
 def render_node_card(ctx: IndexContext, node: NodeRecord) -> QueryResult:
     """Dispatch a resolved single node to its natural card level (L4/L3/L2/L1)."""
-    if node.kind in ("function", "method", "class", "type", "port", "const", "http"):
+    if node.kind in ("function", "method", "class", "type", "port", "const", "http", "wsf_type", "wsf_script"):
         return render_l4(ctx, node.id)
     if node.kind == "file":
         return render_l3(ctx, node.id)

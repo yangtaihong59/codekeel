@@ -120,6 +120,7 @@ class CodeKeelConfig:
     flows: dict[str, FlowConfig] = field(default_factory=dict)
     http_clients: tuple[str, ...] = ()
     openapi: str | None = None
+    wsf_bridge: bool | None = None
     auto_partitioned: bool = False
     config_sha: str = ""
     config_path: str | None = None
@@ -291,6 +292,8 @@ def parse_config_dict(
     http_clients = _as_str_tuple(data.get("http_clients"), "http_clients")
     openapi_raw = data.get("openapi")
     openapi = normalize_rel_path(str(openapi_raw)) if openapi_raw else None
+    wsf_bridge_raw = data.get("wsf_bridge")
+    wsf_bridge = bool(wsf_bridge_raw) if wsf_bridge_raw is not None else None
 
     return CodeKeelConfig(
         schema=SCHEMA_V2,
@@ -302,6 +305,7 @@ def parse_config_dict(
         flows=flows,
         http_clients=http_clients,
         openapi=openapi,
+        wsf_bridge=wsf_bridge,
         auto_partitioned=False,
         config_sha=config_sha,
         config_path=config_path,
@@ -309,6 +313,9 @@ def parse_config_dict(
 
 
 TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".mts", ".cts")
+CPP_HEADER_EXTENSIONS: tuple[str, ...] = (".h", ".hpp", ".hh", ".hxx", ".ipp", ".inl")
+CPP_SOURCE_EXTENSIONS: tuple[str, ...] = (".c", ".cc", ".cpp", ".cxx")
+CPP_EXTENSIONS: tuple[str, ...] = CPP_HEADER_EXTENSIONS + CPP_SOURCE_EXTENSIONS
 
 
 def is_typescript_path(rel_path: str) -> bool:
@@ -316,8 +323,23 @@ def is_typescript_path(rel_path: str) -> bool:
     return rel_path.endswith(TS_EXTENSIONS)
 
 
-def discover_source_files(repo_root: Path, *, include_typescript: bool = True) -> list[str]:
-    """Return sorted repo-relative POSIX paths for all non-ignored Python (and optional TS) files."""
+def is_cpp_header_path(rel_path: str) -> bool:
+    """Return True if `rel_path` has a supported C/C++ header extension."""
+    return rel_path.endswith(CPP_HEADER_EXTENSIONS)
+
+
+def is_cpp_path(rel_path: str) -> bool:
+    """Return True if `rel_path` has a supported C/C++ source or header extension."""
+    return rel_path.endswith(CPP_EXTENSIONS)
+
+
+def discover_source_files(
+    repo_root: Path,
+    *,
+    include_typescript: bool = True,
+    include_cpp: bool = True,
+) -> list[str]:
+    """Return sorted repo-relative POSIX paths for all non-ignored Python, TS, and C/C++ files."""
     root = repo_root.resolve()
     results: list[str] = []
 
@@ -336,7 +358,9 @@ def discover_source_files(repo_root: Path, *, include_typescript: bool = True) -
                     continue
                 _walk(entry)
             elif entry.is_file() and (
-                name.endswith(".py") or (include_typescript and name.endswith(TS_EXTENSIONS))
+                name.endswith(".py")
+                or (include_typescript and name.endswith(TS_EXTENSIONS))
+                or (include_cpp and name.endswith(CPP_EXTENSIONS))
             ):
                 results.append(entry.relative_to(root).as_posix())
 
@@ -346,7 +370,7 @@ def discover_source_files(repo_root: Path, *, include_typescript: bool = True) -
 
 def discover_python_files(repo_root: Path) -> list[str]:
     """Return sorted repo-relative POSIX paths for all non-ignored .py files."""
-    return discover_source_files(repo_root, include_typescript=False)
+    return discover_source_files(repo_root, include_typescript=False, include_cpp=False)
 
 
 def auto_partition_config(

@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e ".[ts,dev]"
+      - run: pip install -e ".[all,dev]"
       - run: ruff check src tests
       - run: pytest -q -n auto
       # 逐个文件单独运行：整套一起跑时，先加载的模块会掩盖循环导入。

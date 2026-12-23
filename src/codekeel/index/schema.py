@@ -99,6 +99,25 @@ class NodeRecord:
     summary_source: str
 
 
+def row_to_node(row: sqlite3.Row) -> NodeRecord:
+    return NodeRecord(
+        id=row["id"],
+        parent=row["parent"],
+        level=int(row["level"]),
+        kind=row["kind"],
+        lang=row["lang"],
+        path=row["path"],
+        line_start=int(row["line_start"]),
+        line_end=int(row["line_end"]),
+        name=row["name"],
+        signature=row["signature"],
+        is_public=int(row["is_public"]),
+        is_planned=int(row["is_planned"]),
+        summary=row["summary"],
+        summary_source=row["summary_source"],
+    )
+
+
 @dataclass(frozen=True)
 class EdgeRecord:
     src: str

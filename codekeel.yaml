@@ -6,7 +6,7 @@ library_groups:
   web: [fastapi, starlette, http]
   db: [sqlite3]
   process: [subprocess]
-  parser: [tree_sitter, tree_sitter_typescript]
+  parser: [tree_sitter, tree_sitter_typescript, tree_sitter_cpp]
 
 layers:
   0: {name: 基础, forbid: [web, process, parser]}

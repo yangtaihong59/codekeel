@@ -6,7 +6,7 @@ import math
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
@@ -14,7 +14,10 @@ from codekeel.config import CodeKeelConfig
 from codekeel.index.schema import NodeRecord
 from codekeel.view.impact import is_test_file
 
-_SYMBOL_KINDS = frozenset({"function", "method", "class", "type", "port", "const", "http"})
+_SYMBOL_KINDS = frozenset(
+    {"function", "method", "class", "type", "port", "const", "http", "wsf_type", "wsf_script"}
+)
+_MAX_SQL_PATHS = 400
 
 KIND_SORT_RANK: dict[str, int] = {
     "subsystem": 0,
@@ -26,6 +29,8 @@ KIND_SORT_RANK: dict[str, int] = {
     "const": 3,
     "method": 4,
     "http": 5,
+    "wsf_type": 5,
+    "wsf_script": 5,
     "zone": 6,
     "object": 7,
 }
@@ -121,20 +126,28 @@ def normalize_name(text: str) -> str:
     return re.sub(r"[_\-\s]+", "", text).lower()
 
 
-def production_use_counts(conn: sqlite3.Connection, nodes: dict[str, NodeRecord]) -> dict[str, int]:
+def production_use_counts(
+    conn: sqlite3.Connection, wanted: Sequence[NodeRecord] | None = None
+) -> dict[str, int]:
     """Return node id -> number of distinct production callers outside the node itself.
 
     A symbol's `import` lines are left out because the importing file's real uses are already
-    counted; a file counts the production files that depend on anything in it.
+    counted; a file counts the production files that depend on anything in it. With `wanted`, only
+    edges into those nodes' files are read, which keeps a lookup fast in a very large repository.
     """
+    sql = "SELECT e.src, e.dst, e.kind, e.path, n.path, n.kind FROM edges e JOIN nodes n ON n.id = e.dst"
+    paths = sorted({n.path for n in wanted}) if wanted is not None else []
+    if wanted is not None and len(paths) <= _MAX_SQL_PATHS:
+        sql += f" WHERE n.path IN ({','.join('?' * len(paths))})"
+    else:
+        paths = []
     callers: dict[str, set[str]] = {}
-    for src, dst, kind, path in conn.execute("SELECT src, dst, kind, path FROM edges"):
-        target = nodes.get(dst)
-        if target is None or not path or is_test_file(path):
+    for src, dst, kind, path, target_path, target_kind in conn.execute(sql, paths):
+        if not path or is_test_file(path):
             continue
-        if target.path and path != target.path:
-            callers.setdefault(target.path, set()).add(path)
-        if target.kind == "file" or kind in ("import", "import_type", "reexport"):
+        if target_path and path != target_path:
+            callers.setdefault(target_path, set()).add(path)
+        if target_kind == "file" or kind in ("import", "import_type", "reexport"):
             continue
         if src != dst and not src.startswith(f"{dst}."):
             callers.setdefault(dst, set()).add(src)
@@ -378,7 +391,7 @@ def search_keywords(
 ) -> SearchResult:
     """Return candidates containing every keyword, else those sharing enough rare terms."""
     docs = _build_docs(conn, config, nodes, aliases_by_node)
-    uses = production_use_counts(conn, nodes)
+    uses = production_use_counts(conn)
     full = _search_full(docs, query, uses)
     if full.nodes:
         return full
