@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from codekeel.check import run_check
+from codekeel.check.runner import run_check
 
 
 def _write(root: Path, rel: str, content: str) -> None:

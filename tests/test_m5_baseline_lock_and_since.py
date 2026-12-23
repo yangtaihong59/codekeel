@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from codekeel.check import run_check
+from codekeel.check.runner import run_check
 from codekeel.mcp_server import CodeKeelMCPServer
 
 
