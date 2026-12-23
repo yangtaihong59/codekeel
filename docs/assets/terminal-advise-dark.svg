@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 428" width="720" height="428" role="img" aria-label="codekeel advise 与最小割拆分终端输出示例">
+  <rect x="0.75" y="0.75" width="718.5" height="426.5" rx="12" fill="#141416" stroke="#2f3036" stroke-width="1.5"/>
+  <path d="M12,1.5 H708 A10.5,10.5 0 0 1 718.5,12 V38 H1.5 V12 A10.5,10.5 0 0 1 12,1.5 Z" fill="#1c1d21"/>
+  <line x1="1.5" y1="38" x2="718.5" y2="38" stroke="#2f3036" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5" fill="#55565e"/>
+  <circle cx="38" cy="20" r="5" fill="#55565e"/>
+  <circle cx="54" cy="20" r="5" fill="#55565e"/>
+  <text x="360" y="24" text-anchor="middle" fill="#9a9aa4" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, "Noto Sans SC", monospace' font-size="11.5">codekeel — nebula-studio (static read-only · 0 code executed)</text>
+
+  <g font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, "Noto Sans SC", monospace' font-size="12">
+    <text x="20" y="66"><tspan fill="#d4a359" font-weight="700">$</tspan> <tspan fill="#ececef" font-weight="600">codekeel advise</tspan></text>
+    <text x="20" y="88" fill="#9a9aa4">架构建议 5 条（只作诊断提醒，不阻断 check，退出码恒为 0）</text>
+
+    <rect x="20" y="100" width="680" height="76" rx="7" fill="#1b1b1e" stroke="#2f3036" stroke-width="1"/>
+    <rect x="20" y="100" width="3.5" height="76" rx="1.5" fill="#e06c6c"/>
+    <text x="34" y="120"><tspan fill="#e06c6c" font-weight="700">A2 子系统互相依赖</tspan>  <tspan fill="#9a9aa4">5 个子系统成环 · rustworkx 精确 MFAS</tspan></text>
+    <text x="34" y="142"><tspan fill="#ececef">破环切口（切断此 1 条边即可解除全部循环）：</tspan><tspan fill="#d4a359" font-weight="600">domain.telemetry → domain.tactics</tspan></text>
+    <text x="34" y="163" fill="#9a9aa4">└─ src/nebula/telemetry/codec.py:4  用到 DEFAULT_RISK_THRESHOLD</text>
+
+    <text x="20" y="198"><tspan fill="#d4a359" font-weight="700">A3 隐性共变契约</tspan>  <tspan fill="#ececef">cpp/engine/guidance_plugin.hpp ↔ contracts/models.py</tspan> <tspan fill="#9a9aa4">(共改 7 次，无静态连接)</tspan></text>
+    <text x="20" y="219"><tspan fill="#d4a359" font-weight="700">A4 逻辑变更热点</tspan>  <tspan fill="#ececef">src/nebula/physics/propagator.py</tspan> <tspan fill="#9a9aa4">(14 生产依赖 × 11 次提交)</tspan></text>
+
+    <line x1="20" y1="238" x2="700" y2="238" stroke="#2f3036" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="20" y="264"><tspan fill="#d4a359" font-weight="700">$</tspan> <tspan fill="#ececef" font-weight="600">codekeel check --suggest-split</tspan> <tspan fill="#6fb3a0">src/nebula/app/mission_controller.py</tspan></text>
+    <text x="20" y="286"><tspan fill="#68b884" font-weight="600">模块最小割拆分建议</tspan> <tspan fill="#9a9aa4">(rustworkx Stoer-Wagner · 跨分区割边 3 条 · LCOM4 = 5)</tspan></text>
+
+    <rect x="20" y="298" width="680" height="84" rx="7" fill="#1b1b1e" stroke="#2f3036" stroke-width="1"/>
+    <rect x="20" y="298" width="3.5" height="84" rx="1.5" fill="#d4a359"/>
+    <text x="34" y="320"><tspan fill="#d4a359" font-weight="700">分区 1</tspan> <tspan fill="#ececef">[part_1_launch_mission]</tspan><tspan x="366" fill="#9a9aa4">L24–L312   10 符号 · 内部边 21</tspan></text>
+    <text x="34" y="344"><tspan fill="#d4a359" font-weight="700">分区 2</tspan> <tspan fill="#ececef">[part_2_dispatch_anomaly_alert]</tspan><tspan x="366" fill="#9a9aa4">L318–L454   5 符号 · 内部边  7</tspan></text>
+    <text x="34" y="368"><tspan fill="#d4a359" font-weight="700">分区 3</tspan> <tspan fill="#ececef">[part_3_archive_audit_digest]</tspan><tspan x="366" fill="#9a9aa4">L460–L556   4 符号 · 独立孤岛</tspan></text>
+
+    <text x="20" y="408"><tspan fill="#d4a359" font-weight="700">$</tspan> <tspan fill="#ececef">codekeel check --write-baseline</tspan>  <tspan fill="#68b884">✓ 已锁死存量违规，CI 仅拦截新增架构退化</tspan></text>
+  </g>
+</svg>

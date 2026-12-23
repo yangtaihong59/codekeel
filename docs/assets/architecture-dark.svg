@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="CodeKeel 双层架构与开源引擎挂载图">
+  <defs>
+    <pattern id="ck-grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="#2f3036" opacity="0.55"/>
+    </pattern>
+    <marker id="arr-up-dark" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1,1 L6.5,4 L1,7" fill="none" stroke="#4a4b54" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-gold-dark" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1,1 L6.5,4 L1,7" fill="none" stroke="#c49448" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="0.75" y="0.75" width="958.5" height="446.5" rx="14" fill="#141416" stroke="#2f3036" stroke-width="1.5"/>
+  <rect x="1" y="1" width="958" height="446" rx="14" fill="url(#ck-grid-dark)"/>
+
+  <!-- Section Label: Top Row -->
+  <text x="28" y="30" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11.5" font-weight="600" letter-spacing="0.06em">人机同源输出面 · CONSUMERS</text>
+  <line x1="210" y1="26" x2="932" y2="26" stroke="#2f3036" stroke-width="1"/>
+  <rect x="28" y="42" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="40" y="52" width="54" height="17" rx="4" fill="#222327"/>
+  <text x="67" y="64" text-anchor="middle" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">交互蓝图</text>
+  <text x="40" y="87" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">Web 正交导图 / 依赖矩阵</text>
+  <text x="40" y="105" fill="#9a9aa4" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="10.5">codekeel serve · 零构建双视图</text>
+  <line x1="135.0" y1="150" x2="135.0" y2="120" stroke="#4a4b54" stroke-width="1.4" marker-end="url(#arr-up-dark)"/>
+  <circle cx="135.0" cy="150" r="3" fill="#d4a359"/>
+  <rect x="258" y="42" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="270" y="52" width="54" height="17" rx="4" fill="#222327"/>
+  <text x="297" y="64" text-anchor="middle" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">工作台</text>
+  <text x="270" y="87" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">Marglot 原生插件</text>
+  <text x="270" y="105" fill="#9a9aa4" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="10.5">共用只读 API · 轻量前端挂载</text>
+  <line x1="365.0" y1="150" x2="365.0" y2="120" stroke="#4a4b54" stroke-width="1.4" marker-end="url(#arr-up-dark)"/>
+  <circle cx="365.0" cy="150" r="3" fill="#d4a359"/>
+  <rect x="488" y="42" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="500" y="52" width="54" height="17" rx="4" fill="#222327"/>
+  <text x="527" y="64" text-anchor="middle" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">流水线</text>
+  <text x="500" y="87" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">CLI &amp; CI 增量门禁</text>
+  <text x="500" y="105" fill="#9a9aa4" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="10.5">check · advise · baseline</text>
+  <line x1="595.0" y1="150" x2="595.0" y2="120" stroke="#4a4b54" stroke-width="1.4" marker-end="url(#arr-up-dark)"/>
+  <circle cx="595.0" cy="150" r="3" fill="#d4a359"/>
+  <rect x="718" y="42" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="730" y="52" width="54" height="17" rx="4" fill="#222327"/>
+  <text x="757" y="64" text-anchor="middle" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">编码代理</text>
+  <text x="730" y="87" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">MCP 字节预算卡片</text>
+  <text x="730" y="105" fill="#9a9aa4" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="10.5">orient · zoom · trace</text>
+  <line x1="825.0" y1="150" x2="825.0" y2="120" stroke="#4a4b54" stroke-width="1.4" marker-end="url(#arr-up-dark)"/>
+  <circle cx="825.0" cy="150" r="3" fill="#d4a359"/>
+
+  <!-- Core Highlighted Box -->
+  <rect x="28" y="150" width="904" height="150" rx="12" fill="#191815" stroke="#d4a359" stroke-width="1.8"/>
+  <g transform="translate(44, 162) scale(0.32)">
+    <path fill="none" stroke="#ececef" stroke-width="7.5" stroke-linejoin="round" d="M49 12L28 32L49 52"/>
+    <g fill="#ececef"><circle cx="28" cy="32" r="5.5"/><circle cx="49" cy="12" r="8"/><circle cx="49" cy="52" r="8"/></g>
+    <rect fill="#d4a359" x="9" y="4.5" width="9.5" height="55" rx="4.5"/>
+  </g>
+  <text x="72" y="177" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="14" font-weight="700">CodeKeel 龙骨自持核心</text>
+  <text x="234" y="177" fill="#d4a359" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="12" font-weight="600">· 业务架构意图契约 + 跨语言图谱 + 防腐诊断</text>
+  <rect x="742" y="162" width="174" height="22" rx="11" fill="rgba(212, 163, 89, 0.14)" stroke="#d4a359" stroke-width="0.8"/>
+  <text x="829" y="176.5" text-anchor="middle" fill="#d4a359" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="10.5" font-weight="600">SQLite 静态只读增量索引</text>
+  <rect x="44" y="198" width="206" height="84" rx="8" fill="#211f1a" stroke="#2f3036" stroke-width="1.1"/>
+  <rect x="44" y="198" width="4" height="84" rx="2" fill="#d4a359"/>
+  <text x="60" y="226" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">分层与写权限契约</text>
+  <text x="60" y="249" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">K1–K8 确定性边界</text>
+  <text x="60" y="268" fill="#72727c" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">planned 新模块落位预检</text>
+  <rect x="264" y="198" width="206" height="84" rx="8" fill="#211f1a" stroke="#2f3036" stroke-width="1.1"/>
+  <rect x="264" y="198" width="4" height="84" rx="2" fill="#d4a359"/>
+  <text x="280" y="226" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">五维架构防腐诊断</text>
+  <text x="280" y="249" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">A1–A5 · 支配树封装绕过</text>
+  <text x="280" y="268" fill="#72727c" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">accepted_advice 豁免账本</text>
+  <rect x="484" y="198" width="206" height="84" rx="8" fill="#211f1a" stroke="#2f3036" stroke-width="1.1"/>
+  <rect x="484" y="198" width="4" height="84" rx="2" fill="#d4a359"/>
+  <text x="500" y="226" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">跨语言缝合桥</text>
+  <text x="500" y="249" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">HTTP 路由 ⇄ C/C++ 注册宏</text>
+  <text x="500" y="268" fill="#72727c" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">无法判定盲区显式列出</text>
+  <rect x="704" y="198" width="206" height="84" rx="8" fill="#211f1a" stroke="#2f3036" stroke-width="1.1"/>
+  <rect x="704" y="198" width="4" height="84" rx="2" fill="#d4a359"/>
+  <text x="720" y="226" fill="#ececef" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="13.5" font-weight="600">五级边权守恒折叠</text>
+  <text x="720" y="249" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">L0 系统 → L4 符号缩放</text>
+  <text x="720" y="268" fill="#72727c" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11">SQLite 增量本地索引</text>
+  <line x1="135.0" y1="356" x2="135.0" y2="306" stroke="#c49448" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-gold-dark)"/>
+  <circle cx="135.0" cy="356" r="3" fill="#d4a359"/>
+  <rect x="28" y="356" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="40" y="366" width="66" height="17" rx="4" fill="rgba(212, 163, 89, 0.14)"/>
+  <text x="73" y="378" text-anchor="middle" fill="#d4a359" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">图计算内核</text>
+  <text x="40" y="401" fill="#ececef" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="13.5" font-weight="700">rustworkx</text>
+  <text x="40" y="419" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10.8">MFAS 破环 · 支配树 · PageRank</text>
+  <line x1="365.0" y1="356" x2="365.0" y2="306" stroke="#c49448" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-gold-dark)"/>
+  <circle cx="365.0" cy="356" r="3" fill="#d4a359"/>
+  <rect x="258" y="356" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="270" y="366" width="66" height="17" rx="4" fill="rgba(212, 163, 89, 0.14)"/>
+  <text x="303" y="378" text-anchor="middle" fill="#d4a359" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">精确索引</text>
+  <text x="270" y="401" fill="#ececef" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="13.5" font-weight="700">SCIP / clangd</text>
+  <text x="270" y="419" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10.8">编译器级确定索引 · tree-sitter 兜底</text>
+  <line x1="595.0" y1="356" x2="595.0" y2="306" stroke="#c49448" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-gold-dark)"/>
+  <circle cx="595.0" cy="356" r="3" fill="#d4a359"/>
+  <rect x="488" y="356" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="500" y="366" width="66" height="17" rx="4" fill="rgba(212, 163, 89, 0.14)"/>
+  <text x="533" y="378" text-anchor="middle" fill="#d4a359" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">导入门禁</text>
+  <text x="500" y="401" fill="#ececef" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="13.5" font-weight="700">Tach / dep-cruiser</text>
+  <text x="500" y="419" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10.8">单语言导入墙 · 归一化汇总报告</text>
+  <line x1="825.0" y1="356" x2="825.0" y2="306" stroke="#c49448" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-gold-dark)"/>
+  <circle cx="825.0" cy="356" r="3" fill="#d4a359"/>
+  <rect x="718" y="356" width="214" height="74" rx="9" fill="#1b1b1e" stroke="#2f3036" stroke-width="1.2"/>
+  <rect x="730" y="366" width="66" height="17" rx="4" fill="rgba(212, 163, 89, 0.14)"/>
+  <text x="763" y="378" text-anchor="middle" fill="#d4a359" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10" font-weight="600">框图排版</text>
+  <text x="730" y="401" fill="#ececef" font-family='ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace' font-size="13.5" font-weight="700">elkjs (离线内置)</text>
+  <text x="730" y="419" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="10.8">杉山分层正交布线 · 无需 Node.js</text>
+
+  <!-- Section Label: Bottom Row -->
+  <rect x="358" y="317" width="244" height="22" rx="11" fill="#141416" stroke="#2f3036" stroke-width="1"/>
+  <text x="480" y="331.5" text-anchor="middle" fill="#9a9aa4" font-family='system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif' font-size="11" font-weight="600" letter-spacing="0.04em">可插拔开源引擎挂载槽 · adapters/</text>
+</svg>
