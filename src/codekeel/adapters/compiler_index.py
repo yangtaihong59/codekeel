@@ -23,7 +23,7 @@ from urllib.parse import unquote, urlparse
 
 import yaml
 
-from codekeel.config import CodeKeelConfig, normalize_rel_path
+from codekeel.config import CodeKeelConfig, is_rust_path, normalize_rel_path
 from codekeel.index.schema import EdgeRecord, NodeRecord
 
 CONFIDENCE_CERTAIN = "确定"
@@ -129,7 +129,7 @@ def _read_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
     raise ValueError("SCIP protobuf truncated varint")
 
 
-def _iter_pb_fields(buf: bytes | memoryview) -> Iterable[tuple[int, int, Any]]:
+def iter_pb_fields(buf: bytes | memoryview) -> Iterable[tuple[int, int, Any]]:
     """Yield `(field_number, wire_type, value)` for a protobuf message buffer."""
     pos = 0
     n = len(buf)
@@ -160,7 +160,7 @@ def _iter_pb_fields(buf: bytes | memoryview) -> Iterable[tuple[int, int, Any]]:
             raise ValueError(f"Unsupported protobuf wire type {wire_type}")
 
 
-def _decode_packed_varints(buf: bytes | memoryview) -> list[int]:
+def decode_packed_varints(buf: bytes | memoryview) -> list[int]:
     out: list[int] = []
     pos = 0
     n = len(buf)
@@ -214,6 +214,9 @@ def encode_scip_protobuf(index_dict: dict[str, Any]) -> bytes:
             m_parts.append(_pb_bytes_field(2, b"".join(t_parts)))
         if meta.get("project_root"):
             m_parts.append(_pb_bytes_field(3, str(meta["project_root"]).encode("utf-8")))
+        tde = meta.get("text_document_encoding", meta.get("textDocumentEncoding"))
+        if tde is not None:
+            m_parts.append(_pb_varint_field(4, int(tde)))
         chunks.append(_pb_bytes_field(1, b"".join(m_parts)))
 
     for doc in index_dict.get("documents", ()):
@@ -263,6 +266,9 @@ def encode_scip_protobuf(index_dict: dict[str, Any]) -> bytes:
             d_parts.append(_pb_bytes_field(3, b"".join(s_parts)))
         if doc.get("language"):
             d_parts.append(_pb_bytes_field(4, str(doc["language"]).encode("utf-8")))
+        pos_enc = doc.get("position_encoding", doc.get("positionEncoding"))
+        if pos_enc is not None:
+            d_parts.append(_pb_varint_field(6, int(pos_enc)))
         chunks.append(_pb_bytes_field(2, b"".join(d_parts)))
 
     return b"".join(chunks)
@@ -306,7 +312,7 @@ def _parse_scip_pb_bytes(raw: bytes) -> CompilerIndexData:
             "enclosing_symbol": "",
             "relationships": [],
         }
-        for fnum, wtype, val in _iter_pb_fields(buf):
+        for fnum, wtype, val in iter_pb_fields(buf):
             if fnum == 1 and wtype == 2:
                 info["symbol"] = bytes(val).decode("utf-8", errors="replace")
             elif fnum == 3 and wtype == 2:
@@ -315,7 +321,7 @@ def _parse_scip_pb_bytes(raw: bytes) -> CompilerIndexData:
                 rel_sym = ""
                 is_impl = False
                 is_type_def = False
-                for rf, rw, rv in _iter_pb_fields(val):
+                for rf, rw, rv in iter_pb_fields(val):
                     if rf == 1 and rw == 2:
                         rel_sym = bytes(rv).decode("utf-8", errors="replace")
                     elif rf == 3 and rw == 0:
@@ -332,28 +338,31 @@ def _parse_scip_pb_bytes(raw: bytes) -> CompilerIndexData:
                 info["enclosing_symbol"] = bytes(val).decode("utf-8", errors="replace")
         return info
 
-    for fnum, wtype, val in _iter_pb_fields(memoryview(raw)):
+    for fnum, wtype, val in iter_pb_fields(memoryview(raw)):
         if fnum == 1 and wtype == 2:  # Metadata
-            for mf, mw, mv in _iter_pb_fields(val):
+            for mf, mw, mv in iter_pb_fields(val):
                 if mf == 2 and mw == 2:  # ToolInfo
-                    for tf, tw, tv in _iter_pb_fields(mv):
+                    for tf, tw, tv in iter_pb_fields(mv):
                         if tf == 1 and tw == 2:
                             tool_name = bytes(tv).decode("utf-8", errors="replace") or "scip"
         elif fnum == 2 and wtype == 2:  # Document
             rel_path = ""
             occs: list[tuple[list[int], str, int]] = []
             doc_syms: list[dict[str, Any]] = []
-            for df, dw, dv in _iter_pb_fields(val):
+            for df, dw, dv in iter_pb_fields(val):
                 if df == 1 and dw == 2:
                     rel_path = normalize_rel_path(bytes(dv).decode("utf-8", errors="replace"))
+                    if is_rust_path(rel_path):
+                        rel_path = ""
+                        break
                 elif df == 2 and dw == 2:  # Occurrence
                     rng: list[int] = []
                     sym_str = ""
                     roles = 0
-                    for of, ow, ov in _iter_pb_fields(dv):
+                    for of, ow, ov in iter_pb_fields(dv):
                         if of == 1:
                             if ow == 2:
-                                rng.extend(_decode_packed_varints(ov))
+                                rng.extend(decode_packed_varints(ov))
                             elif ow == 0:
                                 rng.append(int(ov))
                         elif of == 2 and ow == 2:
@@ -367,7 +376,7 @@ def _parse_scip_pb_bytes(raw: bytes) -> CompilerIndexData:
                     if sinfo["symbol"]:
                         doc_syms.append(sinfo)
                         symbols_meta[sinfo["symbol"]] = sinfo
-            if rel_path:
+            if rel_path and not is_rust_path(rel_path):
                 doc_entries.append((rel_path, occs, doc_syms))
         elif fnum == 3 and wtype == 2:  # external_symbols
             sinfo = _decode_symbol_info(val)
@@ -444,12 +453,19 @@ def _parse_scip_json(data: dict[str, Any]) -> CompilerIndexData:
 def load_scip_index(path: Path) -> CompilerIndexData:
     """Load a SCIP index from either binary `.scip` protobuf or `.scip.json`/`.json`."""
     raw = path.read_bytes()
-    stripped = raw.lstrip()
-    if path.suffix.lower() == ".json" or stripped.startswith(b"{"):
+    if path.suffix.lower() == ".json":
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"Invalid SCIP JSON index: {path}")
         return _parse_scip_json(data)
+    # protobuf Metadata 字段的 tag 为 0x0a('\n')，长度恰为 123(0x7b='{') 时 lstrip() 会误判为 JSON。
+    if raw.lstrip().startswith(b"{"):
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return _parse_scip_pb_bytes(raw)
+        if isinstance(data, dict):
+            return _parse_scip_json(data)
     return _parse_scip_pb_bytes(raw)
 
 

@@ -99,6 +99,12 @@ subsystems:
     claim: 挂载 SCIP 与 clangd 编译器级索引导入器，提供确定可信度的符号与跨文件引用。
     home: [SCIP 索引, clangd 索引]
     may_use: [base.config, base.store]
+  adapters.rust_scip:
+    layer: 1
+    role: 适配
+    paths: [src/codekeel/adapters/rust_scip.py]
+    claim: 按源码位置读取 rust-analyzer SCIP 索引并校验过期，为 Rust 解析层提供纯数据位置答案；不碰语法树也不写库。
+    may_use: [base.config, adapters.compiler]
 
   graph.resolve:
     layer: 2
