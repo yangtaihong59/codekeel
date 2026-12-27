@@ -148,6 +148,12 @@ def open_fresh_index(
         indexed_files = [
             row["path"] for row in conn.execute("SELECT path FROM files ORDER BY path").fetchall()
         ]
+        scip_row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'scip_rust_warning'"
+        ).fetchone()
+        if scip_row and scip_row["value"]:
+            scip_warn = str(scip_row["value"])
+            stale_warning = f"{stale_warning}\n{scip_warn}" if stale_warning else scip_warn
         try:
             config = load_config(root, config_path, discovered_files=indexed_files)
         except Exception as exc:

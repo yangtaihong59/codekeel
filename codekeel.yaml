@@ -113,6 +113,51 @@ subsystems:
     claim: 把全部文件的事实拼成带可信度的连接；不能唯一确定的记为无法判定。
     home: [可信度, 无法判定]
     may_use: [extract, base.config, base.store]
+  graph.resolve_rust_cargo:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve/rust_cargo.py]
+    claim: 读取仓内 Cargo.toml，列出各 crate 根文件与仓内依赖关系；不解析源码或模块树。
+    may_use: []
+  graph.resolve_rust_scope:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve/rust_scope.py]
+    claim: 构建 Rust 模块树并按可见性、#[cfg]、块内 glob 与版本规则解析路径；不判定方法分派或接收者类型。
+    may_use: [extract.rust_facts, graph.resolve_rust_cargo]
+  graph.resolve_rust_methods:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve/rust_methods.py]
+    claim: 索引 Rust 类型的方法、关联常量与 trait 实现，并按 Rust 查找顺序判定关联调用目标；不求值接收者表达式。
+    may_use: [extract.rust_facts, graph.resolve_rust_scope]
+  graph.resolve_rust_types:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve/rust_types.py]
+    claim: 把 Rust 接收者表达式与类型标注求值为静态类型，并按表处理标准库包装类型的链式变换；不构建索引节点或边。
+    may_use: [extract.rust_facts, graph.resolve_rust_scope, graph.resolve_rust_methods]
+  graph.resolve_rust_index:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve/rust_index.py]
+    claim: 按固定决策表把原生 Rust 解析结果与外部按位置查询的索引答案合并；不依赖 adapters 层，也不直接写库。
+    may_use: [base.store, graph.resolve_rust_scope, graph.resolve_rust_methods]
+  graph.resolve_rust:
+    layer: 2
+    role: 领域
+    paths: [src/codekeel/resolve/rust.py]
+    claim: 编排 Rust 解析各层，生成节点、连接、无法判定记录与文档备注，并对外提供统一入口。
+    may_use:
+      - extract
+      - extract.rust_facts
+      - base.config
+      - base.store
+      - graph.resolve_rust_cargo
+      - graph.resolve_rust_scope
+      - graph.resolve_rust_methods
+      - graph.resolve_rust_types
+      - graph.resolve_rust_index
   graph.rollup:
     layer: 2
     role: 领域

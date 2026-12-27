@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -16,10 +17,12 @@ from codekeel.adapters.compiler_index import (
     discover_compiler_index_files,
     merge_compiler_indexes,
 )
+from codekeel.adapters.rust_scip import RustScipResult, load_rust_scip
 from codekeel.config import (
     CodeKeelConfig,
     discover_source_files,
     is_cpp_path,
+    is_rust_path,
     is_typescript_path,
     load_config,
 )
@@ -31,6 +34,12 @@ from codekeel.extract.cpp import (
 )
 from codekeel.extract.http import resolve_http_interfaces
 from codekeel.extract.python import FACTS_VERSION, FileFacts, extract_python_file
+from codekeel.extract.rust import (
+    HAS_TREE_SITTER_RUST,
+    RUST_FACTS_VERSION,
+    RustFileFacts,
+    extract_rust_file,
+)
 from codekeel.extract.typescript import (
     HAS_TREE_SITTER,
     TS_FACTS_VERSION,
@@ -51,25 +60,60 @@ from codekeel.index.schema import (
 )
 from codekeel.resolve.cpp import resolve_cpp_repo
 from codekeel.resolve.python import resolve_python_repo
+from codekeel.resolve.rust import find_manifests, resolve_rust_repo
 from codekeel.resolve.typescript import resolve_typescript_repo
 
-COMBINED_FACTS_VERSION = f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}:cpp{CPP_FACTS_VERSION}"
+COMBINED_FACTS_VERSION = (
+    f"py{FACTS_VERSION}:ts{TS_FACTS_VERSION}:cpp{CPP_FACTS_VERSION}:rs{RUST_FACTS_VERSION}"
+)
 
 
 def _facts_version(
     cfg: CodeKeelConfig,
     *,
     compiler_files: Sequence[tuple[str, Path]] = (),
+    repo_root: Path,
+    source_files: Iterable[str],
 ) -> str:
-    # Configured HTTP clients and mounted compiler indexes affect the extracted/merged graph,
-    # so changing either invalidates cached index state cleanly.
+    # Configured HTTP clients, mounted compiler indexes and Cargo manifests affect the
+    # extracted/merged graph, so changing any of them invalidates cached index state cleanly.
     parts = [COMBINED_FACTS_VERSION]
     if cfg.http_clients:
         parts.append(f"http={','.join(sorted(set(cfg.http_clients)))}")
     if compiler_files:
         digests = [f"{kind}:{p.name}:{_sha256_file(p)[:12]}" for kind, p in compiler_files]
         parts.append("comp=" + ",".join(digests))
+    rust_files = [p for p in source_files if is_rust_path(p)]
+    if manifests := find_manifests(repo_root, rust_files):
+        digest = hashlib.sha256()
+        for folder, path in manifests:
+            content = path.read_bytes() if os.access(path, os.R_OK) else b""
+            digest.update(f"{folder}\0{len(content)}\0".encode(errors="surrogateescape") + content)
+        parts.append(f"cargo={digest.hexdigest()[:12]}")
     return ":".join(parts)
+
+
+def _collect_rust_defs(
+    rust_facts_by_path: dict[str, RustFileFacts],
+) -> tuple[dict[tuple[str, int, int], str], frozenset[str]]:
+    """收集原生 Rust 定义名位置到节点 ID 的唯一映射（同位冲突的丢弃），以及全部 trait 方法 ID。"""
+    native_defs: dict[tuple[str, int, int], str] = {}
+    dup_defs: set[tuple[str, int, int]] = set()
+    trait_methods: set[str] = set()
+    for rel, facts in rust_facts_by_path.items():
+        for s in facts.symbols:
+            nid = f"{rel}::{s.qualname}"
+            if s.owner_kind == "trait" and s.kind == "method":
+                trait_methods.add(nid)
+            if s.at[0] > 0:
+                key = (rel, s.at[0], s.at[1])
+                if key in native_defs:
+                    dup_defs.add(key)
+                else:
+                    native_defs[key] = nid
+    for key in dup_defs:
+        native_defs.pop(key, None)
+    return native_defs, frozenset(trait_methods)
 
 
 @dataclass(frozen=True)
@@ -134,6 +178,7 @@ class IndexBuilder:
         extractor: Callable[[Path, str, str], FileFacts] | None = None,
         ts_extractor: Callable[[Path, str, str], TSFileFacts] | None = None,
         cpp_extractor: Callable[[Path, str, str], CppFileFacts] | None = None,
+        rust_extractor: Callable[[Path, str, str], RustFileFacts] | None = None,
         scip_paths: Sequence[str | Path] = (),
         clangd_paths: Sequence[str | Path] = (),
         compile_commands: str | Path | None = None,
@@ -144,6 +189,7 @@ class IndexBuilder:
         self._extractor = extractor
         self._ts_extractor = ts_extractor
         self._cpp_extractor = cpp_extractor
+        self._rust_extractor = rust_extractor
         self._scip_paths = tuple(scip_paths)
         self._clangd_paths = tuple(clangd_paths)
         self._compile_commands = compile_commands
@@ -194,7 +240,9 @@ class IndexBuilder:
             clangd_paths=self._clangd_paths,
             compile_commands=self._compile_commands,
         )
-        outdated = meta.get("facts_version") != _facts_version(cfg, compiler_files=compiler_files)
+        outdated = meta.get("facts_version") != _facts_version(
+            cfg, compiler_files=compiler_files, repo_root=self.repo_root, source_files=current_hashes
+        )
         modified = tuple(
             sorted(
                 p
@@ -262,12 +310,14 @@ class IndexBuilder:
         Dispatches: py_parse_fn -> src/codekeel/extract/python.py::extract_python_file
         Dispatches: ts_parse_fn -> src/codekeel/extract/typescript.py::extract_typescript_file
         Dispatches: cpp_parse_fn -> src/codekeel/extract/cpp.py::extract_cpp_file
+        Dispatches: rust_parse_fn -> src/codekeel/extract/rust.py::extract_rust_file
         """
         py_parse_fn = self._extractor or partial(
             extract_python_file, http_clients=frozenset(cfg.http_clients)
         )
         ts_parse_fn = self._ts_extractor if self._ts_extractor is not None else extract_typescript_file
         cpp_parse_fn = self._cpp_extractor if self._cpp_extractor is not None else extract_cpp_file
+        rust_parse_fn = self._rust_extractor if self._rust_extractor is not None else extract_rust_file
 
         has_ts_files = any(is_typescript_path(p) for p in current_hashes)
         if has_ts_files and not HAS_TREE_SITTER and self._ts_extractor is None:
@@ -291,6 +341,17 @@ class IndexBuilder:
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
             sys.stderr.write(msg + "\n")
 
+        has_rust_files = any(is_rust_path(p) for p in current_hashes)
+        if has_rust_files and not HAS_TREE_SITTER_RUST and self._rust_extractor is None:
+            msg = (
+                "CodeKeel warning: Rust files detected, but optional dependency "
+                "'tree-sitter' / 'tree-sitter-rust' is not installed "
+                "(install with `pip install 'codekeel[rust]'`). Rust files will be recorded "
+                "with parse_error rather than silently skipped."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            sys.stderr.write(msg + "\n")
+
         cached_facts: dict[str, tuple[str, str]] = {}
         compiler_files = discover_compiler_index_files(
             self.repo_root,
@@ -299,7 +360,9 @@ class IndexBuilder:
             clangd_paths=self._clangd_paths,
             compile_commands=self._compile_commands,
         )
-        facts_version = _facts_version(cfg, compiler_files=compiler_files)
+        facts_version = _facts_version(
+            cfg, compiler_files=compiler_files, repo_root=self.repo_root, source_files=current_hashes
+        )
         version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
         # Facts cached by an older extractor are stale even when the file SHA is unchanged.
         force = force or version_row is None or version_row[0] != facts_version
@@ -310,6 +373,7 @@ class IndexBuilder:
         py_facts_by_path: dict[str, FileFacts] = {}
         ts_facts_by_path: dict[str, TSFileFacts] = {}
         cpp_facts_by_path: dict[str, CppFileFacts] = {}
+        rust_facts_by_path: dict[str, RustFileFacts] = {}
         updated_facts_json: dict[str, tuple[str, str]] = {}
         files_parsed = 0
         files_cached = 0
@@ -317,6 +381,7 @@ class IndexBuilder:
         for rel_path, sha in current_hashes.items():
             is_ts = is_typescript_path(rel_path)
             is_cpp = is_cpp_path(rel_path)
+            is_rust = is_rust_path(rel_path)
             cached = cached_facts.get(rel_path)
             if not force and cached is not None and cached[0] == sha:
                 raw_obj = json.loads(cached[1])
@@ -325,6 +390,8 @@ class IndexBuilder:
                     ts_facts_by_path[rel_path] = TSFileFacts.from_dict(payload)
                 elif is_cpp:
                     cpp_facts_by_path[rel_path] = CppFileFacts.from_dict(payload)
+                elif is_rust:
+                    rust_facts_by_path[rel_path] = RustFileFacts.from_dict(payload)
                 else:
                     py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
                 files_cached += 1
@@ -342,6 +409,13 @@ class IndexBuilder:
                     updated_facts_json[rel_path] = (
                         sha,
                         json.dumps({"lang": "cpp", "facts": cf.to_dict()}, ensure_ascii=True),
+                    )
+                elif is_rust:
+                    rf = rust_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                    rust_facts_by_path[rel_path] = rf
+                    updated_facts_json[rel_path] = (
+                        sha,
+                        json.dumps({"lang": "rust", "facts": rf}, ensure_ascii=True, default=vars),
                     )
                 else:
                     pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
@@ -399,6 +473,37 @@ class IndexBuilder:
             cpp_scope_to_node_id = cpp_resolved.scope_to_node_id
             cpp_class_by_qual = cpp_resolved.class_by_qual
             cpp_class_by_short = cpp_resolved.class_by_short
+
+        # 2b'. Resolve Rust if present (load SCIP position answers before resolving)
+        # 模块树和解析结果才知道、检查规则要用的两样
+        rust_test_files: tuple[str, ...] = ()
+        rust_external_refs: tuple[tuple[str, int, str, bool, bool], ...] = ()
+        rust_scip = RustScipResult({}, "", {})
+        if rust_facts_by_path:
+            scip_files = [p for kind, p in compiler_files if kind == "scip"]
+            if scip_files:
+                stored_row = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'scip_rust_file_shas'"
+                ).fetchone()
+                stored_shas = json.loads(stored_row[0]) if stored_row and stored_row[0] else {}
+                native_defs, trait_methods = _collect_rust_defs(rust_facts_by_path)
+                rs_shas = {rel: current_hashes[rel] for rel in rust_facts_by_path}
+                rust_scip = load_rust_scip(
+                    self.repo_root, scip_files, native_defs, trait_methods, rs_shas, stored_shas
+                )
+            rust_resolved = resolve_rust_repo(
+                self.repo_root, rust_facts_by_path, cfg, scip_answers=rust_scip.answers
+            )
+            for n in rust_resolved.nodes:
+                if n.id not in merged_nodes_by_id:
+                    merged_nodes_by_id[n.id] = n
+            merged_edges.extend(rust_resolved.edges)
+            merged_unresolved.extend(rust_resolved.unresolved)
+            merged_notes.extend(rust_resolved.notes)
+            merged_files.extend(rust_resolved.files)
+            all_parsed_docs.update(rust_resolved.parsed_docs)
+            rust_test_files = rust_resolved.test_files
+            rust_external_refs = rust_resolved.external_refs
 
         # 2c. Merge compiler-grade SCIP / clangd symbol & reference indexes (`confidence='确定'`)
         compiler_merge = merge_compiler_indexes(
@@ -534,6 +639,10 @@ class IndexBuilder:
                     ("config_sha", cfg.config_sha),
                     ("auto_partitioned", "1" if cfg.auto_partitioned else "0"),
                     ("compiler_sources", json.dumps(list(compiler_merge.sources_used), ensure_ascii=False)),
+                    ("rust_test_files", json.dumps(rust_test_files, ensure_ascii=False)),
+                    ("rust_external_refs", json.dumps(rust_external_refs, ensure_ascii=False)),
+                    ("scip_rust_warning", rust_scip.warning),
+                    ("scip_rust_file_shas", json.dumps(rust_scip.file_shas, ensure_ascii=False)),
                 ],
             )
 
