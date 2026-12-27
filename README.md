@@ -95,7 +95,7 @@
 - **跨语言边界出现断头路**：前端 TypeScript 发出的 HTTP 请求在后端 Python 路由处断链，高层编排与底层 C/C++ 插件之间缺乏统一依赖视图，修改一端协议时容易漏改另一端。
 - **人与编码代理看的不是同一张图**：人看的手绘架构图很快过期，代理靠全文搜索读入大量无关代码。CodeKeel 基于同一份本地 SQLite 增量索引，既在网页和 Marglot 插件里渲染交互蓝图，又按严格字节预算给代理输出五级缩放卡片与修改影响面。
 
-支持 **Python**、**TypeScript**（`.ts` / `.tsx` / `.mts` / `.cts`）与 **C/C++**。所有分析均为静态只读。
+支持 **Python**、**TypeScript**（`.ts` / `.tsx` / `.mts` / `.cts`）、**C/C++** 与 **Rust**（`.rs`，范围与限制见 [Rust 分析](#rust)）。所有分析均为静态只读。
 
 <a id="ecosystem"></a>
 
@@ -142,7 +142,7 @@ CodeKeel 把成熟开源底座通过 `src/codekeel/adapters/` 挂载在同一份
 ```bash
 git clone https://github.com/yangtaihong59/codekeel.git
 cd codekeel
-pip install -e ".[all]"    # 完整安装：支持 Python、TypeScript 与 C/C++
+pip install -e ".[all]"    # 完整安装：支持 Python、TypeScript、C/C++ 与 Rust
 ```
 
 只需分析部分语言时可按需安装可选依赖：
@@ -151,6 +151,7 @@ pip install -e ".[all]"    # 完整安装：支持 Python、TypeScript 与 C/C++
 pip install -e .           # 仅分析 Python
 pip install -e ".[ts]"     # Python + TypeScript
 pip install -e ".[cpp]"    # Python + C/C++
+pip install -e ".[rust]"   # Python + Rust
 ```
 
 以下命令默认分析当前目录，可用 `--repo <路径>` 指定其他仓库。首次运行在 `.codekeel/cache/` 建立 SQLite 索引并按文件哈希增量更新；请把 `.codekeel/cache/` 加入 `.gitignore`，或用 `--db-path <文件路径>` 把索引放在仓库外部。
@@ -179,7 +180,7 @@ codekeel check --with-external-gates  # 联合运行 Tach / dependency-cruiser �
 
 ### 3. 按需挂载编译器索引与多级代码导航
 
-需要编译器级精确符号边时，通过命令行或 `codekeel.yaml` 的 `adapters` 段挂载 `SCIP` / `clangd` 索引；日常定位与影响面分析支持五级缩放与深度调用追踪：
+需要编译器级精确符号边时，通过命令行或 `codekeel.yaml` 的 `adapters` 段挂载 `SCIP` / `clangd` 索引；日常定位与影响面分析支持五级缩放与深度调用追踪（Rust 索引的生成方法见 [Rust 分析](#rust)）：
 
 ```bash
 codekeel --scip index.scip orient <目标>                    # 挂载 SCIP 索引并融合 PageRank 定位
@@ -200,7 +201,7 @@ codekeel notes --todo --limit 20                           # 按跨子系统调�
 
 | 编号与名称 | 经典原则与出处 | 底层图论或历史指标 | 适合写入 `accepted_advice` 的情况 |
 | --- | --- | --- | --- |
-| **A1 模块太浅** | Ousterhout《A Philosophy of Software Design》：深模块、透传方法 | 统计文件内原样转交参数的公开函数数量与占比（自动跳过契约、端口、适配、接口、组合根） | 该层有意隔离外部库，或为多个入口提供统一稳定门面 |
+| **A1 模块太浅** | Ousterhout《A Philosophy of Software Design》：深模块、透传方法 | 统计文件内原样转交参数的公开函数数量与占比（自动跳过契约、端口、适配、接口、组合根）；不检查 Rust 文件 | 该层有意隔离外部库，或为多个入口提供统一稳定门面 |
 | **A2 子系统互相依赖** | Martin《Clean Architecture》：无环依赖原则 | `rustworkx` 强连通分量与最小反馈弧集（MFAS），算出解除整片循环的精确最小破环边集 | 一侧只集中登记另一侧实现，或两个子系统本属同一概念应合并 |
 | **A3 总是一起改却分在两处** | Martin 共同封闭原则；Fowler《Refactoring》：霰弹式修改 | Git 提交历史共变次数与占比（过滤大批量提交），并标出无直接静态连接的隐性双份契约 | 两处属于同一协议的两端（如前端与后端），或某阶段巧合同期开发 |
 | **A4 高复杂度基础模块频繁变动** | Martin 稳定依赖原则；Tornhill《Code Maat》：复杂度 × 变更热点 | 生产依赖文件数与近期提交次数乘积排序，结合分支复杂度过滤纯常量表与类型表 | 项目处于早期快速演进阶段，或改动仅限向后兼容的条目追加 |
@@ -216,6 +217,50 @@ codekeel notes --todo --limit 20                           # 按跨子系统调�
 | `推断` | 由类型注解、成员字段类型或构造赋值推得 | 高概率准确，重构前可抽查关键分支 |
 | `声明` | 来自函数备注中的 `Dispatches:` 标签，源码静态结构本身无法证明 | 依赖 `K4` 规则校验目标存在性 |
 | `无法判定` | 存在多态分派、无类型接收者或运行期动态拼接名称 | 看到“无调用方”时先查盲区列表，再配合 LSP 或文本搜索复核 |
+
+---
+
+<a id="rust"></a>
+
+## Rust 分析
+
+需要安装 `codekeel[rust]`（已包含在 `all` 中）。只做静态分析：不运行 `cargo`、`build.rs` 或过程宏。
+
+**识别范围**：Cargo 包与工作区、模块树、`use` / `pub use`、类型、函数（含函数体内的嵌套函数）、`macro_rules!`、`impl` 和调用点。带 `CACHEDIR.TAG` 标记的目录（如 Cargo 的 `target/`）下的 `.rs` 文件不扫描；`build/`、`dist/` 只在是模块目录时扫描 `.rs`。
+
+**可信度**：
+
+- `确定`：写明的路径（含 `use` 与 `pub use` 链）唯一指到一个仓内条目，或挂载的 `SCIP` 索引给出了目标。
+- `推断`：接收者的类型能从写明的签名、字段、构造方式和常见标准库包装（`Option`、`Result`、`Arc`、`Mutex` 等）推出来；写在宏实参里的调用；指到 trait 实现里函数的路径。
+- `无法判定`：指向不唯一、接收者类型不明或 trait 动态分发。接收者类型不明的调用，只在仓内有同名方法时记录。
+- 指向标准库和外部 crate 的引用不记连接，用于禁用库检查和识别文件、进程副作用。
+
+**测试代码**：`#[cfg(test)]` 的代码和模块，以及 Cargo 的测试、bench、example 目标，触发 K4 的 `may_use` 或 K5 时只记为提示；其他规则不降级。按模块树认定，不看文件名；没有 crate 走得到的文件只认 `tests/`、`benches/`、`examples/` 目录。
+
+**挂载 rust-analyzer 索引**（可选）：补上靠签名推不出来的调用。CodeKeel 不会自己运行它，因为它默认会执行项目里的构建脚本；下面的配置把构建脚本和过程宏都关掉（只写 `"enable": false` 关不掉构建脚本）：
+
+```bash
+rustup component add rust-analyzer rust-src   # 缺 rust-src 时，经标准库的调用补不上
+echo '{"cargo":{"buildScripts":{"enable":false,"overrideCommand":["true"]}},"procMacro":{"enable":false}}' > ra.json
+rust-analyzer scip . --config-path ra.json
+codekeel --scip index.scip check
+```
+
+- 索引只回答“这个位置上的名字指向谁”，不新增节点。两边一致记 `确定`，不一致记 `无法判定`；指到 trait 声明的调用记 `推断`，并保留动态分发的记录。
+- 结果只对应生成索引时的平台和 feature。
+- 改过的文件会退回自身分析并给出警告，提示重新生成索引。索引里没有源码哈希，第一次挂载前就改过的文件只能靠位置核对，不一定都能发现，所以生成后请尽快挂载。
+
+**已知限制**：
+
+- 没有可读的 `Cargo.toml` 时，跨文件路径不解析。
+- 宏不展开，`#[cfg]` 不求值：`#[cfg]` 造成的重复定义记 `无法判定`；宏生成的定义看不见，个别情况下会连到别处的同名条目。过程宏属性和派生对任何规则都不可见，如 `#[derive(serde::Serialize)]`。
+- 不推导闭包参数、泛型实参和 trait 约束。`Deref` 目标、未导入的 trait 与自身方法同名时，`推断` 可能指错。
+- 运算符、`?` 的隐式转换和 `Default::default()` 这类经标准库 trait 的路径不记连接。
+- 经门面 crate 用到的依赖记在定义该条目的 crate 上，`may_use` 要把它也列出来。
+- 禁止启动进程要在依赖组里写 `std::process`；经仓内路径依赖引入的 crate 算仓内代码，不按外部库匹配。
+- K6 只认 `std` / `tokio::fs` 的直接写调用和链式 `OpenOptions`，不认经文件句柄的写入。
+- 不识别 Rust 的 HTTP 路由，前端请求不会缝合到 Rust 处理函数。
+- `advise` 对 Rust 的精度较低，例如经 `pub use` 门面的调用可能被列为封装绕过。
 
 ---
 
@@ -287,7 +332,7 @@ accepted_advice:
     why: Python 与 C++ 共享同一二进制帧协议，已由集成测试锁死字段对齐。
 ```
 
-函数备注支持可选的 `Why:`、`Invariant:`、`Effects:` 与 `Dispatches:` 标签，兼容 Google docstring、TSDoc 与 C++ 注释，完整语法见 [docs/DESIGN_V2.md](docs/DESIGN_V2.md)。
+函数备注支持可选的 `Why:`、`Invariant:`、`Effects:` 与 `Dispatches:` 标签，兼容 Google docstring、TSDoc、C++ 注释与 Rust 的 `///` 文档注释，完整语法见 [docs/DESIGN_V2.md](docs/DESIGN_V2.md)。
 
 </details>
 
@@ -300,10 +345,10 @@ accepted_advice:
 | **K2** | 路径归属完整性 | 未生效 | 报告配置中不存在的路径、重复归属与未被任何子系统认领的源码文件 |
 | **K3** | `home` 概念唯一归属 | 未生效 | 防止同一核心领域概念在多个子系统中重复声明归属 |
 | **K4** | 配置与备注引用核对 | 部分生效 | 校验 `flows`、`may_use` 及函数备注中的 `Dispatches:` / `Effects:` 目标是否存在 |
-| **K5** | 分层方向与禁入库 | 未生效 | 拦截低层反向依赖高层、违反 `forbid` 依赖组及越过 `may_use` 白名单 |
-| **K6** | 读写权限隔离 | 未生效 | 拦截 `role: 查询` 子系统直接调用或声明写入存储对象（`objects`） |
-| **K7** | 文件级循环导入 | **生效** | 检出顶层运行时导入闭环，列出完整最短环路与导入行号 |
-| **K8** | 跨子系统私有符号引用 | **生效** | 拦截跨子系统直接导入或调用以下划线开头的内部私有符号 |
+| **K5** | 分层方向与禁入库 | 未生效 | 拦截低层反向依赖高层、违反 `forbid` 依赖组及越过 `may_use` 白名单；Rust 可按路径只禁某个 crate 的一部分，如 `std::process` |
+| **K6** | 读写权限隔离 | 未生效 | 拦截 `role: 查询` 子系统直接调用或声明写入存储对象（`objects`）；Rust 代码中只自动识别 `std` / `tokio` 的文件写入 |
+| **K7** | 文件级循环导入 | **生效** | 检出顶层运行时导入闭环，列出完整最短环路与导入行号；不检查 `.rs`，同一 crate 的模块可以合法地互相引用 |
+| **K8** | 跨子系统私有符号引用 | **生效** | 拦截跨子系统直接导入或调用以下划线开头的内部私有符号；不检查 `.rs`，Rust 的私有性由编译器保证 |
 
 此外，在 `codekeel.yaml` 中为待开发模块写入 `planned: true` 后运行 `codekeel check`，可在落笔编码前提前检出越层依赖、未实现端口与重复归属。
 
@@ -388,7 +433,7 @@ jobs:
 ```text
 src/codekeel/
 ├── adapters/        # 可插拔开源引擎适配层（rustworkx、SCIP/clangd、Tach/dep-cruiser）
-├── extract/         # 单文件只读静态提取（Python AST、TypeScript、C/C++、HTTP 桥、备注标签）
+├── extract/         # 单文件只读静态提取（Python AST、TypeScript、C/C++、Rust、HTTP 桥、备注标签）
 ├── resolve/         # 全仓跨文件边解析、可信度分级与无法判定盲区记录
 ├── index/           # SQLite 增量索引构建、五级边权守恒折叠与模块深度统计
 ├── check/           # K1–K8 确定性规则、待建预检、基线锁、A1–A5 架构防腐诊断
@@ -404,7 +449,7 @@ src/codekeel/
 
 ```bash
 pip install -e ".[all,dev]"
-pytest -q             # 当前 208 项回归测试全通过
+pytest -q             # 当前 440 项回归测试全通过
 ruff check src tests  # 静态代码风格与 lint 检查
 codekeel check        # 用 CodeKeel 自检自身仓库的分层边界
 ```
