@@ -28,10 +28,15 @@ cpp = [
     "tree-sitter>=0.23",
     "tree-sitter-cpp>=0.23",
 ]
+rust = [
+    "tree-sitter>=0.23",
+    "tree-sitter-rust>=0.23",
+]
 all = [
     "tree-sitter>=0.23",
     "tree-sitter-typescript>=0.23",
     "tree-sitter-cpp>=0.23",
+    "tree-sitter-rust>=0.23",
 ]
 dev = [
     "pytest>=8.0",

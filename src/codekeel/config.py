@@ -407,6 +407,7 @@ TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".mts", ".cts")
 CPP_HEADER_EXTENSIONS: tuple[str, ...] = (".h", ".hpp", ".hh", ".hxx", ".ipp", ".inl")
 CPP_SOURCE_EXTENSIONS: tuple[str, ...] = (".c", ".cc", ".cpp", ".cxx")
 CPP_EXTENSIONS: tuple[str, ...] = CPP_HEADER_EXTENSIONS + CPP_SOURCE_EXTENSIONS
+RUST_EXTENSIONS: tuple[str, ...] = (".rs",)
 
 
 def is_typescript_path(rel_path: str) -> bool:
@@ -424,17 +425,27 @@ def is_cpp_path(rel_path: str) -> bool:
     return rel_path.endswith(CPP_EXTENSIONS)
 
 
+def is_rust_path(rel_path: str) -> bool:
+    """Return True if `rel_path` has a Rust source extension."""
+    return rel_path.endswith(RUST_EXTENSIONS)
+
+
 def discover_source_files(
     repo_root: Path,
     *,
     include_typescript: bool = True,
     include_cpp: bool = True,
+    include_rust: bool = True,
 ) -> list[str]:
-    """Return sorted repo-relative POSIX paths for all non-ignored Python, TS, and C/C++ files."""
+    """Return sorted repo-relative POSIX paths for all non-ignored Python, TS, C/C++, and Rust files.
+
+    `.rs` files below a directory marked with `CACHEDIR.TAG` (Cargo's `target/` and downloaded
+    crates) are skipped; other languages are not affected by the marker.
+    """
     root = repo_root.resolve()
     results: list[str] = []
 
-    def _walk(current: Path) -> None:
+    def _walk(current: Path, rust: bool, others: bool) -> None:
         for entry in sorted(current.iterdir(), key=lambda p: p.name):
             name = entry.name
             if entry.is_symlink():
@@ -445,23 +456,39 @@ def discover_source_files(
                 if root not in resolved.parents and resolved != root:
                     continue
             if entry.is_dir():
-                if name in IGNORED_DIRS or name.endswith(".egg-info") or (entry / "pyvenv.cfg").is_file():
+                if name.endswith(".egg-info") or (entry / "pyvenv.cfg").is_file():
                     continue
-                _walk(entry)
+                ignored = name in IGNORED_DIRS
+                # `build/`、`dist/` 也可能是 Rust 模块目录：这时只收其中的 `.rs`。
+                # `Cargo.toml` 旁边的 `build.rs` 是构建脚本，不说明 `build/` 是模块。
+                if ignored and not (
+                    rust
+                    and name in ("build", "dist")
+                    and (
+                        (entry / "mod.rs").is_file()
+                        or ((current / f"{name}.rs").is_file() and not (current / "Cargo.toml").is_file())
+                    )
+                ):
+                    continue
+                _walk(entry, rust and not (entry / "CACHEDIR.TAG").is_file(), others and not ignored)
             elif entry.is_file() and (
-                name.endswith(".py")
-                or (include_typescript and name.endswith(TS_EXTENSIONS))
-                or (include_cpp and name.endswith(CPP_EXTENSIONS))
+                (rust and name.endswith(RUST_EXTENSIONS))
+                or others
+                and (
+                    name.endswith(".py")
+                    or (include_typescript and name.endswith(TS_EXTENSIONS))
+                    or (include_cpp and name.endswith(CPP_EXTENSIONS))
+                )
             ):
                 results.append(entry.relative_to(root).as_posix())
 
-    _walk(root)
+    _walk(root, include_rust, True)
     return results
 
 
 def discover_python_files(repo_root: Path) -> list[str]:
     """Return sorted repo-relative POSIX paths for all non-ignored .py files."""
-    return discover_source_files(repo_root, include_typescript=False, include_cpp=False)
+    return discover_source_files(repo_root, include_typescript=False, include_cpp=False, include_rust=False)
 
 
 def auto_partition_config(
