@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codekeel.config import is_typescript_path, load_config
+from codekeel.config import is_rust_path, is_typescript_path, load_config
+from codekeel.extract.rust import HAS_TREE_SITTER_RUST, extract_rust_source
 from codekeel.extract.typescript import HAS_TREE_SITTER, extract_typescript_source
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.depth import (
@@ -78,7 +79,18 @@ def _extract_ts_bodies_and_docs(source: str, rel_path: str) -> dict[str, tuple[s
     """Return `{node_id: (normalized_body_text, doc_raw, line_start)}` for TS functions/methods."""
     if not HAS_TREE_SITTER:
         return {}
-    facts = extract_typescript_source(source, rel_path, sha="since")
+    return _bodies_by_lines(source, rel_path, extract_typescript_source(source, rel_path, sha="since"))
+
+
+def _extract_rust_bodies_and_docs(source: str, rel_path: str) -> dict[str, tuple[str, str, int]]:
+    """Return `{node_id: (normalized_body_text, doc_raw, line_start)}` for Rust functions/methods."""
+    if not HAS_TREE_SITTER_RUST:
+        return {}
+    return _bodies_by_lines(source, rel_path, extract_rust_source(source, rel_path, sha="since"))
+
+
+def _bodies_by_lines(source: str, rel_path: str, facts: Any) -> dict[str, tuple[str, str, int]]:
+    """按符号的行范围切出函数文本（TS 与 Rust 共用）。"""
     lines = source.splitlines()
     out: dict[str, tuple[str, str, int]] = {}
     for sym in facts.symbols:
@@ -112,7 +124,7 @@ def compute_since_stale_notes(repo_root: Path, since_rev: str) -> list[StaleNote
     for rel in sorted(changed_files):
         is_py = rel.endswith(".py")
         is_ts = is_typescript_path(rel)
-        if not (is_py or is_ts):
+        if not (is_py or is_ts or is_rust_path(rel)):
             continue
         cur_path = repo_root / rel
         if not cur_path.is_file():
@@ -136,8 +148,9 @@ def compute_since_stale_notes(repo_root: Path, since_rev: str) -> list[StaleNote
             old_map = _extract_py_bodies_and_docs(old_src, rel)
             cur_map = _extract_py_bodies_and_docs(cur_src, rel)
         else:
-            old_map = _extract_ts_bodies_and_docs(old_src, rel)
-            cur_map = _extract_ts_bodies_and_docs(cur_src, rel)
+            extract = _extract_ts_bodies_and_docs if is_ts else _extract_rust_bodies_and_docs
+            old_map = extract(old_src, rel)
+            cur_map = extract(cur_src, rel)
 
         for nid in sorted(old_map.keys() & cur_map.keys()):
             old_body, old_doc, _ = old_map[nid]

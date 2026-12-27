@@ -6,16 +6,19 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
-from codekeel.config import CodeKeelConfig
+from codekeel.config import CodeKeelConfig, is_rust_path
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.index.schema import NodeRecord
 
 # 会形成子系统间依赖的连接类型；K4 的 may_use 与 K5 的层级方向共用。
 DEPENDENCY_KINDS = ("call", "import", "import_type", "reexport", "inherit", "implement", "register", "use_type")
 IMPORT_KINDS = ("import", "import_type", "reexport")
+RUST_TEST_NOTE = "（测试代码，降为提示）"
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,11 @@ def _load_nodes_map(conn: sqlite3.Connection) -> dict[str, NodeRecord]:
     }
 
 
+def _load_meta_list(conn: sqlite3.Connection, key: str) -> list[Any]:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return json.loads(row[0]) if row else []
+
+
 def _load_facts_by_path(conn: sqlite3.Connection) -> dict[str, tuple[str, dict[str, Any]]]:
     """Return `{rel_path: (lang, facts_dict)}` from `file_facts`."""
     out: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -119,6 +127,8 @@ class RuleContext:
     notes: list[dict[str, Any]]
     file_paths: list[str]
     facts_by_path: dict[str, tuple[str, dict[str, Any]]]
+    rust_test_files: frozenset[str]  # 只在测试构建里的 `.rs` 文件，见 `resolve/rust.py`
+    rust_external_refs: list[list[Any]]  # 指到仓外的引用，见 `resolve/rust.py`
 
     @classmethod
     def load(cls, conn: sqlite3.Connection, config: CodeKeelConfig, repo_root: Path) -> RuleContext:
@@ -145,7 +155,40 @@ class RuleContext:
                 str(r["path"]) for r in conn.execute("SELECT path FROM files ORDER BY path").fetchall()
             ],
             facts_by_path=_load_facts_by_path(conn),
+            rust_test_files=frozenset(_load_meta_list(conn, "rust_test_files")),
+            rust_external_refs=_load_meta_list(conn, "rust_external_refs"),
         )
+
+    @cached_property
+    def forbidden_libraries(self) -> dict[int, set[str]]:
+        """`{层号: 该层禁用的外部库}`，库组已展开成具体的库名。"""
+        groups = self.config.library_groups
+        return {
+            number: {lib for entry in layer.forbid for lib in groups.get(entry, (entry,))}
+            for number, layer in self.config.layers.items()
+        }
+
+    @cached_property
+    def _rust_test_sites(self) -> tuple[set[str], set[tuple[str, int]]]:
+        """Rust 里写在生产文件内的测试代码：测试符号编号，以及只有测试代码引用的行。"""
+        symbols: set[str] = set()
+        lines: dict[tuple[str, int], bool] = {}
+        for path, (lang, facts) in self.facts_by_path.items():
+            if lang != "rust":
+                continue
+            symbols.update(f"{path}::{s['qualname']}" for s in facts.get("symbols", ()) if s.get("is_test"))
+            refs = (facts.get(k, ()) for k in ("imports", "impls", "calls", "type_refs"))
+            for fact in chain.from_iterable(refs):
+                key = (path, int(fact["line"]))
+                lines[key] = lines.get(key, True) and bool(fact.get("is_test"))
+        return symbols, {key for key, only_test in lines.items() if only_test}
+
+    def is_rust_test(self, path: str, src: str = "", line: int = 0) -> bool:
+        """`path` 第 `line` 行、节点 `src` 处的连接是否来自 Rust 测试代码；其他语言一律为否。"""
+        if not is_rust_path(path):
+            return False
+        symbols, lines = self._rust_test_sites
+        return path in self.rust_test_files or src in symbols or (path, line) in lines
 
     @property
     def has_yaml(self) -> bool:

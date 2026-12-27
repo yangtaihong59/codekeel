@@ -9,7 +9,14 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from codekeel.adapters.graph_engine import strongly_connected_components
-from codekeel.check.model import DEPENDENCY_KINDS, IMPORT_KINDS, CheckIssue, RuleContext
+from codekeel.check.model import (
+    DEPENDENCY_KINDS,
+    IMPORT_KINDS,
+    RUST_TEST_NOTE,
+    CheckIssue,
+    RuleContext,
+)
+from codekeel.config import is_rust_path
 from codekeel.view.impact import is_test_file
 
 # 起点 -> 可直接到达的节点
@@ -31,15 +38,18 @@ def check_layer_direction(ctx: RuleContext) -> Iterator[CheckIssue]:
             continue
         if src_sub.layer < dst_sub.layer:
             conf = str(e["confidence"])
-            is_type_only = e["kind"] in ("import_type", "use_type")
+            # Rust 没有仅类型导入：用到类型就是硬编译依赖。
+            is_type_only = e["kind"] in ("import_type", "use_type") and not is_rust_path(str(e["path"]))
             sev = "warning" if (is_type_only or conf != "确定") else "error"
+            kind_note = "（仅类型导入，降为警告）" if is_type_only else ""
+            if ctx.is_rust_test(str(e["path"]), str(e["src"]), int(e["line"])):
+                sev, kind_note = "info", RUST_TEST_NOTE
             k5_src = e["path"] or e["src"]
             k5_dst = dst_sub_id
             dedup = (k5_src, k5_dst, sev)
             if dedup in seen_k5_dir:
                 continue
             seen_k5_dir.add(dedup)
-            kind_note = "（仅类型导入，降为警告）" if is_type_only else ""
             yield CheckIssue(
                 rule="K5",
                 code="layer_violation",
@@ -58,16 +68,7 @@ def check_layer_direction(ctx: RuleContext) -> Iterator[CheckIssue]:
 
 def check_forbidden_libraries(ctx: RuleContext) -> Iterator[CheckIssue]:
     """K5：各层不得导入本层禁用的外部库。"""
-    # Forbidden external libraries per layer
-    forbidden_by_layer: dict[int, set[str]] = {}
-    for lnum, lcfg in ctx.config.layers.items():
-        pkgs: set[str] = set()
-        for grp in lcfg.forbid:
-            if grp in ctx.config.library_groups:
-                pkgs.update(ctx.config.library_groups[grp])
-            else:
-                pkgs.add(grp)
-        forbidden_by_layer[lnum] = pkgs
+    forbidden_by_layer = ctx.forbidden_libraries
 
     # Track resolved internal import lines so we don't flag repo-internal modules as external libs
     internal_imp_lines: set[tuple[str, int]] = {
@@ -84,6 +85,8 @@ def check_forbidden_libraries(ctx: RuleContext) -> Iterator[CheckIssue]:
         sub_cfg = ctx.config.subsystems[sub_id]
         forbid_pkgs = forbidden_by_layer.get(sub_cfg.layer, set()) if sub_cfg.layer is not None else set()
         if not forbid_pkgs:
+            continue
+        if lang == "rust":  # 见 `rust_dependency_rules.py`
             continue
 
         for imp in facts.get("imports", ()):
@@ -149,13 +152,14 @@ def _write_sinks(ctx: RuleContext) -> tuple[set[str], set[str]]:
                 soft.add(src)
 
     # 2. Functions/methods inside `存储` subsystems with static AST `write` effect
-    for rel_path, (_, facts) in ctx.facts_by_path.items():
+    for rel_path, (lang, facts) in ctx.facts_by_path.items():
         sub_id = ctx.config.path_to_subsystem(rel_path)
         if sub_id not in storage_subs:
             continue
         for sym in facts.get("symbols", ()):
             effs = sym.get("detected_effects", ())
-            if "write" in effs:
+            # Rust 抽取器只在写文件时记 `file`。
+            if "write" in effs or (lang == "rust" and "file" in effs):
                 nid = f"{rel_path}::{sym['qualname']}"
                 if nid in ctx.nodes:
                     certain.add(nid)
@@ -310,7 +314,10 @@ def _python_loads(
 
 
 def _runtime_file_graph(ctx: RuleContext) -> dict[str, dict[str, _Load]]:
-    """`{文件: {导入它时会执行的文件: 由哪条语句引起}}`，只计模块顶层、被导入时也执行的导入。"""
+    """`{文件: {导入它时会执行的文件: 由哪条语句引起}}`，只计模块顶层、被导入时也执行的导入。
+
+    不含 Rust：同一 crate 的模块互相 `use` 合法，crate 之间的环 Cargo 自己就拒绝。
+    """
     graph: dict[str, dict[str, _Load]] = {}
     for e in ctx.edges:
         if e["kind"] not in ("import", "reexport") or e["confidence"] != "确定":
@@ -318,6 +325,8 @@ def _runtime_file_graph(ctx: RuleContext) -> dict[str, dict[str, _Load]]:
         src = str(e["src"])
         # 函数内导入的 src 是符号而不是文件，在这里被排除。
         if src not in ctx.nodes or ctx.nodes[src].kind != "file" or e["dst"] not in ctx.nodes:
+            continue
+        if is_rust_path(src):
             continue
         inits: list[str] = []
         module = ctx.nodes[e["dst"]].path
@@ -428,7 +437,8 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
         dst = e["dst"]
         if "::" in dst:
             sym_name = dst.split("::", 1)[1].rsplit(".", 1)[-1]
-            if _is_private_symbol_name(sym_name):
+            # Rust 的可见性由编译器保证，下划线也不表示私有。
+            if _is_private_symbol_name(sym_name) and not is_rust_path(dst.split("::", 1)[0]):
                 src_file = e["path"] or e["src"]
                 if e["via"] and sym_name not in names_at.get((src_file, int(e["line"])), {sym_name}):
                     continue  # 对方模块改用公开名称转出，导入方没有碰私有名称

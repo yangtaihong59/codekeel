@@ -29,7 +29,8 @@ from codekeel.check.planned_rules import (
     check_unimplemented_port,
     check_unwired_adapter,
 )
-from codekeel.config import CodeKeelConfig
+from codekeel.check.rust_dependency_rules import check_rust_forbidden_libraries
+from codekeel.config import CodeKeelConfig, is_rust_path
 
 # 顺序就是报告里的顺序。K1 直接读原始 YAML，由调用方在建索引之前单独运行。
 _RULES = (
@@ -41,6 +42,7 @@ _RULES = (
     check_note_refs,
     check_layer_direction,
     check_forbidden_libraries,
+    check_rust_forbidden_libraries,
     check_write_in_read,
     check_file_cycle,
     check_private_import,
@@ -100,14 +102,28 @@ def find_rule_gaps(config: CodeKeelConfig, file_paths: list[str]) -> list[RuleGa
         elif without_role:
             gaps.append(RuleGap("K6", "partial", f"{total} 个子系统中有 {without_role} 个未指定角色"))
 
+    rust_gaps: dict[str, RuleGap] = {}
+    rust_files = sum(map(is_rust_path, file_paths))
+    if rust_files:
+        status = "inactive" if rust_files == len(file_paths) else "partial"
+        rust_gaps = {
+            "K7": RuleGap("K7", status, "Rust 模块互相引用合法，K7 不检查 .rs 文件"),
+            "K8": RuleGap("K8", status, "Rust 的私有性由编译器保证，K8 不检查 .rs 文件"),
+        }
+        gaps += rust_gaps.values()
+
     inactive = {gap.rule for gap in gaps if gap.status == "inactive"}
     unowned = sum(config.path_to_subsystem(path) is None for path in file_paths)
     if unowned:
-        gaps += [
-            RuleGap(rule, "partial", f"{unowned} 个文件不属于任何子系统")
-            for rule in ("K5", "K6", "K8")
-            if rule not in inactive
-        ]
+        reason = f"{unowned} 个文件不属于任何子系统"
+        for rule in ("K5", "K6", "K8"):
+            if rule in inactive:
+                continue
+            if rule in rust_gaps:  # 同一条规则只列一次
+                old = rust_gaps[rule]
+                gaps[gaps.index(old)] = RuleGap(rule, "partial", f"{old.reason}；{reason}")
+            else:
+                gaps.append(RuleGap(rule, "partial", reason))
     return gaps
 
 

@@ -26,7 +26,7 @@ from codekeel.adapters.graph_engine import (
 )
 from codekeel.check.git_log import BULK_COMMIT_FILES, ChangeHistory, read_change_history
 from codekeel.check.model import DEPENDENCY_KINDS, RuleContext
-from codekeel.config import AcceptedAdvice, CodeKeelConfig, is_cpp_path
+from codekeel.config import AcceptedAdvice, CodeKeelConfig, is_cpp_path, is_rust_path
 from codekeel.index.depth import find_passthrough_functions
 from codekeel.output import (
     LEVEL_BUDGETS,
@@ -81,6 +81,10 @@ _DUNDER_OR_LOGGER = frozenset(
     }
 )
 _BRANCH_RE = re.compile(r"\b(?:if|elif|else\s+if|for|while|switch|case|catch|except)\b|&&|\|\||\?[^.?]")
+# Rust：`?` 是错误传递不是分支；`for` 只认带 `in` 的循环；`||` 前面要有操作数，否则是无参闭包。
+_RUST_BRANCH_RE = re.compile(
+    r"\b(?:if|match|while|loop)\b|\bfor\b(?=[^;{]*\bin\b)|[\w)\]?\"]\s+(?:&&|\|\|)(?<!move \|\|)"
+)
 _SELF_ATTR_RE = re.compile(r"\b(?:self|this)\.([A-Za-z_][A-Za-z0-9_]*)")
 _IDENT_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b")
 
@@ -334,7 +338,8 @@ def _file_logic_profile(path: str, rules: RuleContext) -> tuple[int, int, int, i
             except SyntaxError:
                 branch_complexity = len(_BRANCH_RE.findall(text))
         elif text:
-            branch_complexity = len(_BRANCH_RE.findall(text))
+            pattern = _RUST_BRANCH_RE if is_rust_path(path) else _BRANCH_RE
+            branch_complexity = len(pattern.findall(text))
 
     return callable_count, const_count, branch_complexity, line_count
 
@@ -449,6 +454,8 @@ def find_low_cohesion_modules(rules: RuleContext) -> Iterator[Advice]:
     nodes_by_file: dict[str, list[Any]] = {}
     for n in rules.nodes.values():
         if n.path and n.kind in ("function", "method", "class", "type", "const"):
+            if rules.is_rust_test(n.path, n.id):  # 生产 `.rs` 里的测试符号不算函数，也不成孤岛
+                continue
             nodes_by_file.setdefault(n.path, []).append(n)
 
     # Pre-bucket intra-file edges once in O(|E|) so 17k-file repos stay fast
@@ -725,8 +732,13 @@ def _limits(rules: RuleContext, history: ChangeHistory | None) -> list[str]:
         limits.append(f"A3、A4 只看最近 {history.commits_read} 次提交{skipped}")
     if rules.config.auto_partitioned:
         limits.append("没有 codekeel.yaml，子系统按目录划分；A2、A3 的结论取决于这种划分")
-    if any(is_cpp_path(path) for path in rules.file_paths):
-        limits.append("A1 不检查 C/C++ 文件")
+    unchecked = [
+        name
+        for name, matches in (("C/C++", is_cpp_path), ("Rust", is_rust_path))
+        if any(matches(path) for path in rules.file_paths)
+    ]
+    if unchecked:
+        limits.append(f"A1 不检查 {' 和 '.join(unchecked)} 文件")
     return limits
 
 
