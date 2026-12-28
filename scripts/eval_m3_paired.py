@@ -29,7 +29,6 @@ import shutil
 import signal
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -109,7 +108,7 @@ def run_pytest(work: Path, repo: str, test_files: list[str], nodeids: list[str] 
     cfg = REPOS[repo]
     cwd = work / cfg["test_cwd"]
     prefix = "" if cfg["test_cwd"] == "." else cfg["test_cwd"].rstrip("/") + "/"
-    targets = nodeids if nodeids else [t[len(prefix):] if t.startswith(prefix) else t for t in test_files]
+    targets = nodeids if nodeids else [t.removeprefix(prefix) for t in test_files]
     with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as fh:
         junit = fh.name
     cmd = [str(VENV / "bin/python"), "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
@@ -166,7 +165,7 @@ def _materialize(clone: Path, commit: str, dest: Path) -> None:
 def _restore_file(clone: Path, commit: str, path: str, work: Path) -> None:
     """Set `path` in `work` to its content at `commit` (delete when absent)."""
     target = work / path
-    res = subprocess.run(["git", "-C", str(clone), "show", f"{commit}:{path}"], capture_output=True)
+    res = subprocess.run(["git", "-C", str(clone), "show", f"{commit}:{path}"], capture_output=True, check=False)
     if res.returncode != 0:
         target.unlink(missing_ok=True)
     else:
@@ -595,7 +594,7 @@ def run_trial(task: dict[str, Any], arm: str, rep: int, phase: str) -> dict[str,
     for n in names:
         if is_test_path(n):
             sh(["git", "checkout", "-q", "HEAD", "--", n], cwd=ws, check=False)
-            if not sh(["git", "cat-file", "-e", f"HEAD:{n}"], cwd=ws, check=False).returncode == 0:
+            if sh(["git", "cat-file", "-e", f"HEAD:{n}"], cwd=ws, check=False).returncode != 0:
                 (ws / n).unlink(missing_ok=True)
     clone = Path(REPOS[task["repo"]]["clone"])
     for t in task["test_files"]:
@@ -669,7 +668,7 @@ def _norm_path(p: str, ws: Path) -> str | None:
     if p.startswith(str(ws)):
         p = p[len(str(ws)):].lstrip("/")
     p = os.path.normpath(p)
-    if p.startswith("..") or p.startswith("/"):
+    if p.startswith(("..", "/")):
         return None
     return p
 

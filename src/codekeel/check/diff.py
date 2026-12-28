@@ -7,7 +7,6 @@ reusing Stage 1's content-addressed `SharedFactCache` across revisions.
 
 from __future__ import annotations
 
-import json
 import subprocess
 import tempfile
 from collections.abc import Iterator, Sequence
@@ -24,10 +23,10 @@ from codekeel.check.advice import (
     MIN_DEPENDENTS,
     MIN_TOGETHER,
     MIN_TOGETHER_SHARE,
-    RULES as ADVICE_RULES_META,
     Advice,
     collect_advice_in_context,
 )
+from codekeel.check.advice import RULES as ADVICE_RULES_META
 from codekeel.check.git_log import ChangeHistory
 from codekeel.check.model import DEPENDENCY_KINDS, CheckIssue, RuleGap
 from codekeel.check.rules import (

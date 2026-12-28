@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -167,7 +166,7 @@ def test_dirty_file_isolation_ignores_identical_mtime_across_worktrees(
     main_repo, wt2 = _init_git_repo_with_worktree(tmp_path)
 
     # Warm shared cache from clean main_repo (0 check errors).
-    res_clean, code_clean = CodeKeelQueryService(main_repo).check()
+    _res_clean, code_clean = CodeKeelQueryService(main_repo).check()
     assert code_clean == 0
 
     # Introduce a K5 layer violation in wt2/src/core/calc.py (L0 importing L1),

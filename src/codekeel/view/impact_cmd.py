@@ -13,14 +13,18 @@ changes:
 from __future__ import annotations
 
 import fnmatch
-import re
 import subprocess
 from collections import deque
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from codekeel.config import IGNORED_DIRS, CodeKeelConfig, format_position, normalize_rel_path
+from codekeel.config import (
+    IGNORED_DIRS,
+    CodeKeelConfig,
+    format_position,
+    normalize_rel_path,
+)
 from codekeel.index.rollup import NodeLookup
 from codekeel.index.schema import NodeRecord
 from codekeel.lessons import select_lessons_for_impact
@@ -132,8 +136,6 @@ def _list_git_changed_files(repo_root: Path, base_rev: str, head_rev: str | None
             idx += 1
             if p2:
                 changed.add(p2)
-        elif p1 and status[0] != "D":
-            changed.add(p1)
         elif p1:
             changed.add(p1)
 
@@ -507,9 +509,14 @@ def _discover_regression_tests(
     # High-specificity exported symbol names from target files (length >= 12 avoids generic names)
     sym_tokens: list[tuple[str, str]] = []
     for n in nodes.values():
-        if n.path in target_files and n.is_public == 1 and n.kind in ("function", "class", "type", "port"):
-            if len(n.name) >= 12 and not n.name.startswith("_"):
-                sym_tokens.append((n.path, n.name))
+        if (
+            n.path in target_files
+            and n.is_public == 1
+            and n.kind in ("function", "class", "type", "port")
+            and len(n.name) >= 12
+            and not n.name.startswith("_")
+        ):
+            sym_tokens.append((n.path, n.name))
 
     # Also match direct stem conventions (e.g. `logistics-overview` <-> `logistics-overview.test.mjs`)
     target_stems = {

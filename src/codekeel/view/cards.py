@@ -22,7 +22,11 @@ from codekeel.index.rollup import (
     rollup_edges,
 )
 from codekeel.index.schema import LOCK_TIMEOUT_S, NodeRecord, row_to_node
-from codekeel.index.shared_cache import CacheStats, SharedFactCache, resolve_shared_cache_location
+from codekeel.index.shared_cache import (
+    CacheStats,
+    SharedFactCache,
+    resolve_shared_cache_location,
+)
 from codekeel.output import (
     LEVEL_BUDGETS,
     SOURCE_DATA_NOTICE,

@@ -20,9 +20,10 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from codekeel.index.schema import SCHEMA_VERSION, default_db_path
 
@@ -307,12 +308,12 @@ def make_snapshot_cache_key(
 ) -> str:
     """Compute a deterministic content-addressed snapshot key covering all build inputs."""
     hasher = hashlib.sha256()
-    hasher.update(f"{CACHE_SCHEMA_VERSION}|{SCHEMA_VERSION}|{config_schema}|{config_sha}|{facts_version}\n".encode("utf-8"))
+    hasher.update(f"{CACHE_SCHEMA_VERSION}|{SCHEMA_VERSION}|{config_schema}|{config_sha}|{facts_version}\n".encode())
     for rel_path in sorted(file_hashes):
-        hasher.update(f"F:{rel_path}={file_hashes[rel_path]}\n".encode("utf-8"))
+        hasher.update(f"F:{rel_path}={file_hashes[rel_path]}\n".encode())
     if extra_hashes:
         for rel_path in sorted(extra_hashes):
-            hasher.update(f"E:{rel_path}={extra_hashes[rel_path]}\n".encode("utf-8"))
+            hasher.update(f"E:{rel_path}={extra_hashes[rel_path]}\n".encode())
     return hasher.hexdigest()
 
 
@@ -398,13 +399,14 @@ class SharedFactCache:
                 pass
             self._conn = None
 
-    def __enter__(self) -> SharedFactCache:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
     def _try_open_disk(self, db_path: Path) -> sqlite3.Connection | None:
+        conn: sqlite3.Connection | None = None
         try:
             db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(db_path), timeout=CACHE_BUSY_TIMEOUT_MS / 1000.0)
@@ -419,10 +421,9 @@ class SharedFactCache:
             conn.commit()
             return conn
         except (OSError, PermissionError, sqlite3.Error):
-            try:
-                conn.close()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.close()
             return None
 
     def _ensure_conn(self) -> sqlite3.Connection | None:
@@ -688,9 +689,7 @@ class SharedFactCache:
             finally:
                 src_conn.close()
         except (OSError, sqlite3.Error):
-            if attached:
-                return True
-            return False
+            return attached
 
     def record_run_stats(self, stats: CacheStats) -> None:
         """Persist latest build cache statistics for `codekeel cache status`."""

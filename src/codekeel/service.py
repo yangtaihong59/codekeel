@@ -425,8 +425,10 @@ class CodeKeelQueryService:
             err_cnt = sum(1 for i in loaded.issues if i.severity == "error")
             warn_cnt = sum(1 for i in loaded.issues if i.severity == "warning")
             lines = [
-                f"lessons 校验{'失败' if exit_code else '通过'}  {loaded.source_path}："
-                f"有效条目 {len(loaded.lessons)} | 错误 {err_cnt} | 警告 {warn_cnt}"
+                (
+                    f"lessons 校验{'失败' if exit_code else '通过'}  {loaded.source_path}："
+                    f"有效条目 {len(loaded.lessons)} | 错误 {err_cnt} | 警告 {warn_cnt}"
+                )
             ]
             for iss in loaded.issues:
                 lines.append(f"  [{iss.severity} {iss.code}] {iss.lesson_id or iss.path} -> {iss.target}  {iss.message}")
