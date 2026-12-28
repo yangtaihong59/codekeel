@@ -6,8 +6,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from codekeel.check.advice import compute_split_suggestion, run_advice
+from codekeel.check.diff import run_baseline_diff
 from codekeel.check.runner import run_check
+from codekeel.config import load_config
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
+from codekeel.index.shared_cache import SharedFactCache
+from codekeel.lessons import load_and_validate_lessons, select_lessons_for_impact
 from codekeel.view.cards import (
     IndexContext,
     QueryError,
@@ -20,6 +24,7 @@ from codekeel.view.cards import (
     render_l3,
     render_l4,
 )
+from codekeel.view.impact_cmd import impact_query
 from codekeel.view.notes_cmd import notes_todo_query
 from codekeel.view.orient import (
     orient_query,
@@ -41,6 +46,7 @@ class CodeKeelQueryService:
         config_path: str | Path | None = None,
         db_path: str | Path | None = None,
         readonly_index: bool = False,
+        no_cache: bool = False,
         scip_paths: Sequence[str | Path] = (),
         clangd_paths: Sequence[str | Path] = (),
         compile_commands: str | Path | None = None,
@@ -49,6 +55,7 @@ class CodeKeelQueryService:
         self.config_path = Path(config_path) if config_path is not None else None
         self.db_path = Path(db_path) if db_path is not None else None
         self.readonly_index = readonly_index
+        self.no_cache = bool(no_cache)
         self.scip_paths = tuple(scip_paths)
         self.clangd_paths = tuple(clangd_paths)
         self.compile_commands = compile_commands
@@ -59,6 +66,7 @@ class CodeKeelQueryService:
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
             scip_paths=self.scip_paths,
             clangd_paths=self.clangd_paths,
             compile_commands=self.compile_commands,
@@ -166,6 +174,22 @@ class CodeKeelQueryService:
         with self._open() as ctx:
             return trace_query(ctx, node, direction=direction, depth=depth)
 
+    def impact(
+        self,
+        targets: Sequence[str] = (),
+        *,
+        base: str | None = None,
+        head: str | None = None,
+        depth: int = 2,
+        include_cache_stats: bool = False,
+    ) -> QueryResult:
+        """Compute pre-edit impact scope, module boundaries, callers/callees, bridges, regression tests, and verification hints."""
+        with self._open() as ctx:
+            res = impact_query(ctx, targets=targets, base_rev=base, head_rev=head, depth=depth)
+            if include_cache_stats and ctx.cache_stats is not None:
+                res.data["cache_stats"] = ctx.cache_stats.to_dict()
+            return res
+
     def notes_todo(
         self,
         *,
@@ -180,6 +204,9 @@ class CodeKeelQueryService:
         self,
         *,
         since: str | None = None,
+        base: str | None = None,
+        head: str | None = None,
+        fail_on: str | None = None,
         write_baseline: bool = False,
         update_lock: bool = False,
         stats: bool = False,
@@ -187,13 +214,33 @@ class CodeKeelQueryService:
         suggest_split: str | None = None,
         with_external_gates: bool = False,
         subsystem: str | None = None,
+        include_cache_stats: bool = False,
     ) -> tuple[QueryResult, int]:
         """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, depth, min-cut split & external gates."""
+        if base is not None:
+            return run_baseline_diff(
+                self.repo_root,
+                base_rev=base,
+                head_rev=head,
+                scope="check",
+                fail_on=fail_on or "new",
+                config_path=self.config_path,
+                db_path=self.db_path,
+                readonly_index=self.readonly_index,
+                no_cache=self.no_cache,
+                with_external_gates=with_external_gates,
+                scip_paths=self.scip_paths,
+                clangd_paths=self.clangd_paths,
+                compile_commands=self.compile_commands,
+                subsystem=subsystem,
+                include_cache_stats=include_cache_stats,
+            )
         return run_check(
             self.repo_root,
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
             since=since,
             write_baseline_flag=write_baseline,
             update_lock_flag=update_lock,
@@ -205,6 +252,7 @@ class CodeKeelQueryService:
             clangd_paths=self.clangd_paths,
             compile_commands=self.compile_commands,
             subsystem=subsystem,
+            include_cache_stats=include_cache_stats,
         )
 
     def suggest_split(self, target: str) -> dict | None:
@@ -213,12 +261,184 @@ class CodeKeelQueryService:
             suggestion = compute_split_suggestion(ctx.conn, ctx.config, ctx.repo_root, target)
             return suggestion.to_dict() if suggestion is not None else None
 
-    def advise(self, *, subsystem: str | None = None) -> QueryResult:
-        """按架构经典给出四条建议（A1–A4）；只提醒，不影响 check 的结果。"""
+    def advise(
+        self,
+        *,
+        subsystem: str | None = None,
+        base: str | None = None,
+        head: str | None = None,
+        fail_on: str | None = None,
+        include_cache_stats: bool = False,
+    ) -> QueryResult:
+        """按架构经典给出五条建议（A1–A5）；只提醒，不影响 check 的结果。"""
+        if base is not None:
+            result, _ = run_baseline_diff(
+                self.repo_root,
+                base_rev=base,
+                head_rev=head,
+                scope="advise",
+                fail_on=fail_on or "none",
+                config_path=self.config_path,
+                db_path=self.db_path,
+                readonly_index=self.readonly_index,
+                no_cache=self.no_cache,
+                scip_paths=self.scip_paths,
+                clangd_paths=self.clangd_paths,
+                compile_commands=self.compile_commands,
+                subsystem=subsystem,
+                include_cache_stats=include_cache_stats,
+            )
+            return result
         return run_advice(
             self.repo_root,
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
             subsystem=subsystem,
+            include_cache_stats=include_cache_stats,
         )
+
+    def diff(
+        self,
+        *,
+        base: str,
+        head: str | None = None,
+        scope: str = "all",
+        fail_on: str | None = None,
+        with_external_gates: bool = False,
+        subsystem: str | None = None,
+        include_cache_stats: bool = False,
+    ) -> tuple[QueryResult, int]:
+        """Run native in-process baseline comparison against `base` with 4-way attribution."""
+        return run_baseline_diff(
+            self.repo_root,
+            base_rev=base,
+            head_rev=head,
+            scope=scope,
+            fail_on=fail_on,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
+            with_external_gates=with_external_gates,
+            scip_paths=self.scip_paths,
+            clangd_paths=self.clangd_paths,
+            compile_commands=self.compile_commands,
+            subsystem=subsystem,
+            include_cache_stats=include_cache_stats,
+        )
+
+    def cache_status(self) -> QueryResult:
+        """Return shared cross-worktree cache status, entry counts, disk usage, and latest hit/miss stats."""
+        with SharedFactCache(self.repo_root, no_cache=self.no_cache) as cache:
+            data = cache.get_status()
+        lines = [
+            f"共享缓存模式  {data['mode']}",
+            f"缓存目录      {data['cache_dir'] or '无（内存或已禁用）'}",
+            f"Git 公共目录  {data['git_common_dir'] or '非 Git 仓库'}",
+            f"缓存条目      单文件事实 {data['fact_entries']} 条 | 完整快照 {data['snapshot_entries']} 份 | 占用 {data['total_bytes']} 字节",
+        ]
+        last = data.get("last_run")
+        if isinstance(last, dict):
+            snap_tag = " [整库快照命中]" if last.get("snapshot_hit") else ""
+            lines.append(
+                f"最近统计      命中 {last.get('hits', 0)}（跨工作树共享 {last.get('shared_hits', 0)}，本地 {last.get('local_hits', 0)}）"
+                f" | 未命中 {last.get('misses', 0)} | 文件总数 {last.get('files_total', 0)}{snap_tag}"
+            )
+        return QueryResult(status="ok", level="cache", text="\n".join(lines), data=data)
+
+    def cache_clean(self) -> QueryResult:
+        """Clear shared cross-worktree cache entries and snapshot files safely."""
+        with SharedFactCache(self.repo_root, no_cache=False) as cache:
+            data = cache.clean()
+        text = (
+            f"已清理共享缓存（{data['cache_dir'] or '无目录'}）："
+            f"移除单文件事实 {data['removed_fact_entries']} 条，"
+            f"快照记录 {data['removed_snapshot_entries']} 条，"
+            f"快照文件 {data['removed_snapshot_files']} 个，"
+            f"释放 {data['freed_bytes']} 字节。"
+        )
+        return QueryResult(status="ok", level="cache", text=text, data=data)
+
+    def lessons(
+        self,
+        *,
+        action: str = "check",
+        module: str | None = None,
+    ) -> tuple[QueryResult, int]:
+        """Validate or list modular `lessons.yaml` entries bound to `codekeel.yaml` subsystems."""
+        cfg = load_config(self.repo_root, self.config_path)
+        loaded = load_and_validate_lessons(self.repo_root, cfg)
+
+        if action == "list":
+            if module:
+                sel = select_lessons_for_impact(
+                    self.repo_root,
+                    cfg,
+                    affected_subsystems=[module],
+                )
+                items = list(sel.items)
+                over_limit = list(sel.over_limit_modules)
+            else:
+                items = [e.to_dict() for e in loaded.lessons]
+                over_limit = [
+                    {
+                        "module": mod,
+                        "active_count": cnt,
+                        "limit": 5,
+                        "recommendation": f"模块 {mod} 活跃教训共 {cnt} 条（> 5 条），建议精简或转自动化门禁",
+                    }
+                    for mod, cnt in sorted(loaded.over_limit_modules.items())
+                ]
+            lines = [
+                f"模块教训库  {loaded.source_path or 'lessons.yaml'}  "
+                + ("（文件不存在，静默跳过）" if not loaded.exists else f"共 {len(items)} 条")
+            ]
+            for it in items:
+                lines.append(
+                    f"  [{it['id']}] modules={', '.join(it['modules'])}\n"
+                    f"      现象：{it['symptom']}\n"
+                    f"      禁令：{it['rule']}\n"
+                    f"      验证：{it['verify']}"
+                )
+            for al in over_limit:
+                lines.append(f"  [收敛提醒] {al['recommendation']}")
+            data = {
+                "status": "ok",
+                "source_path": loaded.source_path,
+                "exists": loaded.exists,
+                "module_filter": module,
+                "count": len(items),
+                "lessons": items,
+                "over_limit_modules": over_limit,
+                "issues": [i.to_dict() for i in loaded.issues],
+            }
+            return QueryResult(status="ok", level="lessons", text="\n".join(lines), data=data), 0
+
+        # action == "check"
+        exit_code = 1 if loaded.has_errors else 0
+        status = "fail" if exit_code else "ok"
+        if not loaded.exists:
+            text = f"lessons 校验通过：未发现 {loaded.source_path}（静默零报错）"
+        else:
+            err_cnt = sum(1 for i in loaded.issues if i.severity == "error")
+            warn_cnt = sum(1 for i in loaded.issues if i.severity == "warning")
+            lines = [
+                f"lessons 校验{'失败' if exit_code else '通过'}  {loaded.source_path}："
+                f"有效条目 {len(loaded.lessons)} | 错误 {err_cnt} | 警告 {warn_cnt}"
+            ]
+            for iss in loaded.issues:
+                lines.append(f"  [{iss.severity} {iss.code}] {iss.lesson_id or iss.path} -> {iss.target}  {iss.message}")
+            text = "\n".join(lines)
+        data = {
+            "status": status,
+            "exit_code": exit_code,
+            "source_path": loaded.source_path,
+            "exists": loaded.exists,
+            "valid_lessons_count": len(loaded.lessons),
+            "counts_by_module": dict(loaded.counts_by_module),
+            "over_limit_modules": dict(loaded.over_limit_modules),
+            "issues": [i.to_dict() for i in loaded.issues],
+        }
+        return QueryResult(status=status, level="lessons", text=text, data=data), exit_code

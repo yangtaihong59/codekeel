@@ -276,20 +276,37 @@ def find_scattered_changes(rules: RuleContext, history: ChangeHistory) -> Iterat
         for path in sorted(history.commits_by_file)
         if history.changes(path) >= MIN_TOGETHER and not is_test_file(path) and (sub := rules.subsystem_of(path))
     ]
-    pairs: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    pairs: dict[tuple[str, str], list[tuple[int, str, dict[str, Any]]]] = {}
     for (a, sub_a), (b, sub_b) in combinations(touched, 2):
         together = history.together(a, b)
-        most_changed = max(history.changes(a), history.changes(b))
+        changes_a = history.changes(a)
+        changes_b = history.changes(b)
+        most_changed = max(changes_a, changes_b)
         if sub_a == sub_b or together < MIN_TOGETHER or together < MIN_TOGETHER_SHARE * most_changed:
             continue
         connection = "" if frozenset((a, b)) in linked else "；代码里没有直接连接，改一处时容易漏掉另一处"
-        fact = (
-            f"{a}（改 {history.changes(a)} 次）与 {b}（改 {history.changes(b)} 次）一起改了 {together} 次{connection}"
-        )
+        fact = f"{a}（改 {changes_a} 次）与 {b}（改 {changes_b} 次）一起改了 {together} 次{connection}"
         first, second = sorted((sub_a, sub_b))
-        pairs.setdefault((first, second), []).append((-together, fact))
-    for about, found in sorted(pairs.items(), key=lambda item: (min(item[1]), item[0])):
-        yield Advice("A3", about, tuple(_listed([fact for _, fact in sorted(found)], indent="")))
+        pair_meta = {
+            "file_a": a,
+            "file_b": b,
+            "sub_a": sub_a,
+            "sub_b": sub_b,
+            "changes_a": changes_a,
+            "changes_b": changes_b,
+            "together": together,
+            "share": round(together / most_changed, 4) if most_changed else 0.0,
+            "cochange_commits": history.together_shas(a, b)[:10],
+        }
+        pairs.setdefault((first, second), []).append((-together, fact, pair_meta))
+    for about, found in sorted(pairs.items(), key=lambda item: (min((x[0], x[1]) for x in item[1]), item[0])):
+        ordered = sorted(found, key=lambda x: (x[0], x[1]))
+        yield Advice(
+            "A3",
+            about,
+            tuple(_listed([fact for _, fact, _ in ordered], indent="")),
+            metadata={"pairs": [meta for _, _, meta in ordered]},
+        )
 
 
 def _file_logic_profile(path: str, rules: RuleContext) -> tuple[int, int, int, int]:
@@ -672,47 +689,83 @@ def _listed(lines: list[str], indent: str = "  ") -> list[str]:
     return shown
 
 
+def collect_advice_in_context(
+    conn: sqlite3.Connection,
+    config: CodeKeelConfig,
+    repo_root: Path,
+    *,
+    git_repo_root: Path | None = None,
+    history_rev: str = "HEAD",
+    subsystem: str | None = None,
+) -> tuple[list[Advice], list[AcceptedAdvice], list[AcceptedAdvice], ChangeHistory | None, list[dict[str, Any]], list[str]]:
+    """Run A1-A5 rules on an already-open index context, optionally reading git log from `git_repo_root` at `history_rev`."""
+    if subsystem is not None and subsystem not in config.subsystems:
+        raise QueryError(f"没有子系统 {subsystem}；用 `codekeel zoom --level 1` 查看全部子系统")
+    rules = RuleContext.load(conn, config, repo_root)
+    found = [
+        *find_shallow_modules(find_passthrough_functions(conn, repo_root), rules),
+        *find_mutual_dependencies(rules),
+    ]
+    history = read_change_history(git_repo_root or repo_root, set(rules.file_paths), rev=history_rev)
+    if history is not None:
+        found += [*find_scattered_changes(rules, history), *find_unstable_foundations(rules, history)]
+    found += [*find_low_cohesion_modules(rules)]
+    bypasses = find_encapsulation_bypasses(rules)
+    limits = _limits(rules, history)
+
+    if subsystem is not None:
+        found = [a for a in found if subsystem in {rules.subsystem_of(item) for item in a.about}]
+        bypasses = [b for b in bypasses if b["subsystem"] == subsystem]
+    accepted_map = {(a.rule, a.about): a for a in config.accepted_advice}
+    current = {(a.rule, a.about) for a in found}
+    active = [a for a in found if (a.rule, a.about) not in accepted_map]
+    accepted = [accepted_map[key] for key in accepted_map if key in current]
+    outdated = (
+        []
+        if subsystem is not None or history is None
+        else [accepted_map[key] for key in accepted_map if key not in current]
+    )
+    return active, accepted, outdated, history, bypasses, limits
+
+
 def run_advice(
     repo_root: Path,
     *,
     config_path: Path | None = None,
     db_path: Path | None = None,
     readonly_index: bool = False,
+    no_cache: bool = False,
     subsystem: str | None = None,
+    include_cache_stats: bool = False,
 ) -> QueryResult:
     """跑完五条建议（A1–A5）并组成报告；`subsystem` 只留下涉及该子系统的条目。"""
     with open_fresh_index(
-        repo_root, config_path=config_path, db_path=db_path, readonly_index=readonly_index
+        repo_root,
+        config_path=config_path,
+        db_path=db_path,
+        readonly_index=readonly_index,
+        no_cache=no_cache,
     ) as ctx:
-        if subsystem is not None and subsystem not in ctx.config.subsystems:
-            raise QueryError(f"没有子系统 {subsystem}；用 `codekeel zoom --level 1` 查看全部子系统")
-        rules = RuleContext.load(ctx.conn, ctx.config, ctx.repo_root)
-        found = [
-            *find_shallow_modules(find_passthrough_functions(ctx.conn, ctx.repo_root), rules),
-            *find_mutual_dependencies(rules),
-        ]
-        history = read_change_history(ctx.repo_root, set(rules.file_paths))
-        if history is not None:
-            found += [*find_scattered_changes(rules, history), *find_unstable_foundations(rules, history)]
-        found += [*find_low_cohesion_modules(rules)]
-        bypasses = find_encapsulation_bypasses(rules)
-        limits = _limits(rules, history)
+        active, accepted, outdated, _, bypasses, limits = collect_advice_in_context(
+            ctx.conn,
+            ctx.config,
+            ctx.repo_root,
+            subsystem=subsystem,
+        )
         stale_warning = ctx.stale_warning
+        cache_stats = ctx.cache_stats
 
-    if subsystem is not None:
-        found = [a for a in found if subsystem in {rules.subsystem_of(item) for item in a.about}]
-        bypasses = [b for b in bypasses if b["subsystem"] == subsystem]
-    accepted = {(a.rule, a.about): a for a in ctx.config.accepted_advice}
-    current = {(a.rule, a.about) for a in found}
-    return _render(
-        [a for a in found if (a.rule, a.about) not in accepted],
-        [accepted[key] for key in accepted if key in current],
-        # 只看一个子系统，或有建议没有运行时，查不到不代表已经解决
-        [] if subsystem is not None or history is None else [accepted[key] for key in accepted if key not in current],
+    res = _render(
+        active,
+        accepted,
+        outdated,
         limits,
         stale_warning,
         bypasses=bypasses,
     )
+    if include_cache_stats and cache_stats is not None:
+        res.data["cache_stats"] = cache_stats.to_dict()
+    return res
 
 
 def _limits(rules: RuleContext, history: ChangeHistory | None) -> list[str]:

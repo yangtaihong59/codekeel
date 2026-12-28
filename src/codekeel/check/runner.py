@@ -49,6 +49,7 @@ def run_check(
     config_path: str | Path | None = None,
     db_path: str | Path | None = None,
     readonly_index: bool = False,
+    no_cache: bool = False,
     since: str | None = None,
     write_baseline_flag: bool = False,
     update_lock_flag: bool = False,
@@ -60,6 +61,7 @@ def run_check(
     clangd_paths: Sequence[str | Path] = (),
     compile_commands: str | Path | None = None,
     subsystem: str | None = None,
+    include_cache_stats: bool = False,
 ) -> tuple[QueryResult, int]:
     """Run CodeKeel M5 checks and return `(QueryResult, exit_code)` (`0` pass, `1` new error)."""
     root = Path(repo_root).resolve()
@@ -79,6 +81,7 @@ def run_check(
             config_path=config_path,
             db_path=db_path,
             readonly_index=readonly_index,
+            no_cache=no_cache,
             scip_paths=scip_paths,
             clangd_paths=clangd_paths,
             compile_commands=compile_commands,
@@ -211,4 +214,7 @@ def run_check(
             stale_warning=ctx.stale_warning,
             stale_count=ctx.stale_count,
         )
-        return render_check_report(report), report.exit_code
+        rendered = render_check_report(report)
+        if include_cache_stats and ctx.cache_stats is not None:
+            rendered.data["cache_stats"] = ctx.cache_stats.to_dict()
+        return rendered, report.exit_code

@@ -1,0 +1,32 @@
+schema: codekeel.lessons.v1
+lessons:
+  - id: CK01-extract-stateless-single-file
+    modules:
+      - extract
+    symptom: 在 extract 层引入跨文件查询或 sqlite3/subprocess 依赖，破坏单文件可缓存事实假设并触发 K5 禁用库越界。
+    rule: extract 层只看单个源码文件并产出纯结构化事实，严禁读取其他文件、访问 SQLite 或启动子进程。
+    verify: 运行 `codekeel check` 确认 Layer 1 零 K5 禁用库/层越界错误，并跑通增量提取单测。
+
+  - id: CK02-shared-cache-content-key-and-snapshot-cap
+    modules:
+      - base.cache
+      - graph.build
+    symptom: 按工作树 mtime 复用缓存会引发脏文件串扰；对数百 MB 的巨型多语仓无上限落盘整库快照会导致磁盘暴涨与构建变慢。
+    rule: 共享缓存键必须包含文件实际内容 SHA-256 与分析器/schema 版本号，严禁使用 mtime；超过字节上限的整库快照必须跳过拷贝并仅复用单文件事实缓存。
+    verify: 运行 `pytest tests/test_shared_worktree_cache.py` 验证同 mtime 脏文件隔离、多进程 WAL 并发安全及带缓存与 `--no-cache` 逐字节一致。
+
+  - id: CK03-dual-entry-single-service-and-budget
+    modules:
+      - entry.cli
+      - entry.mcp
+      - query.service
+    symptom: CLI 与 MCP 各自拼装查询逻辑容易产生输出漂移，或在大仓库 `--json` 管道输出超 32 KiB 时直接退出码 3 中断代理调用。
+    rule: CLI 与 MCP 所有查询必须经 `CodeKeelQueryService` 同源分发，非普通文件输出的大 JSON 必须经 `fit_json_to_budget` 优雅裁剪并保留省略元信息。
+    verify: 运行 `pytest tests/test_m2_cli_and_mcp.py tests/test_impact_command.py` 验证 CLI/MCP 同源输出与非文件管道预算守卫。
+
+  - id: CK04-git-tree-diff-declared-paths-no-worktree
+    modules:
+      - query.check
+    symptom: 原生 `--base` 物化 Git 树对象若过滤掉 `codekeel.yaml` 显式声明路径（如 `scripts/build/`）会产生误报 K2，若调用 `git worktree` 会污染目标仓库状态。
+    rule: "`--base` 对比必须只读流式读取 Git 树/对象且同时保留 `codekeel.yaml` 显式声明路径，严禁修改目标仓工作区或新建 Git 工作树。"
+    verify: 运行 `pytest tests/test_baseline_diff_attribution.py` 确认 `git worktree list` 前后不变且滚动窗口漂移稳定归因 `window_shift`。

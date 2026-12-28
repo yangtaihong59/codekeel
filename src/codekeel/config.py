@@ -88,11 +88,32 @@ class SubsystemConfig:
     wired_by: str | None = None
     planned_uses: tuple[str, ...] = ()
     planned_symbols: tuple[str, ...] = ()
+    tests: tuple[str, ...] = ()
+    verify_hints: tuple[str, ...] = ()
 
     @property
     def position_label(self) -> str:
         """给人看的“角色，层号”；没有声明过的部分写明未指定，不用默认值冒充事实。"""
         return format_position(self.role, self.layer)
+
+
+@dataclass(frozen=True)
+class TestMappingConfig:
+    """Optional `test_mappings:` entry binding path/module patterns to regression test paths or commands."""
+
+    match: tuple[str, ...]
+    tests: tuple[str, ...] = ()
+    command: str = ""
+
+
+@dataclass(frozen=True)
+class VerificationRuleConfig:
+    """Optional `verification_rules:` entry declaring module/path-specific verification checklists."""
+
+    id: str
+    match: tuple[str, ...]
+    title: str
+    checks: tuple[str, ...] = ()
 
 
 def format_position(role: str, layer: int | None) -> str:
@@ -151,6 +172,9 @@ class CodeKeelConfig:
     openapi: str | None = None
     wsf_bridge: bool | None = None
     adapters: AdaptersConfig = field(default_factory=AdaptersConfig)
+    test_mappings: tuple[TestMappingConfig, ...] = ()
+    verification_rules: tuple[VerificationRuleConfig, ...] = ()
+    lessons_path: str | None = None
     auto_partitioned: bool = False
     config_sha: str = ""
     config_path: str | None = None
@@ -227,6 +251,51 @@ def _parse_adapters(raw: Any) -> AdaptersConfig:
         dependency_cruiser=dependency_cruiser,
         dependency_cruiser_config=dependency_cruiser_config,
     )
+
+
+def _parse_test_mappings(raw: Any) -> tuple[TestMappingConfig, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ConfigError("'test_mappings' must be a list of mappings")
+    out: list[TestMappingConfig] = []
+    for idx, item in enumerate(raw):
+        where = f"test_mappings[{idx}]"
+        raw_match = item.get("match")
+        if isinstance(raw_match, str):
+            match_tuple = (raw_match.strip(),) if raw_match.strip() else ()
+        else:
+            match_tuple = _as_str_tuple(raw_match, f"{where}.match")
+        tests_tuple = tuple(
+            n for p in _as_str_tuple(item.get("tests"), f"{where}.tests") if (n := normalize_rel_path(p))
+        )
+        command = str(item.get("command") or "").strip()
+        if not match_tuple or (not tests_tuple and not command):
+            raise ConfigError(f"{where} must define non-empty 'match' and at least one of 'tests' or 'command'")
+        out.append(TestMappingConfig(match=match_tuple, tests=tests_tuple, command=command))
+    return tuple(out)
+
+
+def _parse_verification_rules(raw: Any) -> tuple[VerificationRuleConfig, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        raise ConfigError("'verification_rules' must be a list of mappings")
+    out: list[VerificationRuleConfig] = []
+    for idx, item in enumerate(raw):
+        where = f"verification_rules[{idx}]"
+        rid = str(item.get("id") or f"custom_verify_{idx + 1}").strip()
+        title = str(item.get("title") or "").strip()
+        raw_match = item.get("match")
+        if isinstance(raw_match, str):
+            match_tuple = (raw_match.strip(),) if raw_match.strip() else ()
+        else:
+            match_tuple = _as_str_tuple(raw_match, f"{where}.match")
+        checks = _as_str_tuple(item.get("checks"), f"{where}.checks")
+        if not match_tuple or not title or not checks:
+            raise ConfigError(f"{where} must define non-empty 'match', 'title', and 'checks'")
+        out.append(VerificationRuleConfig(id=rid, match=match_tuple, title=title, checks=checks))
+    return tuple(out)
 
 
 def _parse_accepted_advice(raw: Any) -> tuple[AcceptedAdvice, ...]:
@@ -364,6 +433,10 @@ def parse_config_dict(
             planned_symbols=_as_str_tuple(
                 spec.get("planned_symbols"), f"subsystems.{sid}.planned_symbols"
             ),
+            tests=tuple(
+                n for p in _as_str_tuple(spec.get("tests"), f"subsystems.{sid}.tests") if (n := normalize_rel_path(p))
+            ),
+            verify_hints=_as_str_tuple(spec.get("verify_hints"), f"subsystems.{sid}.verify_hints"),
         )
 
     raw_flows = data.get("flows") or {}
@@ -383,6 +456,8 @@ def parse_config_dict(
     openapi = normalize_rel_path(str(openapi_raw)) if openapi_raw else None
     wsf_bridge_raw = data.get("wsf_bridge")
     wsf_bridge = bool(wsf_bridge_raw) if wsf_bridge_raw is not None else None
+    lessons_raw = data.get("lessons")
+    lessons_path = normalize_rel_path(str(lessons_raw)) if isinstance(lessons_raw, str) and lessons_raw.strip() else None
 
     return CodeKeelConfig(
         schema=SCHEMA_V2,
@@ -397,6 +472,9 @@ def parse_config_dict(
         openapi=openapi,
         wsf_bridge=wsf_bridge,
         adapters=_parse_adapters(data.get("adapters")),
+        test_mappings=_parse_test_mappings(data.get("test_mappings")),
+        verification_rules=_parse_verification_rules(data.get("verification_rules")),
+        lessons_path=lessons_path,
         auto_partitioned=False,
         config_sha=config_sha,
         config_path=config_path,

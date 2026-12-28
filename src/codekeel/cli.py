@@ -19,7 +19,13 @@ from codekeel.config import (
     parse_config_dict,
 )
 from codekeel.mcp_server import run_mcp_server
-from codekeel.output import OutputLimitExceededError, emit_output
+from codekeel.output import (
+    OUTPUT_LIMIT,
+    OutputLimitExceededError,
+    emit_output,
+    fit_json_to_budget,
+    is_regular_file_stream,
+)
 from codekeel.repos import RepoLookupError, RepoRegistry, RepoSecurityError
 from codekeel.serve import run_serve
 from codekeel.service import CodeKeelQueryService
@@ -144,6 +150,20 @@ def _add_common_options(parser: argparse.ArgumentParser, *, is_subparser: bool) 
         help="不自动写入或重建索引，仅以只读方式查询现有 index.db",
     )
     parser.add_argument(
+        "--no-cache",
+        dest="no_cache",
+        action="store_true",
+        default=bool_default,
+        help="跳过本地与跨工作树共享缓存，强制全量重新解析与建图",
+    )
+    parser.add_argument(
+        "--cache-stats",
+        dest="cache_stats",
+        action="store_true",
+        default=bool_default,
+        help="输出本次扫描的缓存命中数、未命中数与缓存目录统计",
+    )
+    parser.add_argument(
         "--scip",
         dest="scip",
         action="append",
@@ -192,6 +212,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--out", dest="trace_out", action="store_true", help="追踪被调方（出向）")
     p_trace.add_argument("--depth", type=int, default=2, help="追踪深度 1..3（默认 2）")
 
+    # impact
+    p_impact = subparsers.add_parser(
+        "impact",
+        help="修改前影响面查询：所属模块边界、直接与传递上下游调用方、跨语言桥接、必跑回归测试与专项核验提示",
+    )
+    _add_common_options(p_impact, is_subparser=True)
+    p_impact.add_argument(
+        "targets",
+        nargs="*",
+        help="一个或多个目标文件、子系统 ID、函数/类 ID 或名称（与 --base 可二选一或联用）",
+    )
+    p_impact.add_argument("--base", default=None, help="对比指定 Git 基线的全部变更文件并聚合计算影响范围")
+    p_impact.add_argument("--head", default=None, help="可选与 --base 配合的目标 Git 提交（默认当前工作区）")
+    p_impact.add_argument("--depth", type=int, default=2, help="传递上下游追踪深度 1..3（默认 2）")
+
     # check
     p_check = subparsers.add_parser("check", help="运行 K1-K8 规则、待建预检、基线与公开接口指纹检查")
     _add_common_options(p_check, is_subparser=True)
@@ -228,7 +263,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="同时运行已配置/检测到的外部单语言边界门禁（Tach / dependency-cruiser）并合并报告",
     )
-    p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split 配合筛选单个子系统")
+    p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split / --base 配合筛选单个子系统")
+    p_check.add_argument("--base", default=None, help="原生对比指定 Git 基线（如 dev/main），输出四分类归因")
+    p_check.add_argument("--head", default=None, help="可选对比目标 Git 提交（默认当前工作区）")
+    p_check.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=["new", "new-errors", "all", "none"],
+        default=None,
+        help="与 --base 配合的退出码策略（默认 new：仅对本次改动直接引入的 new 错误阻断）",
+    )
 
     # advise
     p_advise = subparsers.add_parser(
@@ -236,6 +280,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_advise, is_subparser=True)
     p_advise.add_argument("--subsystem", default=None, help="只看涉及该子系统的建议")
+    p_advise.add_argument("--base", default=None, help="原生对比指定 Git 基线，将建议归因为 new/window_shift/inherited/resolved")
+    p_advise.add_argument("--head", default=None, help="可选对比目标 Git 提交（默认当前工作区）")
+    p_advise.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=["new", "all", "none"],
+        default=None,
+        help="与 --base 配合的退出码策略（默认 none；传入 new 时仅对 new 建议返回非零）",
+    )
+
+    # diff
+    p_diff = subparsers.add_parser(
+        "diff",
+        help="原生对比当前工作区/提交与 Git 基线的门禁违规与架构建议（四分类：new/window_shift/inherited/resolved）",
+    )
+    _add_common_options(p_diff, is_subparser=True)
+    p_diff.add_argument("--base", required=True, help="基线 Git 引用（分支名、标签或提交 SHA，如 dev/main）")
+    p_diff.add_argument("--head", default=None, help="可选目标 Git 提交（默认当前工作区）")
+    p_diff.add_argument(
+        "--scope",
+        choices=["all", "check", "advise"],
+        default="all",
+        help="对比范围：all（门禁+建议，默认）、check、advise",
+    )
+    p_diff.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=["new", "new-errors", "all", "none"],
+        default=None,
+        help="门禁退出码策略：new（新增门禁或新增建议阻断）、new-errors（仅新增门禁错误阻断）、all、none",
+    )
+    p_diff.add_argument(
+        "--with-external-gates",
+        dest="with_external_gates",
+        action="store_true",
+        help="同时对比外部单语言边界门禁（Tach / dependency-cruiser）",
+    )
+    p_diff.add_argument("--subsystem", default=None, help="仅筛选涉及指定子系统的差异项")
 
     # notes
     p_notes = subparsers.add_parser("notes", help="查看缺备注优先清单与备注诊断")
@@ -243,6 +325,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_notes.add_argument("--todo", action="store_true", help="按跨子系统调用方数量列出待补备注的公开符号")
     p_notes.add_argument("--subsystem", default=None, help="仅筛选指定子系统")
     p_notes.add_argument("--limit", type=int, default=20, help="最多显示条目数（默认 20）")
+
+    # cache
+    p_cache = subparsers.add_parser("cache", help="查看或清理跨工作树共享增量分析缓存")
+    _add_common_options(p_cache, is_subparser=True)
+    p_cache.add_argument(
+        "cache_action",
+        choices=["status", "stats", "clean"],
+        nargs="?",
+        default="status",
+        help="缓存操作：status/stats 查看状态与统计，clean 清理共享缓存",
+    )
+
+    # lessons
+    p_lessons = subparsers.add_parser("lessons", help="校验或按模块查看 lessons.yaml 模块化踩坑教训库")
+    _add_common_options(p_lessons, is_subparser=True)
+    p_lessons.add_argument(
+        "lessons_action",
+        choices=["check", "list"],
+        nargs="?",
+        default="check",
+        help="操作：check 校验字段与模块绑定（默认），list 列出教训",
+    )
+    p_lessons.add_argument("--module", default=None, help="与 list 配合按模块 ID（含前缀）筛选教训")
 
     # init
     p_init = subparsers.add_parser("init", help="根据目录结构生成待人工审定的 codekeel.yaml")
@@ -275,8 +380,19 @@ def _make_service(args: argparse.Namespace) -> CodeKeelQueryService:
         config_path=args.config,
         db_path=args.db_path,
         readonly_index=bool(args.readonly_index),
+        no_cache=bool(getattr(args, "no_cache", False)),
         scip_paths=tuple(getattr(args, "scip", ()) or ()),
         compile_commands=getattr(args, "compile_commands", None),
+    )
+
+
+def _format_cache_stats_line(stats: dict[str, Any]) -> str:
+    snap_tag = " [整库快照命中]" if stats.get("snapshot_hit") else ""
+    return (
+        f"缓存统计  mode={stats.get('mode')} | hits={stats.get('hits', 0)}"
+        f" (shared={stats.get('shared_hits', 0)}, local={stats.get('local_hits', 0)})"
+        f" | misses={stats.get('misses', 0)} | total={stats.get('files_total', 0)}"
+        f" | dir={stats.get('cache_dir') or 'none'}{snap_tag}"
     )
 
 
@@ -345,9 +461,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 direction = "both"
             result = service.trace(args.node, direction=direction, depth=args.depth)
+        elif args.command == "impact":
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
+            result = service.impact(
+                targets=tuple(args.targets or ()),
+                base=args.base,
+                head=args.head,
+                depth=args.depth,
+                include_cache_stats=show_cache_stats,
+            )
+            if not args.json and show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
         elif args.command == "check":
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
             result, exit_code = service.check(
                 since=args.since,
+                base=args.base,
+                head=args.head,
+                fail_on=args.fail_on,
                 write_baseline=bool(args.write_baseline),
                 update_lock=bool(args.update_lock),
                 stats=bool(args.stats),
@@ -355,14 +486,74 @@ def main(argv: Sequence[str] | None = None) -> int:
                 suggest_split=args.suggest_split,
                 with_external_gates=bool(args.with_external_gates),
                 subsystem=args.subsystem,
+                include_cache_stats=show_cache_stats,
             )
             if args.json:
                 emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
             else:
                 emit_output(result.text)
+                if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                    sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
             return exit_code
         elif args.command == "advise":
-            result = service.advise(subsystem=args.subsystem)
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
+            if args.base is not None:
+                result, exit_code = service.diff(
+                    base=args.base,
+                    head=args.head,
+                    scope="advise",
+                    fail_on=args.fail_on or "none",
+                    subsystem=args.subsystem,
+                    include_cache_stats=show_cache_stats,
+                )
+                if args.json:
+                    emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+                else:
+                    emit_output(result.text)
+                    if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                        sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+                return exit_code
+            result = service.advise(
+                subsystem=args.subsystem,
+                include_cache_stats=show_cache_stats,
+            )
+            if not args.json and show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+        elif args.command == "diff":
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
+            result, exit_code = service.diff(
+                base=args.base,
+                head=args.head,
+                scope=args.scope,
+                fail_on=args.fail_on,
+                with_external_gates=bool(args.with_external_gates),
+                subsystem=args.subsystem,
+                include_cache_stats=show_cache_stats,
+            )
+            if args.json:
+                payload_data = (
+                    result.data
+                    if is_regular_file_stream()
+                    else fit_json_to_budget(result.data, OUTPUT_LIMIT - 256)
+                )
+                emit_output(json.dumps(payload_data, ensure_ascii=False, indent=2))
+            else:
+                emit_output(result.text)
+                if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                    sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+            return exit_code
+        elif args.command == "cache":
+            if args.cache_action == "clean":
+                result = service.cache_clean()
+            else:
+                result = service.cache_status()
+        elif args.command == "lessons":
+            result, exit_code = service.lessons(action=args.lessons_action, module=args.module)
+            if args.json:
+                emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+            else:
+                emit_output(result.text)
+            return exit_code
         elif args.command == "notes":
             if not args.todo:
                 raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")
@@ -371,7 +562,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise QueryError(f"未知命令：{args.command}")
 
         if args.json:
-            emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+            payload_data = result.data
+            if args.command in ("impact", "diff") and not is_regular_file_stream():
+                payload_data = fit_json_to_budget(payload_data, OUTPUT_LIMIT - 256)
+            emit_output(json.dumps(payload_data, ensure_ascii=False, indent=2))
         else:
             emit_output(result.text)
         return EXIT_OK
