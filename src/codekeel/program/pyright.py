@@ -13,7 +13,7 @@ from typing import Any
 from codekeel.program.adapter import Request, ToolError
 from codekeel.program.process import find_tool, run_command
 from codekeel.program.program import Blind, Definition, Program
-from codekeel.program.scip import FileContext, range_to_span, read_scip
+from codekeel.program.scip import FileContext, package_of, range_to_span, read_scip
 from codekeel.program.scip_index import ROLE_DEFINITION, ROLE_IMPORT, is_non_def_symbol
 from codekeel.program.scip_languages import Language, split_descriptors
 
@@ -56,7 +56,10 @@ class PythonLanguage(Language):
 
     lang, default_col_encoding = "python", "utf-16"
     module_suffixes, port_suffixes = ("/__init__:", "/"), _PORT_BASES
+    # `from pkg import name` 用到的是 name，pkg 只是路过
+    path_sep = re.compile(rb"(?P<list>\s+import\s+)|" + Language.path_sep.pattern)
     _py_mods: dict[str, str] | None = None
+    _py_pkgs: frozenset[str] = frozenset()
 
     def split_owner_name(self, sym: str, disp: str, root_mod: str) -> tuple[str, str]:
         parts = _py_parts(sym)
@@ -163,11 +166,13 @@ class PythonLanguage(Language):
         if not sym.endswith("/__init__:"):
             return None
         if self._py_mods is None:
-            self._py_mods = {}
+            self._py_mods, self._py_pkgs = {}, frozenset(package_of(s) for s in mods)
             for s, rel in mods.items():
                 if s.endswith("/__init__:"):
                     self._py_mods[m := _mod_name(s)] = rel
                     self._py_mods.setdefault(m.removeprefix("src."), rel)
+        if package_of(sym) not in self._py_pkgs:
+            return None  # 标准库或已装的三方库，不能猜成仓内同名文件（`import json` 不是 pkg/json.py）
         mod, pkg = _mod_name(sym), Path(path).parent.as_posix().replace("/", ".")
         cands = [mod, f"src.{mod}", *(f"{p}.{mod}" for p in (pkg, pkg.removeprefix("src.")) if p != ".")]
         return next(((self._py_mods[c], "import") for c in cands if c in self._py_mods), None)

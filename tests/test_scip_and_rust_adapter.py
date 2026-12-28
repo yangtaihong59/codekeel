@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
+from program_helpers import write_tree
 
 from codekeel.program import rust_analyzer, scip_command
 from codekeel.program.adapter import Request, ToolError
 from codekeel.program.process import CommandResult
+from codekeel.program.pyright import PythonLanguage
 from codekeel.program.rust_analyzer import RustAnalyzerAdapter, RustLanguage
-from codekeel.program.scip import read_scip
+from codekeel.program.scip import _names_after, read_scip
 from codekeel.program.scip_command import ScipCommandAdapter
 
 
@@ -545,3 +548,90 @@ def test_scip_command_adapter_placeholder_and_fixed_output(
     assert not (repo / "index.scip").exists()
     with pytest.raises(ToolError, match="command"):
         adapter.version(Request(repo, (), work, {}))
+
+
+@pytest.mark.parametrize(("text", "sep", "names"), [
+    ("crate::config::LIMIT", RustLanguage, ["config"]),
+    ("crate::{config::LIMIT, r#type, // note\n  Root}", RustLanguage, ["config", "r#type", "Root"]),
+    ("crate::{tests::{a, *}, Root}", RustLanguage, ["tests", "Root"]),
+    ("crate::{a, *}", RustLanguage, []), ("crate::*", RustLanguage, []), ("crate;", RustLanguage, []),
+    ("pkg import (a as b,  # note\n  c)", PythonLanguage, ["a", "c"]),
+    ("pkg import a, b\nc", PythonLanguage, ["a", "b"]), ("pkg import *", PythonLanguage, []),
+    ("pkg.sub.run()", PythonLanguage, ["sub"]),
+])
+def test_names_that_follow_a_module_in_a_path(text: str, sep: type, names: list[str]) -> None:
+    lines, start = text.encode().split(b"\n"), len(re.match(r"\w+", text)[0])
+    got = _names_after(lines, 1, start, sep.path_sep)
+    assert [re.match(rb"(?:r#)?\w+", lines[ln - 1][col:])[0].decode() for ln, col in got] == names
+
+
+def test_path_segments_are_not_dependencies(tmp_path: Path) -> None:
+    """`crate::config::LIMIT` 只依赖 config.rs 里的 LIMIT；整个引入、`self`、查不到的名字才算依赖模块本身。"""
+    files = {
+        "src/lib.rs": "pub mod config;\npub mod user;\n", "src/config.rs": "pub const LIMIT: u32 = 1;\n",
+        "src/user.rs": "use crate::config::LIMIT;\nuse crate::config::*;\nuse crate::config::{self, LIMIT};\n"
+                       "fn f() { crate::config::generated(); }\npub(in crate::config) fn g() {}\n",
+    }
+    write_tree(tmp_path, files)
+    pkg = "rust-analyzer cargo demo 0.1.0 "
+    root, config, user, limit = (f"{pkg}lib/{x}" for x in ("", "config/", "user/", "config/LIMIT."))
+    symbols = {"crate": root, "config": config, "self": config, "LIMIT": limit}
+    occs = [_occ([0, 0, 0], user, 1)]
+    for ln, row in enumerate(files["src/user.rs"].splitlines()):
+        occs += [_occ([ln, m.start(), m.end()], symbols[m[0]]) for m in re.finditer(r"\w+", row) if m[0] in symbols]
+    (scip := tmp_path / "i.scip").write_bytes(_encode_scip(documents=[
+        {"relative_path": "src/lib.rs", "position_encoding": 1, "occurrences": [_occ([0, 0, 0], root, 1)]},
+        {"relative_path": "src/config.rs", "position_encoding": 1, "symbols": [_sym(limit, 8, "LIMIT")],
+         "occurrences": [_occ([0, 0, 0], config, 1), _occ([0, 10, 15], limit, 1, [0, 0, 0, 25])]},
+        {"relative_path": "src/user.rs", "position_encoding": 1, "occurrences": occs},
+    ]))
+    refs = read_scip(scip, tmp_path, RustLanguage()).references
+    assert [(r.line, r.target) for r in refs if r.path == "src/user.rs"] == [
+        (1, limit), (2, "src/config.rs"), (3, "src/config.rs"), (3, limit), (4, "src/config.rs"),
+    ]
+
+
+def test_files_and_imports_compiled_only_for_tests(tmp_path: Path) -> None:
+    files = {
+        "src/lib.rs": "#[cfg(test)]\nmod checks;\n#[cfg(test)]\nuse a::b;\nmod shared;\n",
+        "src/checks/mod.rs": "mod deep;\n", "src/checks/deep.rs": "fn d() {}\n", "src/shared.rs": "fn s() {}\n",
+    }
+    write_tree(tmp_path, files)
+    pkg = "rust-analyzer cargo demo 0.1.0 lib/"
+    mods = {"src/lib.rs": "", "src/checks/mod.rs": "checks/", "src/checks/deep.rs": "checks/deep/", "src/shared.rs": "shared/"}
+    uses = {"src/lib.rs": [_occ([1, 4, 10], f"{pkg}checks/"), _occ([4, 4, 10], f"{pkg}shared/")],
+            "src/checks/mod.rs": [_occ([0, 4, 8], f"{pkg}checks/deep/")]}
+    (scip := tmp_path / "i.scip").write_bytes(_encode_scip(documents=[
+        {"relative_path": rel, "position_encoding": 1, "occurrences": [_occ([0, 0, 0], pkg + mod, 1), *uses.get(rel, ())]}
+        for rel, mod in mods.items()
+    ]))
+    assert read_scip(scip, tmp_path, RustLanguage()).test_regions == {
+        "src/lib.rs": [(1, 2), (3, 4)], "src/checks/mod.rs": [(1, 1)], "src/checks/deep.rs": [(1, 1)],
+    }
+
+
+@pytest.mark.parametrize(("item", "last"), [
+    ("use a::{b,\n c};\nfn x() {}", 3), ("impl<T, U> X<T, U> {\n fn f() { \"}\"; }\n}\nfn x() {}", 4),
+    ("{\n a();\n}\nb();", 4), ("let x = f(1,\n 2);\nb();", 3), ("thread_local! { static A: u8 = 1; }\nb();", 2),
+    ("pub envs: Vec<u8>,\nb: u8,", 2), ("#[path = \"t.rs\"]\nmod t;\nmod u;", 3), ("fn t<A, B>(a: [u8; 2]) {\n}\nb();", 3),
+])
+def test_everything_under_cfg_test_is_test_code(item: str, last: int) -> None:
+    for attr, end in (("#[cfg(test)]", last), ("#[cfg(all(unix, test))]", last), ("#[cfg(any(test, unix))]", 0)):
+        got = (rust := RustLanguage()).test_statements(rust.scan_file(f"{attr}\n{item}\n".encode().split(b"\n")))
+        assert got == ([(1, end)] if end else []), attr
+
+
+def test_reexported_library_name_is_kept_as_written(tmp_path: Path) -> None:
+    """Arc 定义在 alloc，代码里写的是 `std::sync::Arc`：两个名字都要有，按哪个写禁用规则都能生效。"""
+    write_tree(tmp_path, {"src/lib.rs": (text := "use std::{sync::{Arc, Weak}, fs::File};\n")})
+    std, alloc = "rust-analyzer cargo std 1.0 lib/", "rust-analyzer cargo alloc 1.0 lib/sync/"
+    symbols = {"std": std, "sync": f"{std}sync/", "Arc": f"{alloc}Arc#", "Weak": f"{alloc}Weak#",
+               "fs": f"{std}fs/", "File": f"{std}fs/File#"}
+    (scip := tmp_path / "i.scip").write_bytes(_encode_scip(documents=[{
+        "relative_path": "src/lib.rs", "position_encoding": 1,
+        "occurrences": [_occ([0, m.start(), m.end()], symbols[m[0]]) for m in re.finditer(r"\w+", text) if m[0] in symbols],
+    }]))
+    assert [r.external for r in read_scip(scip, tmp_path, RustLanguage()).references] == [
+        "std", "std::sync", "alloc::sync::Arc", "std::sync::Arc", "alloc::sync::Weak", "std::sync::Weak",
+        "std::fs", "std::fs::File",
+    ]

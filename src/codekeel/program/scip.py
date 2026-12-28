@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -20,6 +21,8 @@ _KIND_MAP = {
     69: "method", 70: "method", 80: "method", 82: "const",
 }
 _MOD_KINDS = frozenset({16, 29, 30, 35})
+_PATH_TOK_RE = re.compile(rb"//[^\n]*|r#\w+|#[^\n]*|[^\W\d]\w*|[*{}(),\n]")
+_WORD_RE = re.compile(rb"\w+")
 _POS_ENC, _EMPTY = {1: "utf-8", 2: "utf-16"}, si.ScipSymbolInfo()
 
 
@@ -46,8 +49,38 @@ def range_to_span(rng: tuple[int, ...], lines: list[bytes], enc: str) -> Span:
     return (l0 + 1, c0, l1 + 1, c1)
 
 
-def _package(sym: str) -> str:
+def package_of(sym: str) -> str:
     return " ".join(sym.split(" ", 4)[:4])
+
+
+def _names_after(lines: list[bytes], line: int, col: int, sep: re.Pattern[bytes]) -> list[tuple[int, int]]:
+    """`line` 行 `col` 列的模块名后面紧跟的名字的位置；`{a, b}` 逐项给出。没有名字，或带 `*` 时为空。"""
+    if not (m := sep.match(b"\n".join(lines[line - 1 : line + 2]), col)):
+        return []
+    group = m.string[m.end() : m.end() + 1] in (b"{", b"(")
+    text, out, depth, fresh = b"\n".join(lines[line - 1 : line + 400]) if group else m.string, [], 0, True
+    for t in _PATH_TOK_RE.finditer(text, m.end() + group):
+        tok = t.group()
+        if tok in b"{(":
+            depth += 1
+        elif tok in b"})":
+            if (depth := depth - 1) < 0:
+                break
+        elif depth or tok[:1] in b"/#":
+            continue
+        elif tok == b"\n":
+            if not group and out:
+                break
+        elif tok == b",":
+            fresh = True
+        elif fresh:
+            if tok == b"*":
+                return []
+            before, fresh = text[: t.start()], False
+            out.append((line + before.count(b"\n"), t.start() - before.rfind(b"\n") - 1))
+            if not group and m.lastgroup != "list":
+                break
+    return out
 
 
 def _header_lines(lines: list[bytes], l0: int, nl0: int) -> list[str]:
@@ -94,8 +127,12 @@ def read_scip(index_path: Path, repo_root: Path, chosen: Language, *, files: Ite
     for rel, doc in docs.items():
         lines = fp.read_bytes().split(b"\n") if (fp := repo_root / rel).is_file() else []
         enc = _POS_ENC.get(doc.position_encoding, chosen.default_col_encoding)
-        fctx = fctx_map[rel] = FileContext(rel, lines, enc, chosen.scan_file(lines))
-        root_mod, test_mods, item_occs = "", [], []
+        fctx_map[rel] = FileContext(rel, lines, enc, chosen.scan_file(lines))
+    test_files = chosen.find_test_files(docs, fctx_map)
+    for rel, doc in docs.items():
+        fctx = fctx_map[rel]
+        lines, enc = fctx.lines, fctx.encoding
+        root_mod, test_mods, item_occs = "", chosen.test_statements(fctx.scan), []
         for o in doc.occurrences:
             if not (o.roles & si.ROLE_DEFINITION) or si.is_non_def_symbol(o.symbol):
                 continue
@@ -110,11 +147,11 @@ def read_scip(index_path: Path, repo_root: Path, chosen: Language, *, files: Ite
                     test_mods.append((s[0], max(s[0], s[2] - (s[3] == 0 and s[2] > s[0]))))
             else:
                 item_occs.append(o)
-        if file_is_test := chosen.is_test(rel, scan=fctx.scan):
+        if file_is_test := rel in test_files or chosen.is_test(rel, scan=fctx.scan):
             if n_lines := len(lines) - (lines[-1:] == [b""]):
                 test_regions[rel] = [(1, n_lines)]
         elif test_mods:
-            test_regions[rel] = sorted(test_mods)
+            test_regions[rel] = sorted(set(test_mods))
         start = len(raw_defs)
         for occ in item_occs:
             info = index.symbols.get(occ.symbol, _EMPTY)
@@ -143,7 +180,7 @@ def read_scip(index_path: Path, repo_root: Path, chosen: Language, *, files: Ite
     by_file, parent = _enrich_nested(defs)
     by_key = {d.key: d for d in defs}
     sym_to_keys = {sym: [defs[i].key for i in idxs] for sym, idxs in sym_to_idxs.items()}
-    repo_pkgs = {_package(s) for s in (*sym_to_keys, *modules)} if chosen.missing_is_blind else set()
+    repo_pkgs = {package_of(s) for s in (*sym_to_keys, *modules)}
     refs, blinds, seen_rel, seen_blind = [], [], set(), set()
 
     def add_blind(path: str, line: int, name: str, reason: str) -> None:
@@ -170,9 +207,16 @@ def read_scip(index_path: Path, repo_root: Path, chosen: Language, *, files: Ite
             keys = sym_to_keys.get(al[0])
         return disamb(keys, path, line1, col) if keys else None
 
+    def is_found(sym: str, path: str) -> bool:
+        return (sym in sym_to_keys or sym in modules or package_of(sym) not in repo_pkgs
+                or chosen.resolve_alias(sym, path, sym_to_keys, modules) is not None)
+
     for rel, doc in docs.items():
         fctx, resolved = fctx_map[rel], set()
         chosen.prepare_file(doc, fctx, resolve_sym)
+        found = {range_to_span(o.range, fctx.lines, fctx.encoding)[:2]
+                 for o in doc.occurrences if si.is_non_def_symbol(o.symbol) or is_found(o.symbol, rel)}
+        written: dict[tuple[int, int], str] = {}
         for occ in doc.occurrences:
             if (occ.roles & si.ROLE_DEFINITION) or si.is_non_def_symbol(occ.symbol):
                 continue
@@ -196,6 +240,18 @@ def read_scip(index_path: Path, repo_root: Path, chosen: Language, *, files: Ite
             else:
                 external = chosen.format_external(sym)
             tkind = by_key[keys[0]].kind if keys else ("module" if target else "")
+            # `crate::config::LIMIT` 用到的是 LIMIT；`crate`、`config` 只是路过，不算依赖那两个文件。
+            # 后面有名字查不到时仍保留它前面的模块，免得漏掉依赖。
+            is_ext_module = bool(external) and sym.endswith(chosen.module_suffixes)
+            names = []
+            if tkind == "module" or is_ext_module:
+                names = _names_after(fctx.lines, line1, c1, chosen.path_sep)
+            if tkind == "module" and names and found.issuperset(names):
+                continue
+            # `std::sync::Arc` 其实定义在 alloc；按代码里的写法也记一份，禁用 `std::sync::Arc` 才能生效。
+            for ln, col in names if is_ext_module else ():
+                name = _WORD_RE.match(fctx.lines[ln - 1], col).group().decode()
+                written[ln, col] = f"{written.get((line1, c0), external)}{chosen.joiner}{name}"
             if (classified := chosen.classify_role(fctx, occ, c0, c1, tkind)) is None:
                 continue
             role, src = classified if isinstance(classified, tuple) else (classified, "")
@@ -204,11 +260,13 @@ def read_scip(index_path: Path, repo_root: Path, chosen: Language, *, files: Ite
             if keys is not None and not (target := disamb(keys, rel, line1, c0) or ""):
                 add_blind(rel, line1, by_key[keys[0]].name, "同名符号无法唯一定位")
                 continue
-            if external and _package(sym) in repo_pkgs:
+            if external and chosen.missing_is_blind and package_of(sym) in repo_pkgs:
                 name = chosen.split_owner_name(sym, index.symbols.get(sym, _EMPTY).display_name, "")[1]
                 add_blind(rel, line1, name or external, "索引缺少仓内定义（宏展开或派生生成）")
                 continue
             refs.append(Reference(rel, line1, c0, role, target=target, external=external, source=src))
+            if external and written.get((line1, c0), external) != external:
+                refs.append(Reference(rel, line1, c0, role, external=written[line1, c0], source=src))
             if role in ("inherit", "implement"):
                 seen_rel.add((rel, line1, target or external))
         blinds.extend(chosen.collect_file_blind(fctx, doc, resolved))
