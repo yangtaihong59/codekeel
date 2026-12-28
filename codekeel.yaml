@@ -36,6 +36,13 @@ subsystems:
     paths: [src/codekeel/config.py]
     claim: 读取架构意图，发现源码文件；没有配置时按目录划分，不编造层号与角色。
     home: [架构意图, 子系统划分]
+  base.lessons:
+    layer: 0
+    role: 适配
+    paths: [src/codekeel/lessons.py]
+    claim: 读取并校验模块化踩坑教训库（lessons.yaml，codekeel.lessons.v1），按受影响模块精准筛选并提示超限收敛。
+    home: [模块教训库, lessons校验]
+    may_use: [base.config]
   base.output:
     layer: 0
     role: 领域
@@ -186,3 +193,10 @@ flows:
       - src/codekeel/service.py::CodeKeelQueryService.advise
       - src/codekeel/check/advice.py::run_advice
       - src/codekeel/check/git_log.py::read_change_history
+
+accepted_advice:
+  - rule: A3
+    about:
+      - entry.cli
+      - query.service
+    why: entry.cli（第 4 层薄命令行参数解析）与 query.service（第 3 层多入口共享查询门面）随新增子命令成对演进，刻意保持分层隔离以供 entry.mcp、entry.web 与 entry.marglot 复用。

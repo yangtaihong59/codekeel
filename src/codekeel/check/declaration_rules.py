@@ -9,6 +9,7 @@ import yaml
 
 from codekeel.check.model import DEPENDENCY_KINDS, CheckIssue, RuleContext
 from codekeel.config import SCHEMA_V2, VALID_ROLES, normalize_rel_path
+from codekeel.lessons import load_and_validate_lessons
 
 
 def validate_yaml_k1(yaml_path: Path) -> list[CheckIssue]:
@@ -332,3 +333,22 @@ def check_note_refs(ctx: RuleContext) -> Iterator[CheckIssue]:
                     path=n_path,
                     line=ln,
                 )
+
+
+def check_lessons_registry(ctx: RuleContext) -> Iterator[CheckIssue]:
+    """K4：若仓库存在 lessons.yaml，校验字段完整性、唯一 ID 与所绑 modules 是否在 codekeel.yaml 存在。"""
+    loaded = load_and_validate_lessons(ctx.repo_root, ctx.config)
+    if not loaded.exists:
+        return
+    for iss in loaded.issues:
+        yield CheckIssue(
+            rule="K4",
+            code=iss.code,
+            severity=iss.severity,
+            src=iss.lesson_id or iss.path,
+            dst=iss.target,
+            message=iss.message,
+            path=iss.path,
+            line=0,
+            confidence="确定",
+        )

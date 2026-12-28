@@ -337,6 +337,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="缓存操作：status/stats 查看状态与统计，clean 清理共享缓存",
     )
 
+    # lessons
+    p_lessons = subparsers.add_parser("lessons", help="校验或按模块查看 lessons.yaml 模块化踩坑教训库")
+    _add_common_options(p_lessons, is_subparser=True)
+    p_lessons.add_argument(
+        "lessons_action",
+        choices=["check", "list"],
+        nargs="?",
+        default="check",
+        help="操作：check 校验字段与模块绑定（默认），list 列出教训",
+    )
+    p_lessons.add_argument("--module", default=None, help="与 list 配合按模块 ID（含前缀）筛选教训")
+
     # init
     p_init = subparsers.add_parser("init", help="根据目录结构生成待人工审定的 codekeel.yaml")
     _add_common_options(p_init, is_subparser=True)
@@ -535,6 +547,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result = service.cache_clean()
             else:
                 result = service.cache_status()
+        elif args.command == "lessons":
+            result, exit_code = service.lessons(action=args.lessons_action, module=args.module)
+            if args.json:
+                emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+            else:
+                emit_output(result.text)
+            return exit_code
         elif args.command == "notes":
             if not args.todo:
                 raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")

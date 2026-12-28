@@ -23,6 +23,7 @@ from typing import Any
 from codekeel.config import IGNORED_DIRS, CodeKeelConfig, format_position, normalize_rel_path
 from codekeel.index.rollup import NodeLookup
 from codekeel.index.schema import NodeRecord
+from codekeel.lessons import select_lessons_for_impact
 from codekeel.output import (
     OUTPUT_LIMIT,
     SOURCE_DATA_NOTICE,
@@ -991,6 +992,12 @@ def impact_query(
         has_unindexed_assets=has_unindexed_assets,
         saw_vm_slicing_test=saw_vm_slicing_test,
     )
+    lessons_selection = select_lessons_for_impact(
+        ctx.repo_root,
+        ctx.config,
+        affected_subsystems=affected_subsystems,
+        target_files=target_files,
+    )
 
     # Severity assessment
     impacted_prod_files = len(up_direct) + len(up_transitive)
@@ -1022,6 +1029,7 @@ def impact_query(
                 f"上游调用方 直接 {len(up_direct)} / 传递 {len(up_transitive)} | "
                 f"下游依赖 直接 {len(down_direct)} / 传递 {len(down_transitive)} | "
                 f"跨语言桥接 {len(bridges_out)} | 必跑测试 {len(regression_tests)}"
+                + (f" | 命中教训 {len(lessons_selection.items)}" if lessons_selection.exists else "")
             ),
             f"建议  {advice}",
         ]
@@ -1058,6 +1066,17 @@ def impact_query(
         + "\n".join(f"      - {chk}" for chk in h["checks"])
         for h in verification_hints
     ]
+    lesson_lines = [
+        (
+            f"  [{item['id']}] 命中模块：{', '.join(item.get('matched_modules') or item['modules'])}\n"
+            f"      现象：{item['symptom']}\n"
+            f"      禁令：{item['rule']}\n"
+            f"      验证：{item['verify']}"
+        )
+        for item in lessons_selection.items
+    ]
+    for alert in lessons_selection.over_limit_modules:
+        lesson_lines.append(f"  [收敛提醒] {alert['recommendation']}")
     blind_lines = [
         *(f"  解析失败：{pe['path']} ({pe['error']})" for pe in parse_errors),
         *(f"  {format_unresolved_site(u)}  ({u['reason']})" for u in unresolved_calls[:8]),
@@ -1113,6 +1132,17 @@ def impact_query(
                 follow_up="codekeel impact --json",
                 priority=6,
                 item_unit="条提示",
+            )
+        )
+    if lesson_lines:
+        sections.append(
+            TruncatableSection(
+                key="lessons",
+                header=f"关联模块踩坑教训 ({lessons_selection.source_path}) {len(lessons_selection.items)}",
+                items=lesson_lines,
+                follow_up="codekeel impact --json",
+                priority=7,
+                item_unit="条教训",
             )
         )
     if bridge_lines:
@@ -1193,6 +1223,7 @@ def impact_query(
             "commands": test_commands,
         },
         "verification_hints": verification_hints,
+        "lessons": lessons_selection.to_dict(),
         "blind_spots": {
             "unresolved_count": len(unresolved_calls),
             "unresolved": unresolved_calls[:50],

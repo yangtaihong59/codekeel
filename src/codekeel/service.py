@@ -8,8 +8,10 @@ from pathlib import Path
 from codekeel.check.advice import compute_split_suggestion, run_advice
 from codekeel.check.diff import run_baseline_diff
 from codekeel.check.runner import run_check
+from codekeel.config import load_config
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.index.shared_cache import SharedFactCache
+from codekeel.lessons import load_and_validate_lessons, select_lessons_for_impact
 from codekeel.view.cards import (
     IndexContext,
     QueryError,
@@ -358,3 +360,85 @@ class CodeKeelQueryService:
             f"释放 {data['freed_bytes']} 字节。"
         )
         return QueryResult(status="ok", level="cache", text=text, data=data)
+
+    def lessons(
+        self,
+        *,
+        action: str = "check",
+        module: str | None = None,
+    ) -> tuple[QueryResult, int]:
+        """Validate or list modular `lessons.yaml` entries bound to `codekeel.yaml` subsystems."""
+        cfg = load_config(self.repo_root, self.config_path)
+        loaded = load_and_validate_lessons(self.repo_root, cfg)
+
+        if action == "list":
+            if module:
+                sel = select_lessons_for_impact(
+                    self.repo_root,
+                    cfg,
+                    affected_subsystems=[module],
+                )
+                items = list(sel.items)
+                over_limit = list(sel.over_limit_modules)
+            else:
+                items = [e.to_dict() for e in loaded.lessons]
+                over_limit = [
+                    {
+                        "module": mod,
+                        "active_count": cnt,
+                        "limit": 5,
+                        "recommendation": f"模块 {mod} 活跃教训共 {cnt} 条（> 5 条），建议精简或转自动化门禁",
+                    }
+                    for mod, cnt in sorted(loaded.over_limit_modules.items())
+                ]
+            lines = [
+                f"模块教训库  {loaded.source_path or 'lessons.yaml'}  "
+                + ("（文件不存在，静默跳过）" if not loaded.exists else f"共 {len(items)} 条")
+            ]
+            for it in items:
+                lines.append(
+                    f"  [{it['id']}] modules={', '.join(it['modules'])}\n"
+                    f"      现象：{it['symptom']}\n"
+                    f"      禁令：{it['rule']}\n"
+                    f"      验证：{it['verify']}"
+                )
+            for al in over_limit:
+                lines.append(f"  [收敛提醒] {al['recommendation']}")
+            data = {
+                "status": "ok",
+                "source_path": loaded.source_path,
+                "exists": loaded.exists,
+                "module_filter": module,
+                "count": len(items),
+                "lessons": items,
+                "over_limit_modules": over_limit,
+                "issues": [i.to_dict() for i in loaded.issues],
+            }
+            return QueryResult(status="ok", level="lessons", text="\n".join(lines), data=data), 0
+
+        # action == "check"
+        exit_code = 1 if loaded.has_errors else 0
+        status = "fail" if exit_code else "ok"
+        if not loaded.exists:
+            text = f"lessons 校验通过：未发现 {loaded.source_path}（静默零报错）"
+        else:
+            err_cnt = sum(1 for i in loaded.issues if i.severity == "error")
+            warn_cnt = sum(1 for i in loaded.issues if i.severity == "warning")
+            lines = [
+                f"lessons 校验{'失败' if exit_code else '通过'}  {loaded.source_path}："
+                f"有效条目 {len(loaded.lessons)} | 错误 {err_cnt} | 警告 {warn_cnt}"
+            ]
+            for iss in loaded.issues:
+                lines.append(f"  [{iss.severity} {iss.code}] {iss.lesson_id or iss.path} -> {iss.target}  {iss.message}")
+            text = "\n".join(lines)
+        data = {
+            "status": status,
+            "exit_code": exit_code,
+            "source_path": loaded.source_path,
+            "exists": loaded.exists,
+            "valid_lessons_count": len(loaded.lessons),
+            "counts_by_module": dict(loaded.counts_by_module),
+            "over_limit_modules": dict(loaded.over_limit_modules),
+            "issues": [i.to_dict() for i in loaded.issues],
+        }
+        return QueryResult(status=status, level="lessons", text=text, data=data), exit_code
