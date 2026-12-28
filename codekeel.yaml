@@ -150,7 +150,7 @@ subsystems:
       - src/codekeel/program/registry.py
     claim: 启动外部工具进程、按输入哈希缓存 Program、按名称延迟加载自带与第三方适配器。
     home: [工具运行器, 适配器注册]
-    may_use: [base.config, program.contract]
+    may_use: [base.config, base.cache, program.contract]
   program.adapters:
     layer: 3
     role: 适配

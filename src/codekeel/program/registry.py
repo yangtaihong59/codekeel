@@ -112,7 +112,7 @@ def external_extensions(config: cfg_mod.CodeKeelConfig) -> tuple[str, ...]:
     )
 
 
-def prepare_tools(repo_root: Path, config: cfg_mod.CodeKeelConfig, cache_dir: Path) -> list[ToolRun]:
+def prepare_tools(repo_root: Path, config: cfg_mod.CodeKeelConfig, cache_dir: Path | None) -> list[ToolRun]:
     """校验配置的工具名，并为非 `builtin` 且仓内有源文件的语言准备 `ToolRun`。"""
     known = set(available_tool_names())
     for lang, choice in sorted(config.tools.items()):

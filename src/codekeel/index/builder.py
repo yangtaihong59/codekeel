@@ -61,6 +61,7 @@ from codekeel.index.shared_cache import (
     SharedFactCache,
     make_fact_cache_key,
     make_snapshot_cache_key,
+    resolve_tool_cache_dir,
     resolve_worktree_index_db_path,
 )
 from codekeel.program.graph import program_to_graph
@@ -241,9 +242,16 @@ class IndexBuilder:
         self._no_cache = bool(no_cache)
         self._shared_cache = shared_cache
 
-    def _scan_files(self) -> dict[str, str]:
+    def _scan_files(self, cache: SharedFactCache | None = None) -> dict[str, str]:
         cfg = load_config(self.repo_root, self.config_path, discovered_files=[])
-        self._tool_runs = prepare_tools(self.repo_root, cfg, self.db_path.parent)
+        tool_cache_dir = resolve_tool_cache_dir(
+            self.repo_root,
+            no_cache=self._no_cache,
+            explicit_db_path=self._explicit_db_path,
+            shared_cache=cache if cache is not None else self._shared_cache,
+            fallback_dir=self.db_path.parent,
+        )
+        self._tool_runs = prepare_tools(self.repo_root, cfg, tool_cache_dir)
         by_tool = {lg for lg, ch in cfg.tools.items() if ch.use != BUILTIN}
         raw = discover_source_files(
             self.repo_root, include_typescript="typescript" not in by_tool, include_cpp="cpp" not in by_tool
@@ -333,7 +341,7 @@ class IndexBuilder:
             version_before = conn.execute("PRAGMA data_version").fetchone()[0]
             conn.execute("BEGIN IMMEDIATE")
             rebuilt_meanwhile = conn.execute("PRAGMA data_version").fetchone()[0] != version_before
-            current_hashes = self._scan_files()
+            current_hashes = self._scan_files(cache)
             cfg = self._load_config(list(current_hashes))
             if (
                 rebuilt_meanwhile
@@ -392,7 +400,7 @@ class IndexBuilder:
         )
         conn = open_index_db(":memory:", create=True)
         try:
-            current_hashes = self._scan_files()
+            current_hashes = self._scan_files(cache)
             cfg = self._load_config(list(current_hashes))
             result, _ = self._rebuild_with_cache(
                 conn, current_hashes, cfg, force=effective_force, cache=cache

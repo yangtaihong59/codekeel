@@ -14,15 +14,27 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
+from codekeel.index.shared_cache import MAX_TOOL_CACHE_ENTRIES_PER_LANG, TOOLS_DIRNAME
 from codekeel.program.adapter import Adapter, Request, ToolError
 from codekeel.program.process import find_tool
 from codekeel.program.program import Blind, Definition, Program, Reference
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
 
 CACHE_FORMAT_VERSION = 3
 _BIN_NAMES = {"pyright": "scip-python"}
 _DEF_ROW = operator.attrgetter(*(f.name for f in fields(Definition)))
 _REF_ROW = operator.attrgetter(*(f.name for f in fields(Reference)))
 _BLIND_ROW = operator.attrgetter(*(f.name for f in fields(Blind)))
+_VERSION_LOCK = threading.Lock()
+
+
+def program_cache_file(cache_dir: Path, lang: str, key: str) -> Path:
+    """Return the content-addressed cache file path for `(lang, key)` under shared cache."""
+    return cache_dir / TOOLS_DIRNAME / lang / f"{key[:24]}.json"
 
 
 def _sha256_path(path: Path) -> str:
@@ -46,10 +58,40 @@ def _write_json(target: Path, payload: Any) -> None:
         raise
 
 
+@contextlib.contextmanager
+def _versions_file_lock(tools_dir: Path) -> Iterator[None]:
+    """Serialize read-modify-write updates to `versions.json` across threads and processes."""
+    with _VERSION_LOCK:
+        if _fcntl is None:
+            yield
+            return
+        lock_path = tools_dir / ".versions.lock"
+        fh = None
+        try:
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            fh = lock_path.open("a+b")
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        except OSError:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    fh.close()
+                fh = None
+        try:
+            yield
+        finally:
+            if fh is not None:
+                with contextlib.suppress(OSError):
+                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    fh.close()
+
+
 def _cached_version(
-    cache_dir: Path, adapter: Adapter, root: Path, opts: Mapping[str, Any], value: str = ""
+    cache_dir: Path | None, adapter: Adapter, root: Path, opts: Mapping[str, Any], value: str = ""
 ) -> str | None:
     # 以二进制路径、大小、mtime 缓存版本号，避免每次只读查询都拉起外部进程查 --version。
+    if cache_dir is None:
+        return None
     raw = opts.get("command")
     if isinstance(raw, (list, tuple)):
         return None  # 命令带参数（如 `node cli.js`）时，单看第一个词判断不出版本变没变
@@ -57,17 +99,23 @@ def _cached_version(
         p = find_tool(_BIN_NAMES.get(adapter.name, adapter.name), raw, repo_root=root).resolve()
         st = p.stat()
         sig, key = [str(p), st.st_size, st.st_mtime_ns], f"{adapter.lang}:{adapter.name}"
-        vf = cache_dir / "tools" / "versions.json"
-        try:
-            data = json.loads(vf.read_text("utf-8")) if vf.is_file() else {}
-        except (OSError, ValueError):
-            data = {}
+        tools_dir = cache_dir / TOOLS_DIRNAME
+        vf = tools_dir / "versions.json"
         if not value:
+            try:
+                data = json.loads(vf.read_text("utf-8")) if vf.is_file() else {}
+            except (OSError, ValueError):
+                data = {}
             ent = data.get(key) if isinstance(data, dict) else None
             return ent[1] if isinstance(ent, list) and len(ent) == 2 and ent[0] == sig else None
-        data = data if isinstance(data, dict) else {}
-        data[key] = [sig, value]
-        _write_json(vf, data)
+        with _versions_file_lock(tools_dir):
+            try:
+                data = json.loads(vf.read_text("utf-8")) if vf.is_file() else {}
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            data[key] = [sig, value]
+            _write_json(vf, data)
     return None
 
 
@@ -86,6 +134,25 @@ def _cache_key(
     return h.hexdigest()
 
 
+def _prune_lang_cache(lang_dir: Path, keep: Path, max_entries: int = MAX_TOOL_CACHE_ENTRIES_PER_LANG) -> None:
+    """Keep at most `max_entries` newest content-addressed `Program` caches per language (LRU)."""
+    if max_entries <= 0 or not lang_dir.is_dir():
+        return
+    entries: list[tuple[int, Path]] = []
+    for item in lang_dir.iterdir():
+        if item.suffix != ".json" or not item.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            entries.append((item.stat().st_mtime_ns, item))
+    if len(entries) <= max_entries:
+        return
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    for _, victim in entries[max_entries:]:
+        if victim != keep:
+            with contextlib.suppress(OSError):
+                victim.unlink()
+
+
 def _save_program(cache_file: Path, key: str, prog: Program) -> None:
     # 缓存目录在共享仓库下可能被他人写入，只用 JSON 按字段顺序存行数组，不用可执行代码的 pickle。
     _write_json(cache_file, {
@@ -95,6 +162,7 @@ def _save_program(cache_file: Path, key: str, prog: Program) -> None:
         "blind": [_BLIND_ROW(b) for b in prog.blind],
         "uncovered": prog.uncovered, "test_regions": prog.test_regions, "warnings": prog.warnings,
     })
+    _prune_lang_cache(cache_file.parent, cache_file)
 
 
 def _load_program(cache_file: Path, key: str) -> Program | None:
@@ -104,7 +172,7 @@ def _load_program(cache_file: Path, key: str) -> Program | None:
         d = json.loads(cache_file.read_text(encoding="utf-8"))
         if not isinstance(d, dict) or d.get("v") != CACHE_FORMAT_VERSION or d.get("key") != key:
             return None
-        return Program(
+        prog = Program(
             files=d["files"],
             definitions=[Definition(*r[:4], tuple(r[4]), *r[5:]) for r in d["definitions"]],
             references=[Reference(*r) for r in d["references"]],
@@ -115,6 +183,9 @@ def _load_program(cache_file: Path, key: str) -> Program | None:
         )
     except Exception:  # noqa: BLE001 -- 缓存坏了就当没有，重新分析
         return None
+    with contextlib.suppress(OSError):
+        os.utime(cache_file, None)
+    return prog
 
 
 def _err_text(tool: str, exc: BaseException) -> str:
@@ -127,7 +198,7 @@ class ToolRun:
 
     def __init__(
         self, adapter: Adapter, repo_root: Path, files: Sequence[str],
-        options: Mapping[str, Any], cache_dir: Path,
+        options: Mapping[str, Any], cache_dir: Path | None,
     ) -> None:
         self.lang, self.tool, self.files = adapter.lang, adapter.name, tuple(files)
         self._adapter, self._root, self._options, self._cache = adapter, repo_root, options, cache_dir
@@ -159,15 +230,18 @@ class ToolRun:
     def program(self) -> Program:
         if self.error:
             return self._failed(self.error)
-        cache_file = self._cache / "tools" / f"{self.lang}.json"
-        if (prog := _load_program(cache_file, self.key)) is None:
+        cache_file = program_cache_file(self._cache, self.lang, self.key) if self._cache is not None else None
+        prog = _load_program(cache_file, self.key) if cache_file is not None else None
+        if prog is None:
             with self._request() as req:
                 try:
                     prog = self._adapter.analyze(req)
                 except Exception as exc:  # noqa: BLE001
                     self.key = f"failed:{self.key}"
                     return self._failed(_err_text(self.tool, exc))
-            _save_program(cache_file, self.key, prog)
+            if cache_file is not None:
+                with contextlib.suppress(OSError):
+                    _save_program(cache_file, self.key, prog)
         prog.tool = self.tool
         return prog
 
@@ -178,11 +252,14 @@ class ToolRun:
     @contextlib.contextmanager
     def _request(self) -> Iterator[Request]:
         # 只读仓库下缓存目录不可写，退回系统临时目录以免只读查询误报过期。
-        work_root = self._cache / "tools"
-        try:
-            work_root.mkdir(parents=True, exist_ok=True)
-            td = tempfile.TemporaryDirectory(prefix=f"{self.lang}-", dir=work_root)
-        except OSError:
+        if self._cache is not None:
+            work_root = self._cache / TOOLS_DIRNAME
+            try:
+                work_root.mkdir(parents=True, exist_ok=True)
+                td = tempfile.TemporaryDirectory(prefix=f"{self.lang}-", dir=work_root)
+            except OSError:
+                td = tempfile.TemporaryDirectory(prefix=f"codekeel-{self.lang}-")
+        else:
             td = tempfile.TemporaryDirectory(prefix=f"codekeel-{self.lang}-")
         with td as work:
             yield Request(self._root, self.files, Path(work), self._options)

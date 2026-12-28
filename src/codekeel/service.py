@@ -337,7 +337,12 @@ class CodeKeelQueryService:
             f"共享缓存模式  {data['mode']}",
             f"缓存目录      {data['cache_dir'] or '无（内存或已禁用）'}",
             f"Git 公共目录  {data['git_common_dir'] or '非 Git 仓库'}",
-            f"缓存条目      单文件事实 {data['fact_entries']} 条 | 完整快照 {data['snapshot_entries']} 份 | 占用 {data['total_bytes']} 字节",
+            (
+                f"缓存条目      单文件事实 {data['fact_entries']} 条"
+                f" | 完整快照 {data['snapshot_entries']} 份"
+                f" | 程序缓存 {data.get('program_entries', 0)} 份"
+                f" | 占用 {data['total_bytes']} 字节"
+            ),
         ]
         last = data.get("last_run")
         if isinstance(last, dict):
@@ -357,6 +362,7 @@ class CodeKeelQueryService:
             f"移除单文件事实 {data['removed_fact_entries']} 条，"
             f"快照记录 {data['removed_snapshot_entries']} 条，"
             f"快照文件 {data['removed_snapshot_files']} 个，"
+            f"程序缓存文件 {data.get('removed_program_files', 0)} 个，"
             f"释放 {data['freed_bytes']} 字节。"
         )
         return QueryResult(status="ok", level="cache", text=text, data=data)
