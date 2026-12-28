@@ -822,8 +822,13 @@ def _limits(rules: RuleContext, history: ChangeHistory | None) -> list[str]:
     })
     if a1_skip:
         limits.append(f"A1、A6–A8 不检查 {'、'.join('C/C++' if lg == 'cpp' else lg for lg in a1_skip)} 文件")
-    if any(facts.get("from_program") for _, facts in rules.facts_by_path.values()):
-        limits.append("A6–A8 不检查由外部工具分析的文件")
+    non_py_program_langs = sorted({
+        lg
+        for lg, facts in rules.facts_by_path.values()
+        if facts.get("from_program") and lg != "python" and lg not in a1_skip
+    })
+    if non_py_program_langs:
+        limits.append(f"A6–A8 不检查由外部工具分析的 {'、'.join(non_py_program_langs)} 文件")
     return limits
 
 

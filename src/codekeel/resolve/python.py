@@ -1219,9 +1219,19 @@ class _PythonRepoResolver:
                 return True
         return False
 
-    def _build_local_scope(self, rel_path: str, facts: FileFacts, scope_qualname: str | None) -> _LocalScope:
+    def _build_local_scope(
+        self,
+        rel_path: str,
+        facts: FileFacts,
+        scope_qualname: str | None,
+        _cache: dict[str | None, _LocalScope] | None = None,
+    ) -> _LocalScope:
         """Local imports, inferred classes of locals, callable and known-external locals, enclosing class."""
+        if _cache is not None and scope_qualname in _cache:
+            return _cache[scope_qualname]
         scope = _LocalScope(rel_path, scope_qualname)
+        if _cache is not None:
+            _cache[scope_qualname] = scope
         sym = self.symbol_facts[rel_path].get(scope_qualname) if scope_qualname is not None else None
         if sym is None:
             return scope
@@ -1233,14 +1243,18 @@ class _PythonRepoResolver:
         enclosing_class_id: str | None = None
 
         # Walk up enclosing scopes to find enclosing class (covers methods and closures inside methods)
+        # and the nearest lexical enclosing function/method for closure variable inheritance.
         cur_sym: SymbolFact | None = sym
+        enclosing_fn_qual: str | None = None
         while cur_sym is not None and cur_sym.parent_qualname is not None:
             parent_sym = self.symbol_facts[rel_path].get(cur_sym.parent_qualname)
             if parent_sym is None:
                 break
             if parent_sym.kind == "class":
-                enclosing_class_id = f"{rel_path}::{parent_sym.qualname}"
-                break
+                if enclosing_class_id is None:
+                    enclosing_class_id = f"{rel_path}::{parent_sym.qualname}"
+            elif enclosing_fn_qual is None and parent_sym.kind in ("function", "method"):
+                enclosing_fn_qual = parent_sym.qualname
             cur_sym = parent_sym
         for name in ("self", "cls"):
             class_id = self._instance_class(rel_path, scope_qualname, name)
@@ -1248,13 +1262,15 @@ class _PythonRepoResolver:
                 scope.instance_class[name] = class_id
         self_class_id = scope.instance_class.get("self")
 
-        # Function-local imports
+        # Function-local imports (collected first so we know which names are shadowed locally)
+        own_local_imports: set[str] = set()
         for imp in facts.imports:
             if imp.scope_qualname != scope_qualname or imp.is_type_only:
                 continue
             binding, _, bound_name, extra = self._resolve_import_fact(rel_path, facts, imp)
             if binding is not None and bound_name is not None and bound_name != "*":
                 local_bindings[bound_name] = binding
+                own_local_imports.add(bound_name)
                 if extra is not None and extra != bound_name:
                     target_file = self._resolve_module_path(rel_path, extra, 0)
                     local_dotted[extra] = (
@@ -1262,6 +1278,31 @@ class _PythonRepoResolver:
                         if target_file is not None
                         else _Binding("external", extra, "", False)
                     )
+
+        # Lexical closure inheritance (outer-to-inner): inherit enclosing function/method bindings
+        # only when not shadowed by this scope's own parameters, assignments, or local imports.
+        local_names = {p.name for p in sym.params} | {vb.var_name for vb in sym.var_bindings}
+        shadowed_names = local_names | set(sym.local_names) | own_local_imports | set(scope.instance_class)
+        inherited_vars: set[str] = set()
+        if enclosing_fn_qual is not None and enclosing_fn_qual != scope_qualname:
+            outer_scope = self._build_local_scope(rel_path, facts, enclosing_fn_qual, _cache=_cache)
+            for k, b in outer_scope.local_bindings.items():
+                if k not in shadowed_names and k not in local_bindings:
+                    local_bindings[k] = b
+            for k, b in outer_scope.local_dotted.items():
+                if k.split(".", 1)[0] not in shadowed_names and k not in local_dotted:
+                    local_dotted[k] = b
+            for k, cid in outer_scope.var_class.items():
+                if k not in shadowed_names:
+                    var_class[k] = cid
+                    inherited_vars.add(k)
+            for k in outer_scope.callable_vars:
+                if k not in shadowed_names:
+                    callable_vars.add(k)
+                    inherited_vars.add(k)
+            for k in outer_scope.external_vars:
+                if k not in shadowed_names:
+                    external_vars.add(k)
 
         def _set_var_class(vname: str, cid: str | None) -> None:
             if cid is None:
@@ -1276,7 +1317,6 @@ class _PythonRepoResolver:
         # (unannotated param, loop target, uninferable call...) voids it.
         unknown: set[str] = set()
         declared: dict[str, set[str | None]] = {}
-        local_names = {p.name for p in sym.params} | {vb.var_name for vb in sym.var_bindings}
         deferred = []
 
         # Parameters
@@ -1309,9 +1349,10 @@ class _PythonRepoResolver:
                     external_vars.add(p.name)
 
         # Local variable bindings, phase 1: bindings that do not depend on another local's type
+        deferrable_heads = local_names | inherited_vars
         for vb in sym.var_bindings:
             head = vb.expr.split(".", 1)[0]
-            if vb.kind in ("call_result", "with_call", "alias") and head in local_names and head not in scope.instance_class:
+            if vb.kind in ("call_result", "with_call", "alias") and head in deferrable_heads and head not in scope.instance_class:
                 deferred.append(vb)
             elif vb.kind == "callable":
                 callable_vars.add(vb.var_name)
@@ -1460,13 +1501,13 @@ class _PythonRepoResolver:
             for call in facts.calls:
                 sq = call.scope_qualname
                 if sq not in scopes:
-                    scopes[sq] = self._build_local_scope(rel_path, facts, sq)
+                    scopes[sq] = self._build_local_scope(rel_path, facts, sq, _cache=scopes)
                 self._resolve_single_call(scopes[sq], call)
 
             for reg in facts.registrations:
                 sq = reg.scope_qualname
                 if sq not in scopes:
-                    scopes[sq] = self._build_local_scope(rel_path, facts, sq)
+                    scopes[sq] = self._build_local_scope(rel_path, facts, sq, _cache=scopes)
                 self._resolve_registration(scopes[sq], reg)
 
     def _resolve_registration(self, scope: _LocalScope, reg: RegistrationFact) -> None:

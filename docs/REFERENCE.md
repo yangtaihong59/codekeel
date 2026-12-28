@@ -165,7 +165,7 @@ tools:
 - **C/C++ 编译数据库**：默认在仓库根和 `build/` 下找 `compile_commands.json`，也可用 `tools.cpp.compile_commands` 指定。提示缺少内置头文件时，按提示安装，或设置 `tools.cpp.resource_dir`。
 - **从 `builtin` 换到 `clang`**：节点编号通常不变。例外是用宏写命名空间的项目（如 `fmt` 的 `FMT_BEGIN_NAMESPACE`）：`builtin` 看不到这层命名空间，换过去后编号会多出前缀，`codekeel.yaml` 里写到的名字要跟着改，`codekeel check` 会逐个指出。
 - **`diff --base`**：旧版本的 Rust 代码也要完整分析一遍，第一次会慢，之后用共享缓存。任何一侧没有分析成时直接报“无法对比”。`compile_commands.json` 没有提交进 Git 的 C/C++ 项目选用 `clang` 时不能对比。
-- **`advise` 与 `impact`**：`A6-A8` 不检查外部工具分析的文件；`impact` 不推荐 `cargo test` 命令，Rust 的单元测试写在源文件里，需要自己选。
+- **`advise` 与 `impact`**：`A6-A8` 仅覆盖 Python（含 `pyright` 外部工具模式，经磁盘 AST 补齐装饰器与抽象结构）与 `builtin` TypeScript，不检查 Rust、C/C++ 及其他非 Python 外部工具文件；`impact` 不推荐 `cargo test` 命令，Rust 的单元测试写在源文件里，需要自己选。
 - **平台**：以上工具只在 Linux 上实测过，macOS 和 Windows 尚未验证。
 
 ### 实测耗时与准确度
