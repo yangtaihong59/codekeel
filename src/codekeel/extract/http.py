@@ -314,6 +314,32 @@ def _extract_openapi_providers(
     return providers
 
 
+def extract_http_facts_from_file(abs_path: Path, http_clients: frozenset[str]) -> HttpFacts | None:
+    """Lightweight read-only AST extraction of Python HTTP routes/clients for external-tool files."""
+    if not abs_path.is_file():
+        return None
+    try:
+        raw = abs_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    # Fast pre-filter: skip files without route decorators, APIRouter, Starlette Route, or configured clients
+    client_leaves = {_leaf(c) for c in http_clients}
+    has_marker = (
+        "APIRouter" in raw
+        or "include_router" in raw
+        or "Route(" in raw
+        or "@" in raw
+        or any(leaf in raw for leaf in client_leaves)
+    )
+    if not has_marker:
+        return None
+    try:
+        tree = ast.parse(raw, filename=str(abs_path))
+    except SyntaxError:
+        return None
+    return extract_http_facts(tree, http_clients)
+
+
 def extract_http_facts(tree: ast.Module, http_clients: frozenset[str]) -> HttpFacts | None:
     """Collect one parsed file's HTTP routes, mounts and client calls; None when it has none."""
     routers: list[RouterFact] = []
