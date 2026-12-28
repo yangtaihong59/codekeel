@@ -11,7 +11,7 @@ from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 README_PATH = REPO_ROOT / "README.md"
-DOCS_TO_CHECK = [README_PATH, REPO_ROOT / "docs/REFERENCE.md"]
+DOCS_TO_CHECK = [README_PATH, REPO_ROOT / "docs/REFERENCE.md", REPO_ROOT / "docs/ADAPTERS.md"]
 
 MIN_README_LINES = 150
 MAX_README_LINES = 195

@@ -552,9 +552,11 @@ def find_single_impl_abstractions(
                 if is_test_file(cpath):
                     full_match = req_methods.issubset(cmethods)
                     is_named_double = bool(_TEST_DOUBLE_NAME_RE.search(cname))
-                    if full_match and (len(req_methods) >= 2 or cpath in mod_ref_files or is_named_double):
-                        test_impls.add(cid)
-                    elif is_named_double and len(req_methods) >= 3 and len(req_methods & cmethods) >= 2:
+                    if (
+                        full_match and (len(req_methods) >= 2 or cpath in mod_ref_files or is_named_double)
+                    ) or (
+                        is_named_double and len(req_methods) >= 3 and len(req_methods & cmethods) >= 2
+                    ):
                         test_impls.add(cid)
                 else:
                     if req_methods.issubset(cmethods) and (len(req_methods) >= 2 or cpath in sym_ref_files):
@@ -1087,8 +1089,10 @@ def find_single_use_fragments(
 
         sym_preview = "、".join(sorted(pub_syms)) if pub_syms else "无公开符号"
         facts = (
-            f"有效代码仅 {effective_loc} 行（总 {frag_loc} 行）、公开符号 {len(pub_syms)} 个（{sym_preview}），"
-            f"在全仓生产依赖图中仅被同子系统（{frag_sub}）唯一上游 {sole_caller}（{caller_loc} 行）依赖",
+            (
+                f"有效代码仅 {effective_loc} 行（总 {frag_loc} 行）、公开符号 {len(pub_syms)} 个（{sym_preview}），"
+                f"在全仓生产依赖图中仅被同子系统（{frag_sub}）唯一上游 {sole_caller}（{caller_loc} 行）依赖"
+            ),
             f"合并后预计 {combined_loc} 行 <= {hysteresis_max_loc} 行防震荡上限（低于 A5 拆分下界 {min_lcom4_loc} 行），可安全内联化简",
         )
         candidates.append(

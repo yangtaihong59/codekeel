@@ -6,11 +6,41 @@ import importlib
 from collections.abc import Mapping
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from codekeel import config as cfg_mod
 from codekeel.program.adapter import Adapter, ToolError
+from codekeel.program.program import Program
 from codekeel.program.runner import ToolRun
+
+__all__ = [
+    "BUILTIN",
+    "ENTRY_POINT_GROUP",
+    "OWN_ADAPTERS",
+    "PreparedTool",
+    "ToolRun",
+    "UnknownToolError",
+    "adapter_extensions",
+    "available_tool_names",
+    "external_extensions",
+    "list_adapters",
+    "load_adapter",
+    "prepare_tools",
+]
+
+
+class PreparedTool(Protocol):
+    """Public gateway handle exposed by `program.registry` for a prepared external tool run."""
+
+    lang: str
+    tool: str
+    key: str
+    files: tuple[str, ...]
+
+    @property
+    def failed(self) -> bool: ...
+
+    def program(self) -> Program: ...
 
 BUILTIN = "builtin"
 ENTRY_POINT_GROUP = "codekeel.adapters"

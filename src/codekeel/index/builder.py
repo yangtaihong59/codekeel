@@ -65,8 +65,7 @@ from codekeel.index.shared_cache import (
     resolve_worktree_index_db_path,
 )
 from codekeel.program.graph import program_to_graph
-from codekeel.program.registry import BUILTIN, prepare_tools
-from codekeel.program.runner import ToolRun
+from codekeel.program.registry import BUILTIN, PreparedTool, prepare_tools
 from codekeel.resolve.cpp import resolve_cpp_repo
 from codekeel.resolve.python import resolve_python_repo
 from codekeel.resolve.typescript import resolve_typescript_repo
@@ -78,7 +77,7 @@ def _facts_version(
     cfg: CodeKeelConfig,
     *,
     compiler_files: Sequence[tuple[str, Path]] = (),
-    tool_runs: Sequence[ToolRun] = (),
+    tool_runs: Sequence[PreparedTool] = (),
 ) -> str:
     # Configured HTTP clients and mounted compiler indexes affect the extracted/merged graph,
     # so changing either invalidates cached index state cleanly.
@@ -238,7 +237,7 @@ class IndexBuilder:
         self._scip_paths = tuple(scip_paths)
         self._clangd_paths = tuple(clangd_paths)
         self._compile_commands = compile_commands
-        self._tool_runs: list[ToolRun] = []
+        self._tool_runs: list[PreparedTool] = []
         self._no_cache = bool(no_cache)
         self._shared_cache = shared_cache
 

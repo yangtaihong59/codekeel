@@ -26,7 +26,7 @@ tools:
 如果目标语言已有 SCIP 索引器（如 `scip-go`、`scip-java`、`scip-ruby`），不需要写 Python 代码：
 
 1. 安装该语言的 SCIP 索引器并确保命令在 `PATH` 中可用。
-2. 在 `codekeel.yaml` 的 `tools:` 下写 4–5 行配置：
+2. 在 `codekeel.yaml` 的 `tools:` 下写 4-5 行配置：
    ```yaml
    tools:
      go:
@@ -124,4 +124,4 @@ class ToyAdapter:
    # 需要结构化结果时加 --json
    codekeel adapter-check toy --repo /path/to/repo --json
    ```
-   退出码：`0` 表示全部契约通过，`1` 表示发现契约问题（按类别附具体位置与示例），`2` 表示配置或工具运行错误（包括目标语言仍使用 `builtin`——`builtin` 不实现外部 `Adapter` 接口），`3` 表示输出超出 32 KiB 上限。
+   退出码：`0` 表示全部契约通过，`1` 表示发现契约问题（按类别附具体位置与示例），`2` 表示配置或工具运行错误（包括目标语言仍使用 `builtin`，因其不实现外部 `Adapter` 接口），`3` 表示输出超出 32 KiB 上限。
