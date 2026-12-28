@@ -135,6 +135,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "codekeel_impact",
+        "description": (
+            "Pre-edit impact briefing for files, modules, symbols, or --base <rev> changes: "
+            "owning module boundaries, direct & transitive upstream/downstream callers, "
+            "cross-language HTTP/WSF bridges, required regression tests/commands, and UI/3D verification hints."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of file paths, subsystem IDs, or symbol IDs/names.",
+                },
+                "base": {
+                    "type": "string",
+                    "description": "Optional git base revision to inspect changed files.",
+                },
+                "head": {
+                    "type": "string",
+                    "description": "Optional git head revision paired with base.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3,
+                    "default": 2,
+                },
+                "repo": {"type": "string"},
+                "db_path": {"type": "string"},
+                "readonly_index": {"type": "boolean"},
+            },
+        },
+    },
+    {
         "name": "codekeel_check",
         "description": (
             "Run CodeKeel deterministic architectural rules (K1-K8), planned:true pre-flight checks, "
@@ -268,6 +303,20 @@ class CodeKeelMCPServer:
                 if isinstance(limit_raw, bool) or not isinstance(limit_raw, int):
                     return self._error_response(req_id, -32602, "'limit' must be an integer")
                 result = service.notes_todo(subsystem=subsystem, limit=limit_raw)
+            elif name == "codekeel_impact":
+                raw_targets = arguments.get("targets") or []
+                if not isinstance(raw_targets, list) or not all(isinstance(t, str) for t in raw_targets):
+                    return self._error_response(req_id, -32602, "'targets' must be a list of strings")
+                base = arguments.get("base")
+                if base is not None and not isinstance(base, str):
+                    return self._error_response(req_id, -32602, "'base' must be a string")
+                head = arguments.get("head")
+                if head is not None and not isinstance(head, str):
+                    return self._error_response(req_id, -32602, "'head' must be a string")
+                depth_raw = arguments.get("depth", 2)
+                if isinstance(depth_raw, bool) or not isinstance(depth_raw, int):
+                    return self._error_response(req_id, -32602, "'depth' must be an integer 1..3")
+                result = service.impact(raw_targets, base=base, head=head, depth=depth_raw)
             elif name == "codekeel_check":
                 since = arguments.get("since")
                 if since is not None and not isinstance(since, str):

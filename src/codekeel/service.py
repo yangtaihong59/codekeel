@@ -22,6 +22,7 @@ from codekeel.view.cards import (
     render_l3,
     render_l4,
 )
+from codekeel.view.impact_cmd import impact_query
 from codekeel.view.notes_cmd import notes_todo_query
 from codekeel.view.orient import (
     orient_query,
@@ -170,6 +171,22 @@ class CodeKeelQueryService:
             raise QueryError("trace 需要指定目标节点")
         with self._open() as ctx:
             return trace_query(ctx, node, direction=direction, depth=depth)
+
+    def impact(
+        self,
+        targets: Sequence[str] = (),
+        *,
+        base: str | None = None,
+        head: str | None = None,
+        depth: int = 2,
+        include_cache_stats: bool = False,
+    ) -> QueryResult:
+        """Compute pre-edit impact scope, module boundaries, callers/callees, bridges, regression tests, and verification hints."""
+        with self._open() as ctx:
+            res = impact_query(ctx, targets=targets, base_rev=base, head_rev=head, depth=depth)
+            if include_cache_stats and ctx.cache_stats is not None:
+                res.data["cache_stats"] = ctx.cache_stats.to_dict()
+            return res
 
     def notes_todo(
         self,

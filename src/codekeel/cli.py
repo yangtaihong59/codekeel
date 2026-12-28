@@ -19,7 +19,13 @@ from codekeel.config import (
     parse_config_dict,
 )
 from codekeel.mcp_server import run_mcp_server
-from codekeel.output import OutputLimitExceededError, emit_output
+from codekeel.output import (
+    OUTPUT_LIMIT,
+    OutputLimitExceededError,
+    emit_output,
+    fit_json_to_budget,
+    is_regular_file_stream,
+)
 from codekeel.repos import RepoLookupError, RepoRegistry, RepoSecurityError
 from codekeel.serve import run_serve
 from codekeel.service import CodeKeelQueryService
@@ -205,6 +211,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--in", dest="trace_in", action="store_true", help="追踪调用方（入向）")
     p_trace.add_argument("--out", dest="trace_out", action="store_true", help="追踪被调方（出向）")
     p_trace.add_argument("--depth", type=int, default=2, help="追踪深度 1..3（默认 2）")
+
+    # impact
+    p_impact = subparsers.add_parser(
+        "impact",
+        help="修改前影响面查询：所属模块边界、直接与传递上下游调用方、跨语言桥接、必跑回归测试与专项核验提示",
+    )
+    _add_common_options(p_impact, is_subparser=True)
+    p_impact.add_argument(
+        "targets",
+        nargs="*",
+        help="一个或多个目标文件、子系统 ID、函数/类 ID 或名称（与 --base 可二选一或联用）",
+    )
+    p_impact.add_argument("--base", default=None, help="对比指定 Git 基线的全部变更文件并聚合计算影响范围")
+    p_impact.add_argument("--head", default=None, help="可选与 --base 配合的目标 Git 提交（默认当前工作区）")
+    p_impact.add_argument("--depth", type=int, default=2, help="传递上下游追踪深度 1..3（默认 2）")
 
     # check
     p_check = subparsers.add_parser("check", help="运行 K1-K8 规则、待建预检、基线与公开接口指纹检查")
@@ -428,6 +449,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 direction = "both"
             result = service.trace(args.node, direction=direction, depth=args.depth)
+        elif args.command == "impact":
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
+            result = service.impact(
+                targets=tuple(args.targets or ()),
+                base=args.base,
+                head=args.head,
+                depth=args.depth,
+                include_cache_stats=show_cache_stats,
+            )
+            if not args.json and show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
         elif args.command == "check":
             show_cache_stats = bool(getattr(args, "cache_stats", False))
             result, exit_code = service.check(
@@ -487,7 +519,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_cache_stats=show_cache_stats,
             )
             if args.json:
-                emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+                payload_data = (
+                    result.data
+                    if is_regular_file_stream()
+                    else fit_json_to_budget(result.data, OUTPUT_LIMIT - 256)
+                )
+                emit_output(json.dumps(payload_data, ensure_ascii=False, indent=2))
             else:
                 emit_output(result.text)
                 if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
@@ -506,7 +543,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise QueryError(f"未知命令：{args.command}")
 
         if args.json:
-            emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+            payload_data = result.data
+            if args.command in ("impact", "diff") and not is_regular_file_stream():
+                payload_data = fit_json_to_budget(payload_data, OUTPUT_LIMIT - 256)
+            emit_output(json.dumps(payload_data, ensure_ascii=False, indent=2))
         else:
             emit_output(result.text)
         return EXIT_OK
