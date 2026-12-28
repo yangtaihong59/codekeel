@@ -12,7 +12,8 @@
 <p>
   <img src="docs/assets/badges/python.svg" alt="Python 3.11+" height="22">&nbsp;
   <img src="docs/assets/badges/languages.svg" alt="Languages: Python, TypeScript, C/C++" height="22">&nbsp;
-  <img src="docs/assets/badges/graph-kernel.svg" alt="Graph Kernel: rustworkx" height="22"><br>
+  <img src="docs/assets/badges/graph-kernel.svg" alt="Graph Kernel: rustworkx" height="22">&nbsp;
+  <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="License: Apache-2.0" height="22"></a><br>
   <img src="docs/assets/badges/compiler-index.svg" alt="Compiler Index: SCIP, clangd" height="22">&nbsp;
   <img src="docs/assets/badges/layout.svg" alt="Layout: ELK Orthogonal (Offline)" height="22">&nbsp;
   <img src="docs/assets/badges/tests.svg" alt="Tests: 208 Passing" height="22">
@@ -410,3 +411,11 @@ codekeel check        # 用 CodeKeel 自检自身仓库的分层边界
 ```
 
 完整架构规范见 [docs/DESIGN_V2.md](docs/DESIGN_V2.md)，品牌标志与色彩规范见 [docs/brand/README.md](docs/brand/README.md)。
+
+---
+
+## License
+
+CodeKeel 源代码采用 [Apache License 2.0](LICENSE) 开源许可，版权归属与保留声明见 [NOTICE](NOTICE)。
+
+仓库内置的离线排版引擎（`elk.bundled.js`，遵循 `EPL-2.0` 许可独立未修改分发）及核心/可选依赖的第三方开源组件许可与源码出处详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

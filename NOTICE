@@ -1,0 +1,12 @@
+CodeKeel
+Copyright 2026 Taihong Yang and CodeKeel Contributors
+
+This product includes software developed by Taihong Yang and CodeKeel
+Contributors (https://github.com/yangtaihong59/codekeel).
+
+This distribution includes the unmodified standalone file
+`src/codekeel/web/vendor/elk.bundled.js` from elkjs (Eclipse Layout Kernel
+for JavaScript), Copyright (c) 2017, 2021 Kiel University and others,
+distributed under the Eclipse Public License 2.0 (EPL-2.0).
+See THIRD_PARTY_NOTICES.md for complete third-party license notices and
+upstream source links.
