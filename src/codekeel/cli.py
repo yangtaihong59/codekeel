@@ -242,7 +242,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="同时运行已配置/检测到的外部单语言边界门禁（Tach / dependency-cruiser）并合并报告",
     )
-    p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split 配合筛选单个子系统")
+    p_check.add_argument("--subsystem", default=None, help="与 --stats / --compare-split / --base 配合筛选单个子系统")
+    p_check.add_argument("--base", default=None, help="原生对比指定 Git 基线（如 dev/main），输出四分类归因")
+    p_check.add_argument("--head", default=None, help="可选对比目标 Git 提交（默认当前工作区）")
+    p_check.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=["new", "new-errors", "all", "none"],
+        default=None,
+        help="与 --base 配合的退出码策略（默认 new：仅对本次改动直接引入的 new 错误阻断）",
+    )
 
     # advise
     p_advise = subparsers.add_parser(
@@ -250,6 +259,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_advise, is_subparser=True)
     p_advise.add_argument("--subsystem", default=None, help="只看涉及该子系统的建议")
+    p_advise.add_argument("--base", default=None, help="原生对比指定 Git 基线，将建议归因为 new/window_shift/inherited/resolved")
+    p_advise.add_argument("--head", default=None, help="可选对比目标 Git 提交（默认当前工作区）")
+    p_advise.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=["new", "all", "none"],
+        default=None,
+        help="与 --base 配合的退出码策略（默认 none；传入 new 时仅对 new 建议返回非零）",
+    )
+
+    # diff
+    p_diff = subparsers.add_parser(
+        "diff",
+        help="原生对比当前工作区/提交与 Git 基线的门禁违规与架构建议（四分类：new/window_shift/inherited/resolved）",
+    )
+    _add_common_options(p_diff, is_subparser=True)
+    p_diff.add_argument("--base", required=True, help="基线 Git 引用（分支名、标签或提交 SHA，如 dev/main）")
+    p_diff.add_argument("--head", default=None, help="可选目标 Git 提交（默认当前工作区）")
+    p_diff.add_argument(
+        "--scope",
+        choices=["all", "check", "advise"],
+        default="all",
+        help="对比范围：all（门禁+建议，默认）、check、advise",
+    )
+    p_diff.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=["new", "new-errors", "all", "none"],
+        default=None,
+        help="门禁退出码策略：new（新增门禁或新增建议阻断）、new-errors（仅新增门禁错误阻断）、all、none",
+    )
+    p_diff.add_argument(
+        "--with-external-gates",
+        dest="with_external_gates",
+        action="store_true",
+        help="同时对比外部单语言边界门禁（Tach / dependency-cruiser）",
+    )
+    p_diff.add_argument("--subsystem", default=None, help="仅筛选涉及指定子系统的差异项")
 
     # notes
     p_notes = subparsers.add_parser("notes", help="查看缺备注优先清单与备注诊断")
@@ -385,6 +432,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             show_cache_stats = bool(getattr(args, "cache_stats", False))
             result, exit_code = service.check(
                 since=args.since,
+                base=args.base,
+                head=args.head,
+                fail_on=args.fail_on,
                 write_baseline=bool(args.write_baseline),
                 update_lock=bool(args.update_lock),
                 stats=bool(args.stats),
@@ -403,12 +453,46 @@ def main(argv: Sequence[str] | None = None) -> int:
             return exit_code
         elif args.command == "advise":
             show_cache_stats = bool(getattr(args, "cache_stats", False))
+            if args.base is not None:
+                result, exit_code = service.diff(
+                    base=args.base,
+                    head=args.head,
+                    scope="advise",
+                    fail_on=args.fail_on or "none",
+                    subsystem=args.subsystem,
+                    include_cache_stats=show_cache_stats,
+                )
+                if args.json:
+                    emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+                else:
+                    emit_output(result.text)
+                    if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                        sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+                return exit_code
             result = service.advise(
                 subsystem=args.subsystem,
                 include_cache_stats=show_cache_stats,
             )
             if not args.json and show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
                 sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+        elif args.command == "diff":
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
+            result, exit_code = service.diff(
+                base=args.base,
+                head=args.head,
+                scope=args.scope,
+                fail_on=args.fail_on,
+                with_external_gates=bool(args.with_external_gates),
+                subsystem=args.subsystem,
+                include_cache_stats=show_cache_stats,
+            )
+            if args.json:
+                emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
+            else:
+                emit_output(result.text)
+                if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                    sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+            return exit_code
         elif args.command == "cache":
             if args.cache_action == "clean":
                 result = service.cache_clean()

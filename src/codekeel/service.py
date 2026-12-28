@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from codekeel.check.advice import compute_split_suggestion, run_advice
+from codekeel.check.diff import run_baseline_diff
 from codekeel.check.runner import run_check
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
 from codekeel.index.shared_cache import SharedFactCache
@@ -184,6 +185,9 @@ class CodeKeelQueryService:
         self,
         *,
         since: str | None = None,
+        base: str | None = None,
+        head: str | None = None,
+        fail_on: str | None = None,
         write_baseline: bool = False,
         update_lock: bool = False,
         stats: bool = False,
@@ -194,6 +198,24 @@ class CodeKeelQueryService:
         include_cache_stats: bool = False,
     ) -> tuple[QueryResult, int]:
         """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, depth, min-cut split & external gates."""
+        if base is not None:
+            return run_baseline_diff(
+                self.repo_root,
+                base_rev=base,
+                head_rev=head,
+                scope="check",
+                fail_on=fail_on or "new",
+                config_path=self.config_path,
+                db_path=self.db_path,
+                readonly_index=self.readonly_index,
+                no_cache=self.no_cache,
+                with_external_gates=with_external_gates,
+                scip_paths=self.scip_paths,
+                clangd_paths=self.clangd_paths,
+                compile_commands=self.compile_commands,
+                subsystem=subsystem,
+                include_cache_stats=include_cache_stats,
+            )
         return run_check(
             self.repo_root,
             config_path=self.config_path,
@@ -224,15 +246,66 @@ class CodeKeelQueryService:
         self,
         *,
         subsystem: str | None = None,
+        base: str | None = None,
+        head: str | None = None,
+        fail_on: str | None = None,
         include_cache_stats: bool = False,
     ) -> QueryResult:
         """按架构经典给出五条建议（A1–A5）；只提醒，不影响 check 的结果。"""
+        if base is not None:
+            result, _ = run_baseline_diff(
+                self.repo_root,
+                base_rev=base,
+                head_rev=head,
+                scope="advise",
+                fail_on=fail_on or "none",
+                config_path=self.config_path,
+                db_path=self.db_path,
+                readonly_index=self.readonly_index,
+                no_cache=self.no_cache,
+                scip_paths=self.scip_paths,
+                clangd_paths=self.clangd_paths,
+                compile_commands=self.compile_commands,
+                subsystem=subsystem,
+                include_cache_stats=include_cache_stats,
+            )
+            return result
         return run_advice(
             self.repo_root,
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
             no_cache=self.no_cache,
+            subsystem=subsystem,
+            include_cache_stats=include_cache_stats,
+        )
+
+    def diff(
+        self,
+        *,
+        base: str,
+        head: str | None = None,
+        scope: str = "all",
+        fail_on: str | None = None,
+        with_external_gates: bool = False,
+        subsystem: str | None = None,
+        include_cache_stats: bool = False,
+    ) -> tuple[QueryResult, int]:
+        """Run native in-process baseline comparison against `base` with 4-way attribution."""
+        return run_baseline_diff(
+            self.repo_root,
+            base_rev=base,
+            head_rev=head,
+            scope=scope,
+            fail_on=fail_on,
+            config_path=self.config_path,
+            db_path=self.db_path,
+            readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
+            with_external_gates=with_external_gates,
+            scip_paths=self.scip_paths,
+            clangd_paths=self.clangd_paths,
+            compile_commands=self.compile_commands,
             subsystem=subsystem,
             include_cache_stats=include_cache_stats,
         )
