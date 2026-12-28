@@ -48,6 +48,13 @@ subsystems:
     paths: [src/codekeel/index/schema.py]
     claim: 定义节点、连接等固定数据结构及索引表，是各层交接的唯一格式。
     home: [索引格式, 节点, 连接]
+  base.cache:
+    layer: 0
+    role: 存储
+    paths: [src/codekeel/index/shared_cache.py]
+    claim: 跨 Git 工作树的内容寻址共享增量缓存，按内容 SHA-256 与版本键隔离脏文件并保证多进程 WAL 并发安全。
+    home: [共享增量缓存, 缓存统计]
+    may_use: [base.store]
   adapters.graph:
     layer: 0
     role: 适配

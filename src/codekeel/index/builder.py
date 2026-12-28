@@ -17,6 +17,7 @@ from codekeel.adapters.compiler_index import (
     merge_compiler_indexes,
 )
 from codekeel.config import (
+    IGNORED_DIRS,
     CodeKeelConfig,
     discover_source_files,
     is_cpp_path,
@@ -46,8 +47,14 @@ from codekeel.index.schema import (
     NodeRecord,
     NoteRecord,
     UnresolvedRecord,
-    default_db_path,
     open_index_db,
+)
+from codekeel.index.shared_cache import (
+    CacheStats,
+    SharedFactCache,
+    make_fact_cache_key,
+    make_snapshot_cache_key,
+    resolve_worktree_index_db_path,
 )
 from codekeel.resolve.cpp import resolve_cpp_repo
 from codekeel.resolve.python import resolve_python_repo
@@ -102,10 +109,78 @@ class BuildResult:
     notes_count: int
     auto_partitioned: bool
     db_path: Path
+    cache_stats: CacheStats | None = None
 
 
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+_OPENAPI_CANDIDATES: tuple[str, ...] = (
+    "openapi.json",
+    "openapi.yaml",
+    "openapi.yml",
+    "docs/openapi.json",
+    "docs/openapi.yaml",
+    "docs/openapi.yml",
+)
+
+
+def _collect_extra_resolution_hashes(repo_root: Path, cfg: CodeKeelConfig) -> dict[str, str]:
+    """Hash non-source files that affect repo-level resolution (tsconfig.json & OpenAPI specs)."""
+    extras: dict[str, str] = {}
+    root = repo_root.resolve()
+
+    def _walk_tsconfig(cur: Path) -> None:
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name in IGNORED_DIRS or entry.name.endswith(".egg-info") or (entry / "pyvenv.cfg").is_file():
+                    continue
+                _walk_tsconfig(entry)
+            elif entry.is_file() and (
+                entry.name == "tsconfig.json" or entry.name.startswith("tsconfig.") and entry.name.endswith(".json")
+            ):
+                try:
+                    rel = entry.relative_to(root).as_posix()
+                    extras[f"tsconfig:{rel}"] = _sha256_file(entry)
+                except OSError:
+                    continue
+
+    _walk_tsconfig(root)
+
+    spec_path: Path | None = None
+    if cfg.openapi:
+        cand = root / cfg.openapi
+        if cand.is_file():
+            spec_path = cand
+    else:
+        for rel in _OPENAPI_CANDIDATES:
+            cand = root / rel
+            if cand.is_file():
+                spec_path = cand
+                break
+    if spec_path is not None:
+        try:
+            rel_spec = spec_path.resolve().relative_to(root).as_posix()
+            extras[f"openapi:{rel_spec}"] = _sha256_file(spec_path)
+        except (OSError, ValueError):
+            pass
+
+    return extras
+
+
+def _lang_extractor_version(lang: str, cfg: CodeKeelConfig) -> str:
+    if lang == "typescript":
+        return f"ts{TS_FACTS_VERSION}"
+    if lang == "cpp":
+        return f"cpp{CPP_FACTS_VERSION}"
+    if cfg.http_clients:
+        return f"py{FACTS_VERSION}:http={','.join(sorted(set(cfg.http_clients)))}"
+    return f"py{FACTS_VERSION}"
 
 
 def _safe_utf8(value: str | None) -> str | None:
@@ -137,16 +212,21 @@ class IndexBuilder:
         scip_paths: Sequence[str | Path] = (),
         clangd_paths: Sequence[str | Path] = (),
         compile_commands: str | Path | None = None,
+        no_cache: bool = False,
+        shared_cache: SharedFactCache | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.config_path = Path(config_path) if config_path is not None else None
-        self.db_path = Path(db_path).resolve() if db_path is not None else default_db_path(self.repo_root)
+        self._explicit_db_path = Path(db_path).resolve() if db_path is not None else None
+        self.db_path = resolve_worktree_index_db_path(self.repo_root, explicit_db_path=db_path)
         self._extractor = extractor
         self._ts_extractor = ts_extractor
         self._cpp_extractor = cpp_extractor
         self._scip_paths = tuple(scip_paths)
         self._clangd_paths = tuple(clangd_paths)
         self._compile_commands = compile_commands
+        self._no_cache = bool(no_cache)
+        self._shared_cache = shared_cache
 
     def _scan_files(self) -> dict[str, str]:
         rel_paths = discover_source_files(self.repo_root, include_typescript=True, include_cpp=True)
@@ -213,12 +293,19 @@ class IndexBuilder:
         )
 
     def build(self, *, force: bool = False) -> BuildResult:
-        """Incrementally extract changed Python/TS files, resolve cross-language graph, and commit.
+        """Incrementally extract changed Python/TS/C++ files, resolve cross-language graph, and commit.
 
         Builds of one index run one after another: the write lock is taken before the files are
         scanned, so a build never overwrites the result of a later scan, and a build that had to
         wait starts from what the previous one stored.
         """
+        effective_force = bool(force or self._no_cache)
+        owns_cache = self._shared_cache is None
+        cache = self._shared_cache or SharedFactCache(
+            self.repo_root,
+            no_cache=self._no_cache,
+            explicit_db_path=self._explicit_db_path,
+        )
         conn = open_index_db(self.db_path, create=True)
         try:
             version_before = conn.execute("PRAGMA data_version").fetchone()[0]
@@ -228,22 +315,96 @@ class IndexBuilder:
             cfg = self._load_config(list(current_hashes))
             if (
                 rebuilt_meanwhile
-                and not force
+                and not effective_force
                 and not self._compare_with_index(conn, current_hashes, cfg).is_stale
             ):
-                return self._stored_result(conn, len(current_hashes), cfg)
-            return self._rebuild(conn, current_hashes, cfg, force=force)
+                stats = CacheStats(
+                    mode=cache.mode,
+                    cache_dir=str(cache.cache_dir) if cache.cache_dir is not None else None,
+                    files_total=len(current_hashes),
+                    hits=len(current_hashes),
+                    misses=0,
+                    local_hits=len(current_hashes),
+                    shared_hits=0,
+                    snapshot_hit=False,
+                )
+                cache.record_run_stats(stats)
+                return self._stored_result(conn, len(current_hashes), cfg, cache_stats=stats)
+            result, snapshot_meta = self._rebuild_with_cache(
+                conn, current_hashes, cfg, force=effective_force, cache=cache
+            )
         finally:
             conn.close()
 
-    def _stored_result(self, conn: sqlite3.Connection, files_total: int, cfg: CodeKeelConfig) -> BuildResult:
+        # Persist atomic snapshot AFTER the index connection commits and releases its write lock.
+        if (
+            snapshot_meta is not None
+            and cache.enabled
+            and not self._no_cache
+            and self._has_default_extractors()
+        ):
+            snap_key, files_cnt, facts_ver, cfg_sha = snapshot_meta
+            cache.put_snapshot(
+                snap_key,
+                self.db_path,
+                files_count=files_cnt,
+                facts_version=facts_ver,
+                config_sha=cfg_sha,
+            )
+
+        if result.cache_stats is not None:
+            cache.record_run_stats(result.cache_stats)
+
+        if owns_cache:
+            cache.close()
+        return result
+
+    def build_into_memory(self, *, force: bool = False) -> tuple[sqlite3.Connection, CodeKeelConfig, BuildResult]:
+        """Build an index purely in an in-memory SQLite connection (read-only filesystem fallback)."""
+        effective_force = bool(force or self._no_cache)
+        owns_cache = self._shared_cache is None
+        cache = self._shared_cache or SharedFactCache(
+            self.repo_root,
+            no_cache=self._no_cache,
+            explicit_db_path=self._explicit_db_path,
+        )
+        conn = open_index_db(":memory:", create=True)
+        try:
+            current_hashes = self._scan_files()
+            cfg = self._load_config(list(current_hashes))
+            result, _ = self._rebuild_with_cache(
+                conn, current_hashes, cfg, force=effective_force, cache=cache
+            )
+            if result.cache_stats is not None:
+                cache.record_run_stats(result.cache_stats)
+            return conn, cfg, result
+        except Exception:
+            conn.close()
+            raise
+        finally:
+            if owns_cache:
+                cache.close()
+
+    def _has_default_extractors(self) -> bool:
+        return self._extractor is None and self._ts_extractor is None and self._cpp_extractor is None
+
+    def _stored_result(
+        self,
+        conn: sqlite3.Connection,
+        files_total: int,
+        cfg: CodeKeelConfig,
+        *,
+        files_cached: int | None = None,
+        cache_stats: CacheStats | None = None,
+    ) -> BuildResult:
         def count(source: str) -> int:
             return conn.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0]
 
+        cached = files_total if files_cached is None else files_cached
         return BuildResult(
             files_total=files_total,
             files_parsed=0,
-            files_cached=files_total,
+            files_cached=cached,
             files_deleted=0,
             parse_errors=count("files WHERE parse_error IS NOT NULL"),
             nodes_count=count("nodes"),
@@ -252,11 +413,25 @@ class IndexBuilder:
             notes_count=count("notes"),
             auto_partitioned=cfg.auto_partitioned,
             db_path=self.db_path,
+            cache_stats=cache_stats,
         )
 
     def _rebuild(
         self, conn: sqlite3.Connection, current_hashes: dict[str, str], cfg: CodeKeelConfig, *, force: bool
     ) -> BuildResult:
+        cache = SharedFactCache(self.repo_root, no_cache=True)
+        result, _ = self._rebuild_with_cache(conn, current_hashes, cfg, force=force, cache=cache)
+        return result
+
+    def _rebuild_with_cache(
+        self,
+        conn: sqlite3.Connection,
+        current_hashes: dict[str, str],
+        cfg: CodeKeelConfig,
+        *,
+        force: bool,
+        cache: SharedFactCache,
+    ) -> tuple[BuildResult, tuple[str, int, str, str] | None]:
         """Extract changed files, resolve the whole repository and replace the stored graph.
 
         Dispatches: py_parse_fn -> src/codekeel/extract/python.py::extract_python_file
@@ -291,7 +466,6 @@ class IndexBuilder:
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
             sys.stderr.write(msg + "\n")
 
-        cached_facts: dict[str, tuple[str, str]] = {}
         compiler_files = discover_compiler_index_files(
             self.repo_root,
             cfg,
@@ -301,22 +475,86 @@ class IndexBuilder:
         )
         facts_version = _facts_version(cfg, compiler_files=compiler_files)
         version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
-        # Facts cached by an older extractor are stale even when the file SHA is unchanged.
-        force = force or version_row is None or version_row[0] != facts_version
-        if not force:
+        # An existing index stamped with an older extractor version must re-extract cleanly;
+        # a brand-new index (`version_row is None`, e.g. in a fresh worktree) can still hit shared cache.
+        existing_version_mismatch = version_row is not None and version_row[0] != facts_version
+        if existing_version_mismatch:
+            force = True
+
+        extra_hashes = _collect_extra_resolution_hashes(self.repo_root, cfg) if cache.enabled else {}
+        snapshot_key = (
+            make_snapshot_cache_key(
+                current_hashes,
+                config_sha=cfg.config_sha or "auto",
+                config_schema=cfg.schema,
+                facts_version=facts_version,
+                extra_hashes=extra_hashes,
+            )
+            if cache.enabled and self._has_default_extractors()
+            else ""
+        )
+
+        # Fast path: content-addressed full snapshot hit across worktrees.
+        if not force and snapshot_key and cache.enabled and self._has_default_extractors():
+            snap_path = cache.get_snapshot_path(snapshot_key)
+            if snap_path is not None:
+                with conn:
+                    restored = SharedFactCache.restore_snapshot_into(snap_path, conn)
+                if restored:
+                    stats = CacheStats(
+                        mode=cache.mode,
+                        cache_dir=str(cache.cache_dir) if cache.cache_dir is not None else None,
+                        files_total=len(current_hashes),
+                        hits=len(current_hashes),
+                        misses=0,
+                        local_hits=0,
+                        shared_hits=len(current_hashes),
+                        snapshot_hit=True,
+                    )
+                    return self._stored_result(conn, len(current_hashes), cfg, cache_stats=stats), None
+
+        cached_facts: dict[str, tuple[str, str]] = {}
+        local_version_stale = version_row is None or existing_version_mismatch
+        if not force and not local_version_stale:
             for row in conn.execute("SELECT path, sha, facts_json FROM file_facts").fetchall():
                 cached_facts[row["path"]] = (row["sha"], row["facts_json"])
+
+        # Pre-compute shared fact cache keys for files not satisfied by the local worktree DB.
+        shared_keys_by_path: dict[str, tuple[str, str, str]] = {}
+        if not force and cache.enabled and self._has_default_extractors():
+            for rel_path, sha in current_hashes.items():
+                local_hit = cached_facts.get(rel_path)
+                if local_hit is not None and local_hit[0] == sha:
+                    continue
+                lang = "typescript" if is_typescript_path(rel_path) else ("cpp" if is_cpp_path(rel_path) else "python")
+                ext_ver = _lang_extractor_version(lang, cfg)
+                skey = make_fact_cache_key(
+                    content_sha=sha,
+                    rel_path=rel_path,
+                    lang=lang,
+                    extractor_version=ext_ver,
+                )
+                shared_keys_by_path[rel_path] = (skey, lang, ext_ver)
+
+        shared_payloads = (
+            cache.get_facts_batch([item[0] for item in shared_keys_by_path.values()])
+            if shared_keys_by_path
+            else {}
+        )
 
         py_facts_by_path: dict[str, FileFacts] = {}
         ts_facts_by_path: dict[str, TSFileFacts] = {}
         cpp_facts_by_path: dict[str, CppFileFacts] = {}
         updated_facts_json: dict[str, tuple[str, str]] = {}
+        shared_to_store: list[tuple[str, str, str, str, str, str]] = []
         files_parsed = 0
-        files_cached = 0
+        local_hits = 0
+        shared_hits = 0
 
         for rel_path, sha in current_hashes.items():
             is_ts = is_typescript_path(rel_path)
             is_cpp = is_cpp_path(rel_path)
+            lang = "typescript" if is_ts else ("cpp" if is_cpp else "python")
             cached = cached_facts.get(rel_path)
             if not force and cached is not None and cached[0] == sha:
                 raw_obj = json.loads(cached[1])
@@ -327,32 +565,56 @@ class IndexBuilder:
                     cpp_facts_by_path[rel_path] = CppFileFacts.from_dict(payload)
                 else:
                     py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
-                files_cached += 1
+                local_hits += 1
+                continue
+
+            shared_info = shared_keys_by_path.get(rel_path)
+            shared_raw = shared_payloads.get(shared_info[0]) if shared_info is not None else None
+            if not force and shared_raw is not None:
+                try:
+                    raw_obj = json.loads(shared_raw)
+                    payload = raw_obj.get("facts", raw_obj) if isinstance(raw_obj, dict) else raw_obj
+                    if is_ts:
+                        ts_facts_by_path[rel_path] = TSFileFacts.from_dict(payload)
+                    elif is_cpp:
+                        cpp_facts_by_path[rel_path] = CppFileFacts.from_dict(payload)
+                    else:
+                        py_facts_by_path[rel_path] = FileFacts.from_dict(payload)
+                    updated_facts_json[rel_path] = (sha, shared_raw)
+                    shared_hits += 1
+                    continue
+                except (TypeError, KeyError, ValueError, json.JSONDecodeError):
+                    pass
+
+            if is_ts:
+                tf = ts_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                ts_facts_by_path[rel_path] = tf
+                serialized = json.dumps({"lang": "typescript", "facts": tf.to_dict()}, ensure_ascii=True)
+            elif is_cpp:
+                cf = cpp_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                cpp_facts_by_path[rel_path] = cf
+                serialized = json.dumps({"lang": "cpp", "facts": cf.to_dict()}, ensure_ascii=True)
             else:
-                if is_ts:
-                    tf = ts_parse_fn(self.repo_root / rel_path, rel_path, sha)
-                    ts_facts_by_path[rel_path] = tf
-                    updated_facts_json[rel_path] = (
-                        sha,
-                        json.dumps({"lang": "typescript", "facts": tf.to_dict()}, ensure_ascii=True),
-                    )
-                elif is_cpp:
-                    cf = cpp_parse_fn(self.repo_root / rel_path, rel_path, sha)
-                    cpp_facts_by_path[rel_path] = cf
-                    updated_facts_json[rel_path] = (
-                        sha,
-                        json.dumps({"lang": "cpp", "facts": cf.to_dict()}, ensure_ascii=True),
-                    )
-                else:
-                    pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
-                    py_facts_by_path[rel_path] = pf
-                    updated_facts_json[rel_path] = (
-                        sha,
-                        # `default=vars` writes the same bytes as dataclasses.asdict() without its deep copy,
-                        # which took about a second of a first build over 800 files.
-                        json.dumps({"lang": "python", "facts": pf}, ensure_ascii=True, default=vars),
-                    )
-                files_parsed += 1
+                pf = py_parse_fn(self.repo_root / rel_path, rel_path, sha)
+                py_facts_by_path[rel_path] = pf
+                # `default=vars` writes the same bytes as dataclasses.asdict() without its deep copy,
+                # which took about a second of a first build over 800 files.
+                serialized = json.dumps({"lang": "python", "facts": pf}, ensure_ascii=True, default=vars)
+            updated_facts_json[rel_path] = (sha, serialized)
+            if cache.enabled and self._has_default_extractors():
+                ext_ver = _lang_extractor_version(lang, cfg)
+                skey = make_fact_cache_key(
+                    content_sha=sha,
+                    rel_path=rel_path,
+                    lang=lang,
+                    extractor_version=ext_ver,
+                )
+                shared_to_store.append((skey, sha, rel_path, lang, ext_ver, serialized))
+            files_parsed += 1
+
+        files_cached = local_hits + shared_hits
+        if shared_to_store:
+            cache.put_facts_batch(shared_to_store)
 
         deleted_paths = sorted(p for p in cached_facts if p not in current_hashes)
 
@@ -462,7 +724,7 @@ class IndexBuilder:
                     "DELETE FROM file_facts WHERE path = ?",
                     [(p,) for p in deleted_paths],
                 )
-            if force:
+            if force or local_version_stale:
                 conn.execute("DELETE FROM file_facts")
             if updated_facts_json:
                 conn.executemany(
@@ -538,7 +800,17 @@ class IndexBuilder:
             )
 
         parse_errors = sum(1 for f in merged_files if f.parse_error is not None)
-        return BuildResult(
+        stats = CacheStats(
+            mode=cache.mode,
+            cache_dir=str(cache.cache_dir) if cache.cache_dir is not None else None,
+            files_total=len(current_hashes),
+            hits=files_cached,
+            misses=files_parsed,
+            local_hits=local_hits,
+            shared_hits=shared_hits,
+            snapshot_hit=False,
+        )
+        result = BuildResult(
             files_total=len(current_hashes),
             files_parsed=files_parsed,
             files_cached=files_cached,
@@ -550,4 +822,7 @@ class IndexBuilder:
             notes_count=len(merged_notes),
             auto_partitioned=cfg.auto_partitioned,
             db_path=self.db_path,
+            cache_stats=stats,
         )
+        snapshot_meta = (snapshot_key, len(current_hashes), facts_version, cfg.config_sha) if snapshot_key else None
+        return result, snapshot_meta

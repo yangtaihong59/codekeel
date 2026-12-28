@@ -144,6 +144,20 @@ def _add_common_options(parser: argparse.ArgumentParser, *, is_subparser: bool) 
         help="不自动写入或重建索引，仅以只读方式查询现有 index.db",
     )
     parser.add_argument(
+        "--no-cache",
+        dest="no_cache",
+        action="store_true",
+        default=bool_default,
+        help="跳过本地与跨工作树共享缓存，强制全量重新解析与建图",
+    )
+    parser.add_argument(
+        "--cache-stats",
+        dest="cache_stats",
+        action="store_true",
+        default=bool_default,
+        help="输出本次扫描的缓存命中数、未命中数与缓存目录统计",
+    )
+    parser.add_argument(
         "--scip",
         dest="scip",
         action="append",
@@ -244,6 +258,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_notes.add_argument("--subsystem", default=None, help="仅筛选指定子系统")
     p_notes.add_argument("--limit", type=int, default=20, help="最多显示条目数（默认 20）")
 
+    # cache
+    p_cache = subparsers.add_parser("cache", help="查看或清理跨工作树共享增量分析缓存")
+    _add_common_options(p_cache, is_subparser=True)
+    p_cache.add_argument(
+        "cache_action",
+        choices=["status", "stats", "clean"],
+        nargs="?",
+        default="status",
+        help="缓存操作：status/stats 查看状态与统计，clean 清理共享缓存",
+    )
+
     # init
     p_init = subparsers.add_parser("init", help="根据目录结构生成待人工审定的 codekeel.yaml")
     _add_common_options(p_init, is_subparser=True)
@@ -275,8 +300,19 @@ def _make_service(args: argparse.Namespace) -> CodeKeelQueryService:
         config_path=args.config,
         db_path=args.db_path,
         readonly_index=bool(args.readonly_index),
+        no_cache=bool(getattr(args, "no_cache", False)),
         scip_paths=tuple(getattr(args, "scip", ()) or ()),
         compile_commands=getattr(args, "compile_commands", None),
+    )
+
+
+def _format_cache_stats_line(stats: dict[str, Any]) -> str:
+    snap_tag = " [整库快照命中]" if stats.get("snapshot_hit") else ""
+    return (
+        f"缓存统计  mode={stats.get('mode')} | hits={stats.get('hits', 0)}"
+        f" (shared={stats.get('shared_hits', 0)}, local={stats.get('local_hits', 0)})"
+        f" | misses={stats.get('misses', 0)} | total={stats.get('files_total', 0)}"
+        f" | dir={stats.get('cache_dir') or 'none'}{snap_tag}"
     )
 
 
@@ -346,6 +382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 direction = "both"
             result = service.trace(args.node, direction=direction, depth=args.depth)
         elif args.command == "check":
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
             result, exit_code = service.check(
                 since=args.since,
                 write_baseline=bool(args.write_baseline),
@@ -355,14 +392,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 suggest_split=args.suggest_split,
                 with_external_gates=bool(args.with_external_gates),
                 subsystem=args.subsystem,
+                include_cache_stats=show_cache_stats,
             )
             if args.json:
                 emit_output(json.dumps(result.data, ensure_ascii=False, indent=2))
             else:
                 emit_output(result.text)
+                if show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                    sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
             return exit_code
         elif args.command == "advise":
-            result = service.advise(subsystem=args.subsystem)
+            show_cache_stats = bool(getattr(args, "cache_stats", False))
+            result = service.advise(
+                subsystem=args.subsystem,
+                include_cache_stats=show_cache_stats,
+            )
+            if not args.json and show_cache_stats and isinstance(result.data.get("cache_stats"), dict):
+                sys.stderr.write(_format_cache_stats_line(result.data["cache_stats"]) + "\n")
+        elif args.command == "cache":
+            if args.cache_action == "clean":
+                result = service.cache_clean()
+            else:
+                result = service.cache_status()
         elif args.command == "notes":
             if not args.todo:
                 raise QueryError("notes 当前需要传入 --todo（例如 `codekeel notes --todo`）")

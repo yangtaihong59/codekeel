@@ -678,11 +678,17 @@ def run_advice(
     config_path: Path | None = None,
     db_path: Path | None = None,
     readonly_index: bool = False,
+    no_cache: bool = False,
     subsystem: str | None = None,
+    include_cache_stats: bool = False,
 ) -> QueryResult:
     """跑完五条建议（A1–A5）并组成报告；`subsystem` 只留下涉及该子系统的条目。"""
     with open_fresh_index(
-        repo_root, config_path=config_path, db_path=db_path, readonly_index=readonly_index
+        repo_root,
+        config_path=config_path,
+        db_path=db_path,
+        readonly_index=readonly_index,
+        no_cache=no_cache,
     ) as ctx:
         if subsystem is not None and subsystem not in ctx.config.subsystems:
             raise QueryError(f"没有子系统 {subsystem}；用 `codekeel zoom --level 1` 查看全部子系统")
@@ -698,13 +704,14 @@ def run_advice(
         bypasses = find_encapsulation_bypasses(rules)
         limits = _limits(rules, history)
         stale_warning = ctx.stale_warning
+        cache_stats = ctx.cache_stats
 
     if subsystem is not None:
         found = [a for a in found if subsystem in {rules.subsystem_of(item) for item in a.about}]
         bypasses = [b for b in bypasses if b["subsystem"] == subsystem]
     accepted = {(a.rule, a.about): a for a in ctx.config.accepted_advice}
     current = {(a.rule, a.about) for a in found}
-    return _render(
+    res = _render(
         [a for a in found if (a.rule, a.about) not in accepted],
         [accepted[key] for key in accepted if key in current],
         # 只看一个子系统，或有建议没有运行时，查不到不代表已经解决
@@ -713,6 +720,9 @@ def run_advice(
         stale_warning,
         bypasses=bypasses,
     )
+    if include_cache_stats and cache_stats is not None:
+        res.data["cache_stats"] = cache_stats.to_dict()
+    return res
 
 
 def _limits(rules: RuleContext, history: ChangeHistory | None) -> list[str]:

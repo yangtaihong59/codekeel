@@ -8,6 +8,7 @@ from pathlib import Path
 from codekeel.check.advice import compute_split_suggestion, run_advice
 from codekeel.check.runner import run_check
 from codekeel.index.rollup import ancestor_at_level, build_parent_map
+from codekeel.index.shared_cache import SharedFactCache
 from codekeel.view.cards import (
     IndexContext,
     QueryError,
@@ -41,6 +42,7 @@ class CodeKeelQueryService:
         config_path: str | Path | None = None,
         db_path: str | Path | None = None,
         readonly_index: bool = False,
+        no_cache: bool = False,
         scip_paths: Sequence[str | Path] = (),
         clangd_paths: Sequence[str | Path] = (),
         compile_commands: str | Path | None = None,
@@ -49,6 +51,7 @@ class CodeKeelQueryService:
         self.config_path = Path(config_path) if config_path is not None else None
         self.db_path = Path(db_path) if db_path is not None else None
         self.readonly_index = readonly_index
+        self.no_cache = bool(no_cache)
         self.scip_paths = tuple(scip_paths)
         self.clangd_paths = tuple(clangd_paths)
         self.compile_commands = compile_commands
@@ -59,6 +62,7 @@ class CodeKeelQueryService:
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
             scip_paths=self.scip_paths,
             clangd_paths=self.clangd_paths,
             compile_commands=self.compile_commands,
@@ -187,6 +191,7 @@ class CodeKeelQueryService:
         suggest_split: str | None = None,
         with_external_gates: bool = False,
         subsystem: str | None = None,
+        include_cache_stats: bool = False,
     ) -> tuple[QueryResult, int]:
         """Run K1-K8 deterministic rules, planned:true pre-flight, baseline, lockfile, depth, min-cut split & external gates."""
         return run_check(
@@ -194,6 +199,7 @@ class CodeKeelQueryService:
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
             since=since,
             write_baseline_flag=write_baseline,
             update_lock_flag=update_lock,
@@ -205,6 +211,7 @@ class CodeKeelQueryService:
             clangd_paths=self.clangd_paths,
             compile_commands=self.compile_commands,
             subsystem=subsystem,
+            include_cache_stats=include_cache_stats,
         )
 
     def suggest_split(self, target: str) -> dict | None:
@@ -213,12 +220,51 @@ class CodeKeelQueryService:
             suggestion = compute_split_suggestion(ctx.conn, ctx.config, ctx.repo_root, target)
             return suggestion.to_dict() if suggestion is not None else None
 
-    def advise(self, *, subsystem: str | None = None) -> QueryResult:
-        """按架构经典给出四条建议（A1–A4）；只提醒，不影响 check 的结果。"""
+    def advise(
+        self,
+        *,
+        subsystem: str | None = None,
+        include_cache_stats: bool = False,
+    ) -> QueryResult:
+        """按架构经典给出五条建议（A1–A5）；只提醒，不影响 check 的结果。"""
         return run_advice(
             self.repo_root,
             config_path=self.config_path,
             db_path=self.db_path,
             readonly_index=self.readonly_index,
+            no_cache=self.no_cache,
             subsystem=subsystem,
+            include_cache_stats=include_cache_stats,
         )
+
+    def cache_status(self) -> QueryResult:
+        """Return shared cross-worktree cache status, entry counts, disk usage, and latest hit/miss stats."""
+        with SharedFactCache(self.repo_root, no_cache=self.no_cache) as cache:
+            data = cache.get_status()
+        lines = [
+            f"共享缓存模式  {data['mode']}",
+            f"缓存目录      {data['cache_dir'] or '无（内存或已禁用）'}",
+            f"Git 公共目录  {data['git_common_dir'] or '非 Git 仓库'}",
+            f"缓存条目      单文件事实 {data['fact_entries']} 条 | 完整快照 {data['snapshot_entries']} 份 | 占用 {data['total_bytes']} 字节",
+        ]
+        last = data.get("last_run")
+        if isinstance(last, dict):
+            snap_tag = " [整库快照命中]" if last.get("snapshot_hit") else ""
+            lines.append(
+                f"最近统计      命中 {last.get('hits', 0)}（跨工作树共享 {last.get('shared_hits', 0)}，本地 {last.get('local_hits', 0)}）"
+                f" | 未命中 {last.get('misses', 0)} | 文件总数 {last.get('files_total', 0)}{snap_tag}"
+            )
+        return QueryResult(status="ok", level="cache", text="\n".join(lines), data=data)
+
+    def cache_clean(self) -> QueryResult:
+        """Clear shared cross-worktree cache entries and snapshot files safely."""
+        with SharedFactCache(self.repo_root, no_cache=False) as cache:
+            data = cache.clean()
+        text = (
+            f"已清理共享缓存（{data['cache_dir'] or '无目录'}）："
+            f"移除单文件事实 {data['removed_fact_entries']} 条，"
+            f"快照记录 {data['removed_snapshot_entries']} 条，"
+            f"快照文件 {data['removed_snapshot_files']} 个，"
+            f"释放 {data['freed_bytes']} 字节。"
+        )
+        return QueryResult(status="ok", level="cache", text=text, data=data)

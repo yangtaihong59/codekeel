@@ -22,6 +22,7 @@ from codekeel.index.rollup import (
     rollup_edges,
 )
 from codekeel.index.schema import LOCK_TIMEOUT_S, NodeRecord, row_to_node
+from codekeel.index.shared_cache import CacheStats, SharedFactCache, resolve_shared_cache_location
 from codekeel.output import (
     LEVEL_BUDGETS,
     SOURCE_DATA_NOTICE,
@@ -80,6 +81,7 @@ class IndexContext:
     stale_count: int
     stale_warning: str | None
     db_path: Path
+    cache_stats: CacheStats | None = None
 
 
 @contextmanager
@@ -89,6 +91,7 @@ def open_fresh_index(
     config_path: str | Path | None = None,
     db_path: str | Path | None = None,
     readonly_index: bool = False,
+    no_cache: bool = False,
     scip_paths: Sequence[str | Path] = (),
     clangd_paths: Sequence[str | Path] = (),
     compile_commands: str | Path | None = None,
@@ -105,6 +108,7 @@ def open_fresh_index(
         scip_paths=scip_paths,
         clangd_paths=clangd_paths,
         compile_commands=compile_commands,
+        no_cache=no_cache,
     )
     try:
         staleness = builder.check_staleness()
@@ -113,9 +117,12 @@ def open_fresh_index(
 
     stale_count = 0
     stale_warning: str | None = None
+    cache_stats: CacheStats | None = None
+    memory_conn: sqlite3.Connection | None = None
+    memory_cfg: CodeKeelConfig | None = None
 
-    if staleness.is_stale:
-        if readonly_index:
+    if staleness.is_stale or no_cache:
+        if readonly_index and not no_cache:
             if not builder.db_path.exists():
                 raise QueryError(
                     f"只读模式下找不到索引数据库：{builder.db_path}"
@@ -127,17 +134,42 @@ def open_fresh_index(
                 stale_warning = "警告：索引有 0 个文件过期（配置已变更）"
         else:
             try:
-                builder.build()
+                build_res = builder.build(force=no_cache)
+                cache_stats = build_res.cache_stats
             except (OSError, PermissionError, sqlite3.Error) as exc:
                 if staleness.db_missing:
-                    raise QueryError(f"无法创建或更新索引数据库 {builder.db_path}：{exc}") from exc
-                stale_count = staleness.stale_count
-                if stale_count > 0:
-                    stale_warning = f"警告：索引有 {stale_count} 个文件过期，更新失败（{exc}）"
-                elif staleness.config_changed:
-                    stale_warning = f"警告：索引有 0 个文件过期（配置已变更），更新失败（{exc}）"
+                    # Read-only repository filesystem without an existing index:
+                    # transparently fall back to an in-memory index without failing.
+                    try:
+                        memory_conn, memory_cfg, build_res = builder.build_into_memory(force=no_cache)
+                        cache_stats = build_res.cache_stats
+                    except Exception as mem_exc:
+                        raise QueryError(
+                            f"无法创建或更新索引数据库 {builder.db_path}：{exc}"
+                        ) from mem_exc
+                else:
+                    stale_count = staleness.stale_count
+                    if stale_count > 0:
+                        stale_warning = f"警告：索引有 {stale_count} 个文件过期，更新失败（{exc}）"
+                    elif staleness.config_changed:
+                        stale_warning = f"警告：索引有 0 个文件过期（配置已变更），更新失败（{exc}）"
             except Exception as exc:
                 raise QueryError(f"更新索引失败：{exc}") from exc
+
+    if memory_conn is not None and memory_cfg is not None:
+        try:
+            yield IndexContext(
+                repo_root=root,
+                conn=memory_conn,
+                config=memory_cfg,
+                stale_count=0,
+                stale_warning=None,
+                db_path=Path(":memory:"),
+                cache_stats=cache_stats,
+            )
+        finally:
+            memory_conn.close()
+        return
 
     if not builder.db_path.exists():
         raise QueryError(f"索引数据库不存在：{builder.db_path}")
@@ -148,6 +180,21 @@ def open_fresh_index(
         indexed_files = [
             row["path"] for row in conn.execute("SELECT path FROM files ORDER BY path").fetchall()
         ]
+        if cache_stats is None:
+            loc = resolve_shared_cache_location(root, no_cache=no_cache, explicit_db_path=db_path)
+            cache_stats = CacheStats(
+                mode=loc.mode,
+                cache_dir=str(loc.cache_dir) if loc.cache_dir is not None else None,
+                files_total=len(indexed_files),
+                hits=len(indexed_files),
+                misses=0,
+                local_hits=len(indexed_files),
+                shared_hits=0,
+                snapshot_hit=False,
+            )
+            if not readonly_index and not no_cache:
+                with SharedFactCache(root, location=loc, explicit_db_path=db_path) as sc:
+                    sc.record_run_stats(cache_stats)
         try:
             config = load_config(root, config_path, discovered_files=indexed_files)
         except Exception as exc:
@@ -159,6 +206,7 @@ def open_fresh_index(
             stale_count=stale_count,
             stale_warning=stale_warning,
             db_path=builder.db_path,
+            cache_stats=cache_stats,
         )
     finally:
         conn.close()
