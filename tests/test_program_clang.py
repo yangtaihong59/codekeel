@@ -215,7 +215,9 @@ def test_clang_cpp_features_and_blinds(tmp_path: Path) -> None:
     adapter = ClangAdapter()
     prog = adapter.analyze(Request(tmp_path, files, tmp_path, {"jobs": 1}))
     assert prog == adapter.analyze(Request(tmp_path, files, tmp_path, {"jobs": 2}))
-    assert "clang" in adapter.version(Request(tmp_path, files, tmp_path, {})).lower() and prog.warnings == []
+    assert "clang" in adapter.version(Request(tmp_path, files, tmp_path, {})).lower()
+    # User-space `pip install libclang` on Linux without `libclang-common-*-dev` cleanly borrows GCC builtin headers.
+    assert [w for w in prog.warnings if "已借用 GCC 内置头" not in w] == []
     assert prog.files == ["include/base.hpp", "src/impl.cpp", "tests/api_test.cpp"]
     assert set(prog.uncovered) == {"include/orphan.hpp", "src/orphan.cpp"}
     assert prog.test_regions == {"tests/api_test.cpp": [(1, 3)]}
