@@ -289,10 +289,8 @@ def test_python_type_checking_overload_property_and_test_regions(tmp_path: Path)
         (r.line, r.role, r.target)
         for r in prog.references if r.path == "pkg/core.py" and r.role in ("import", "import_type")
     }
-    assert (3, "import_type", "pkg/types.py") in core_imports
-    assert (3, "import_type", f"{tp}Spec#") in core_imports
-    assert (5, "import", "pkg/runtime_mod.py") in core_imports
-    assert (5, "import", f"{rm}make().") in core_imports
+    # `from .types import Spec` 用到的是 Spec；路过的 pkg/types.py 不另记一条
+    assert core_imports == {(3, "import_type", f"{tp}Spec#"), (5, "import", f"{rm}make().")}
 
     parse_defs = [d for d in prog.definitions if d.name == "parse"]
     assert len(parse_defs) == 1 and (parse_defs[0].span[0], parse_defs[0].span[2]) == (11, 12)
@@ -303,3 +301,19 @@ def test_python_type_checking_overload_property_and_test_regions(tmp_path: Path)
     assert (val_defs[1].span[0], val_defs[1].span[2]) == (18, 20)
     assert prog.test_regions == {"tests/test_core.py": [(1, 2)]}
     assert "cache_dir/ignored.py" not in prog.files and "cache_dir/ignored.py" not in prog.uncovered
+
+
+def test_standard_library_module_is_not_a_repo_file_of_the_same_name(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/json.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pkg/use.py").write_text("import json\nfrom . import json as own\n", encoding="utf-8")
+    ours, std = "scip-python python pkg 0.0.0 ", "scip-python python python-stdlib 3.11 "
+    (sf := tmp_path / "i.scip").write_bytes(_build_scip([
+        {"relative_path": "pkg/json.py", "occurrences": [_occ([0, 0, 0], f"{ours}`pkg.json`/__init__:", 1)]},
+        {"relative_path": "pkg/use.py", "occurrences": [
+            _occ([0, 0, 0], f"{ours}`pkg.use`/__init__:", 1), _occ([0, 7, 11], f"{std}json/__init__:"),
+            _occ([1, 14, 18], f"{ours}json/__init__:"),
+        ]},
+    ]))
+    refs = _read_py(sf, tmp_path, ("pkg/json.py", "pkg/use.py")).references
+    assert [(r.line, r.target, r.external) for r in refs] == [(1, "", "json"), (2, "pkg/json.py", "")]

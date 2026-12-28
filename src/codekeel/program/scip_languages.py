@@ -31,6 +31,8 @@ class Language:
     lang, default_col_encoding = "unknown", "utf-8"
     module_suffixes: tuple[str, ...] = ("/",)
     port_suffixes: tuple[str, ...] = ()
+    joiner = "."  # 外部名字各段之间的写法
+    path_sep = re.compile(rb"\s*(?:::|\.)\s*")  # 模块名与路径里下一个名字之间的部分
     missing_is_blind = False  # 符号属于本仓的包、索引里却没有定义时，记为“答不上来”而不是外部库
 
     def __init__(self, lang: str = "") -> None:
@@ -77,6 +79,14 @@ class Language:
 
     def scan_file(self, lines: list[bytes]) -> Any:
         return None
+
+    def find_test_files(self, docs: Any, fctx_map: Any) -> set[str]:
+        """在别的文件里被声明为“只在测试时编译”的文件。"""
+        return set()
+
+    def test_statements(self, scan: Any) -> list[tuple[int, int]]:
+        """标明“只在测试时编译”的语句或代码块的起止行，如 `#[cfg(test)] use …;`。"""
+        return []
 
     def prepare_file(self, doc: Any, fctx: Any, resolve: Any) -> None:
         pass

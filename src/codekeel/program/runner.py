@@ -24,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     _fcntl = None
 
-CACHE_FORMAT_VERSION = 3
+CACHE_FORMAT_VERSION = 4  # 翻译规则变了也要加一，否则会继续取到旧结果
 _BIN_NAMES = {"pyright": "scip-python"}
 _DEF_ROW = operator.attrgetter(*(f.name for f in fields(Definition)))
 _REF_ROW = operator.attrgetter(*(f.name for f in fields(Reference)))

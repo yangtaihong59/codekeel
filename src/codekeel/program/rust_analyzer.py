@@ -37,10 +37,14 @@ _HDR_RE = re.compile(
 )
 _IMPL_RE = re.compile(r"impl#\[((?:`[^`]*`|[^\]])+)\](?:\[((?:`[^`]*`|[^\]])+)\])?(.*)$")
 _CRATE_RE = re.compile(r"^(?:(?:bin|test|bench|example)/[^/]+/|lib/|custom-build/|proc-macro/)")
+_VISIBILITY_RE = re.compile(rb"\bpub\s*\(\s*(?:in\s+)?[\w:]*$")  # `pub(in crate::a)` 只说明给谁看，不是使用
+_MOD_DECL_RE = re.compile(rb"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod\s+(?:r#)?\w+\s*;")
+# `#[cfg(test)]`、`#[cfg(all(unix, test))]`；`any(test, …)` 在正式编译时也可能启用，不算
+_CFG_TEST = r"cfg\(\s*(?:test\s*\)|all\(\s*(?:[^()]*,\s*)?test\b)"
+_CFG_TEST_RE = re.compile(rb"#\[" + _CFG_TEST.encode() + rb"[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*")
+_FIELD_RE = re.compile(rb"(?:pub(?:\([^)]*\))?\s+)?(?:r#)?\w+\s*:(?!:)")
 _TARGET_RE = re.compile(r"^((?:\S+ ){4})(?:bin|test|bench|example)/[^/]+/(?=[^/#]+/)")
-_TEST_RE = re.compile(
-    r"#\[(?:cfg\(\s*(?:test|all\(\s*test\b[^)]*\))\s*\)|test\b|[\w:]+::test\b|rstest\b|bench\b)"
-)
+_TEST_RE = re.compile(rf"#\[(?:{_CFG_TEST}|test\b|[\w:]+::test\b|rstest\b|bench\b)")
 
 
 def _strip_gen(text: str) -> str:
@@ -55,6 +59,22 @@ def _mask_angles(text: bytes) -> bytes:
     return s
 
 
+def _item_end(code: bytes, pos: int) -> int:
+    """`pos` 处的语句、块、`impl` 或字段在哪里结束：到配对的 `}`、分号，字段则到逗号。"""
+    depth, stops = 0, b";," if _FIELD_RE.match(code, pos) else b";"
+    for m in re.finditer(rb"[{}()\[\];,]", code[pos:]):
+        ch = m.group()
+        if ch in b"{([":
+            depth += 1
+        elif ch in b"})]":
+            depth -= 1
+            if depth < 0 or (depth == 0 and ch == b"}"):
+                return pos + m.start()
+        elif depth == 0 and ch in stops:
+            return pos + m.start()
+    return len(code)
+
+
 def _impl_parts(desc: str, *, with_trait: bool = False) -> tuple[list[str], list[tuple[str, str]]]:
     if not (m := _IMPL_RE.search(desc)):
         return [], split_descriptors(desc)
@@ -66,7 +86,7 @@ def _impl_parts(desc: str, *, with_trait: bool = False) -> tuple[list[str], list
 class RustLanguage(Language):
     """Rust 语言的 SCIP 翻译规则。"""
 
-    lang, missing_is_blind = "rust", True
+    lang, joiner, missing_is_blind = "rust", "::", True
     _shared: dict[str, list[str]] | None = None
 
     def is_public(self, name: str, sig: str, header: list[str]) -> bool:
@@ -88,6 +108,32 @@ class RustLanguage(Language):
                    for ln in range(bisect_right(starts, m.start()) - 1, bisect_right(starts, m.end() - 1))}
         return SimpleNamespace(code=code, starts=starts, imports=imports,
                                file_is_test=b"#![cfg(test)]" in code, hdr_roles={}, hdr_spans=[])
+
+    def test_statements(self, scan: SimpleNamespace) -> list[tuple[int, int]]:
+        code = _STR_CMT_RE.sub(lambda m: re.sub(rb"[^\n]", b" ", m.group(0)), scan.code)
+        return [(bisect_right(scan.starts, m.start()), bisect_right(scan.starts, _item_end(code, m.end())))
+                for m in _CFG_TEST_RE.finditer(code)]
+
+    def find_test_files(self, docs: Any, fctx_map: dict[str, FileContext]) -> set[str]:
+        """`#[cfg(test)] mod x;` 让 x 的整个文件，连同它再声明的子模块，都只在测试时编译。"""
+        home = {o.symbol: rel for rel, doc in docs.items() for o in doc.occurrences
+                if o.roles & ROLE_DEFINITION and o.range[:2] == (0, 0) and o.symbol.endswith("/")}
+        always: dict[str, set[str]] = {}
+        todo: list[str] = []
+        for rel, doc in docs.items():
+            scan = fctx_map[rel].scan
+            if not (decl := {bisect_right(scan.starts, m.end() - 1) for m in _MOD_DECL_RE.finditer(scan.code)}):
+                continue
+            gated = {ln for a, b in self.test_statements(scan) for ln in range(a, b + 1)}
+            for o in doc.occurrences:
+                if (line := o.range[0] + 1) in decl and (child := home.get(o.symbol, rel)) != rel:
+                    todo.append(child) if line in gated else always.setdefault(rel, set()).add(child)
+        found: set[str] = set()
+        while todo:
+            if (rel := todo.pop()) not in found:
+                found.add(rel)
+                todo += always.get(rel, ())
+        return found.difference(*(kids for rel, kids in always.items() if rel not in found))
 
     def prepare_file(self, doc: Any, fctx: FileContext, resolve: Any) -> None:
         scan = fctx.scan
@@ -159,7 +205,7 @@ class RustLanguage(Language):
         pos = scan.starts[idx] + c0 if idx < len(scan.starts) else -1
         line = fctx.lines[idx] if idx < len(fctx.lines) else b""
         if (0 <= pos < len(scan.code) and scan.code[pos] == 32) or (
-                tkind == "module" and line[:c0].rstrip().endswith((b"pub(", b"pub(in"))):
+                tkind == "module" and _VISIBILITY_RE.search(line, 0, c0)):
             return None
         if (occ.roles & ROLE_IMPORT) or idx in scan.imports:
             return "import"

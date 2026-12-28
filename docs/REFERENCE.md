@@ -162,6 +162,8 @@ tools:
 - **只读**：不运行被分析项目的代码。`rust-analyzer` 的 `build.rs` 与过程宏固定关闭，不能打开。
 - **工具失败时**：`codekeel check` 报“没有检查成”并返回退出码 `1`，不会当作通过，也不会改写基线。
 - **Rust 工作区**：只分析根 workspace 和默认 feature；没有接入 workspace 的目录（如 `fuzz/`）记为未分析。其他 feature 用 `tools.rust.features` 指定。
+- **路过的模块不算依赖**：`use crate::config::LIMIT;` 只依赖定义 `LIMIT` 的文件，不依赖 `lib.rs`。经别的模块转手导出（`pub use`）的名字，也只记到真正定义它的文件。Python 的 `from pkg import name` 同理。`use crate::config::*;` 这样整个引入时才算依赖模块本身。
+- **禁用库写到哪一级**：`forbid` 按前缀匹配，写 `std::process` 会连 `std::process::id()`（取自己的进程号）一起禁止；只想禁止启动外部程序时写 `std::process::Command`。
 - **C/C++ 编译数据库**：默认在仓库根和 `build/` 下找 `compile_commands.json`，也可用 `tools.cpp.compile_commands` 指定。提示缺少内置头文件时，按提示安装，或设置 `tools.cpp.resource_dir`。
 - **从 `builtin` 换到 `clang`**：节点编号通常不变。例外是用宏写命名空间的项目（如 `fmt` 的 `FMT_BEGIN_NAMESPACE`）：`builtin` 看不到这层命名空间，换过去后编号会多出前缀，`codekeel.yaml` 里写到的名字要跟着改，`codekeel check` 会逐个指出。
 - **`diff --base`**：旧版本的 Rust 代码也要完整分析一遍，第一次会慢，之后用共享缓存。任何一侧没有分析成时直接报“无法对比”。`compile_commands.json` 没有提交进 Git 的 C/C++ 项目选用 `clang` 时不能对比。
@@ -172,14 +174,16 @@ tools:
 
 在 AMD Ryzen 9 9950X、30 GB 内存的 Linux 容器里实测（Python 3.12，Rust 1.101.0）。大型 Rust 仓库首次分析要 1 分多钟、接近 6 GB 内存；改动任何一个 Rust 文件都会重新分析全部 Rust 代码；没有改动时直接用缓存。
 
-| Rust 仓库 | 首次 | 无改动再查 | 内存峰值 | 漏标（有人用却显示没有） | 抽查 300 条依赖，连错的 |
+| Rust 仓库 | 首次 | 无改动再查 | 内存峰值 | 漏标（有人用却显示没有） | 多记的文件依赖（同一个包内） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `ripgrep` | 5.9 s | 0.2 s | 1.2 GB | 9 / 1,872 | 0 / 300 |
-| `gitui` | 5.8 s | 0.2 s | 1.9 GB | 0 / 2,085 | 0 / 300 |
-| `axum` | 13.3 s | 0.2 s | 2.8 GB | 3 / 1,195 | 0 / 300 |
-| `helix` | 14.5 s | 0.3 s | 2.0 GB | 5 / 3,893 | 0 / 300 |
-| `zellij` | 80.5 s | 1.7 s | 5.7 GB | 7 / 19,454 | 0 / 300 |
-| `ruff`（约 88 万行） | 66.8 s | 2.5 s | 5.8 GB | 2 / 25,629 | 0 / 300 |
+| `ripgrep` | 5.9 s | 0.2 s | 1.2 GB | 9 / 1,872 | 0 / 216 |
+| `gitui` | 5.8 s | 0.2 s | 1.9 GB | 0 / 2,085 | 0 / 1,118 |
+| `axum` | 13.3 s | 0.2 s | 2.8 GB | 3 / 1,195 | 0 / 399 |
+| `helix` | 14.5 s | 0.3 s | 2.0 GB | 5 / 3,893 | 1 / 724 |
+| `zellij` | 80.5 s | 1.7 s | 5.7 GB | 7 / 19,454 | 7 / 2,914 |
+| `ruff`（约 88 万行） | 66.8 s | 2.5 s | 5.8 GB | 2 / 25,629 | 0 / 12,845 |
+
+最后一列是另写程序只读源码、逐条走完 `crate::a::b` 路径后对照的结果。多出来的 8 处里，7 处在没有启用的 `#[cfg]` 代码中，1 处是宏生成的名字，龙骨查不到它，因此按规则保留了它所在的模块。
 
 Python `pyright`（`scip-python 0.6.8`）在同一台机器上冷运行约 3 到 10 秒（如 `click` 3.0 s、`rich` 8.3 s、CodeKeel 自身 10.0 s），慢于 `builtin`（0.6 到 1.2 s），60 条随机边源码核对 60/60 正确；C++ `clang` 在 `fmt` 上 60 条随机边源码核对 60/60 正确。
 
