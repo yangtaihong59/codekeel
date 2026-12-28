@@ -16,6 +16,9 @@ from codekeel.index.schema import NodeRecord
 # 会形成子系统间依赖的连接类型；K4 的 may_use 与 K5 的层级方向共用。
 DEPENDENCY_KINDS = ("call", "import", "import_type", "reexport", "inherit", "implement", "register", "use_type")
 IMPORT_KINDS = ("import", "import_type", "reexport")
+TEST_NOTE = "（测试代码，降为提示）"
+# 编译器允许同一个包内的文件互相引用，并自己保证私有性，K7、K8 不必查。
+COMPILER_CHECKED_LANGS = frozenset({"rust"})
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,17 @@ class RuleContext:
             ],
             facts_by_path=_load_facts_by_path(conn),
         )
+
+    def lang_of(self, path: str) -> str:
+        return self.facts_by_path.get(path, ("", {}))[0]
+
+    def is_type_only(self, edge: dict[str, Any]) -> bool:
+        facts = self.facts_by_path.get(str(edge["path"]), ("", {}))[1]
+        return edge["kind"] == "import_type" or (edge["kind"] == "use_type" and not facts.get("from_program"))
+
+    def is_tool_test(self, path: str, line: int) -> bool:
+        spans = self.facts_by_path.get(path, ("", {}))[1].get("test_spans", ())
+        return any(start <= line <= end for start, end in spans)
 
     @property
     def has_yaml(self) -> bool:

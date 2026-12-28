@@ -459,6 +459,8 @@ def api_check(
         "issues": [*data["new_errors"], *data["baselined_errors"], *data["warnings"], *data["infos"]],
         "inactive_rules": data["inactive_rules"],
         "depth_stats": data.get("depth_stats", []),
+        "tool_errors": data.get("tool_errors", []),
+        "stale_warning": data.get("stale_warning"),
     }
 
 

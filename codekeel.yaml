@@ -68,6 +68,16 @@ subsystems:
     paths: [src/codekeel/adapters/__init__.py, src/codekeel/adapters/graph_engine.py]
     claim: 挂载 rustworkx 高性能图计算内核（最小反馈弧集、支配树、个性化 PageRank、最小割拆分）。
     home: [图计算内核, 最小反馈弧集, 支配树]
+  program.contract:
+    layer: 0
+    role: 契约
+    paths:
+      - src/codekeel/program/__init__.py
+      - src/codekeel/program/program.py
+      - src/codekeel/program/adapter.py
+    claim: 定义语言与工具无关的程序事实（Program）及外部工具适配器协议，不依赖其他子系统。
+    home: [程序事实, 适配器协议]
+    may_use: []
 
   extract:
     layer: 1
@@ -83,6 +93,16 @@ subsystems:
     claim: 挂载 SCIP 与 clangd 编译器级索引导入器，提供确定可信度的符号与跨文件引用。
     home: [SCIP 索引, clangd 索引]
     may_use: [base.config, base.store]
+  program.scip:
+    layer: 1
+    role: 领域
+    paths:
+      - src/codekeel/program/scip_index.py
+      - src/codekeel/program/scip.py
+      - src/codekeel/program/scip_languages.py
+    claim: 只读解析 SCIP 二进制索引与语言差异表，不启动进程，不碰索引库。
+    home: [通用 SCIP 阅读]
+    may_use: [base.config, adapters.compiler, program.contract]
 
   graph.resolve:
     layer: 2
@@ -97,12 +117,60 @@ subsystems:
     paths: [src/codekeel/index/rollup.py, src/codekeel/index/depth.py]
     claim: 由底层连接汇总出各层地图与结构事实，不丢失任何连接。
     home: [逐层汇总, 模块深度]
-  graph.build:
+  program.graph:
     layer: 2
+    role: 领域
+    paths: [src/codekeel/program/graph.py]
+    claim: 把外部工具产出的 Program 事实翻译为龙骨节点、连接、盲区与备注，不做名称查找或类型猜测。
+    home: [程序连图]
+    may_use: [base.config, base.store, extract, program.contract]
+
+  # 建索引现需调度外部语言工具进程，因此与工具运行器同在第 3 层；第 0-2 层继续禁止 process。
+  graph.build:
+    layer: 3
     role: 用例
     paths: [src/codekeel/index/builder.py]
-    claim: 按文件哈希增量更新索引，结果与删库重建一致。
+    claim: 按文件哈希与工具输入哈希增量更新索引，协调内置解析与外部工具适配器，结果与删库重建一致。
     home: [增量更新, 过期检查]
+    may_use:
+      - base.config
+      - base.store
+      - base.cache
+      - extract
+      - adapters.compiler
+      - graph.resolve
+      - program.graph
+      - program.runner
+  program.runner:
+    layer: 3
+    role: 适配
+    paths:
+      - src/codekeel/program/process.py
+      - src/codekeel/program/runner.py
+      - src/codekeel/program/registry.py
+    claim: 启动外部工具进程、按输入哈希缓存 Program、按名称延迟加载自带与第三方适配器。
+    home: [工具运行器, 适配器注册]
+    may_use: [base.config, program.contract]
+  program.adapters:
+    layer: 3
+    role: 适配
+    paths:
+      - src/codekeel/program/rust_analyzer.py
+      - src/codekeel/program/rust_blind.py
+      - src/codekeel/program/pyright.py
+      - src/codekeel/program/scip_command.py
+      - src/codekeel/program/clang.py
+      - src/codekeel/program/compile_commands.py
+    claim: 封装官方分析工具适配器（rust-analyzer、Pyright、通用 SCIP、libclang）及编译数据库读取。
+    home: [官方工具适配器, 编译数据库]
+    may_use: [base.config, program.contract, program.scip, program.runner]
+  program.verify:
+    layer: 3
+    role: 用例
+    paths: [src/codekeel/program/verify.py]
+    claim: 运行指定语言适配器并按 9 项契约校验 Program 输出与仓库只读性。
+    home: [适配器校验]
+    may_use: [base.config, program.contract, program.runner]
 
   query.view:
     layer: 3

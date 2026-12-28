@@ -35,7 +35,7 @@ from codekeel.check.upper_bound_advice import (
     MIN_CHAIN_MIDDLEMEN,
     find_upper_bound_findings,
 )
-from codekeel.config import AcceptedAdvice, CodeKeelConfig, is_cpp_path
+from codekeel.config import AcceptedAdvice, CodeKeelConfig
 from codekeel.index.depth import find_passthrough_functions
 from codekeel.output import (
     LEVEL_BUDGETS,
@@ -816,8 +816,14 @@ def _limits(rules: RuleContext, history: ChangeHistory | None) -> list[str]:
         limits.append(f"A3、A4 只看最近 {history.commits_read} 次提交{skipped}")
     if rules.config.auto_partitioned:
         limits.append("没有 codekeel.yaml，子系统按目录划分；A2、A3 的结论取决于这种划分")
-    if any(is_cpp_path(path) for path in rules.file_paths):
-        limits.append("A1、A6–A8 不检查 C/C++ 文件")
+    a1_skip = sorted({
+        n.lang for n in rules.nodes.values()
+        if n.kind == "file" and n.lang not in ("", "python", "typescript", "http")
+    })
+    if a1_skip:
+        limits.append(f"A1、A6–A8 不检查 {'、'.join('C/C++' if lg == 'cpp' else lg for lg in a1_skip)} 文件")
+    if any(facts.get("from_program") for _, facts in rules.facts_by_path.values()):
+        limits.append("A6–A8 不检查由外部工具分析的文件")
     return limits
 
 

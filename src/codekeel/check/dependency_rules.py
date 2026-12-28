@@ -9,11 +9,30 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from codekeel.adapters.graph_engine import strongly_connected_components
-from codekeel.check.model import DEPENDENCY_KINDS, IMPORT_KINDS, CheckIssue, RuleContext
+from codekeel.check.model import (
+    COMPILER_CHECKED_LANGS,
+    DEPENDENCY_KINDS,
+    IMPORT_KINDS,
+    TEST_NOTE,
+    CheckIssue,
+    RuleContext,
+)
 from codekeel.view.impact import is_test_file
 
 # 起点 -> 可直接到达的节点
 _Adjacency = dict[str, list[str]]
+# 各语言里“属于这个库”的分隔符；npm 包名可以带点（`socket.io` 不属于 `socket`），不能混用。
+_NAME_ENDS = {"python": ".", "rust": ":", "cpp": ":/", "typescript": "/", "javascript": "/"}
+
+
+def _match_forbid(name: str, forbid: list[str], lang: str) -> str | None:
+    """返回 `name` 所属的禁用库：完全同名，或后面紧跟该语言的分隔符。"""
+    ends = _NAME_ENDS.get(lang, ":/.")
+    for pkg in forbid:
+        prefix = pkg.replace("-", "_") if lang == "rust" else pkg  # Cargo.toml 里的 `a-b` 在代码里是 `a_b`
+        if name.startswith(prefix) and (len(name) == len(prefix) or name[len(prefix)] in ends):
+            return pkg
+    return None
 
 
 def check_layer_direction(ctx: RuleContext) -> Iterator[CheckIssue]:
@@ -31,15 +50,16 @@ def check_layer_direction(ctx: RuleContext) -> Iterator[CheckIssue]:
             continue
         if src_sub.layer < dst_sub.layer:
             conf = str(e["confidence"])
-            is_type_only = e["kind"] in ("import_type", "use_type")
-            sev = "warning" if (is_type_only or conf != "确定") else "error"
+            is_type_only = ctx.is_type_only(e)
+            is_test = ctx.is_tool_test(str(e["path"]), int(e["line"]))
+            sev = "info" if is_test else ("warning" if (is_type_only or conf != "确定") else "error")
             k5_src = e["path"] or e["src"]
             k5_dst = dst_sub_id
             dedup = (k5_src, k5_dst, sev)
             if dedup in seen_k5_dir:
                 continue
             seen_k5_dir.add(dedup)
-            kind_note = "（仅类型导入，降为警告）" if is_type_only else ""
+            kind_note = TEST_NOTE if is_test else ("（仅类型导入，降为警告）" if is_type_only else "")
             yield CheckIssue(
                 rule="K5",
                 code="layer_violation",
@@ -57,9 +77,9 @@ def check_layer_direction(ctx: RuleContext) -> Iterator[CheckIssue]:
 
 
 def check_forbidden_libraries(ctx: RuleContext) -> Iterator[CheckIssue]:
-    """K5：各层不得导入本层禁用的外部库。"""
-    # Forbidden external libraries per layer
-    forbidden_by_layer: dict[int, set[str]] = {}
+    """K5：各层不得引用本层禁用的外部库，名单可以写到子模块（如 `std::process`）。"""
+    # Forbidden external libraries per layer (longest name first for deterministic match)
+    forbidden_by_layer: dict[int, list[str]] = {}
     for lnum, lcfg in ctx.config.layers.items():
         pkgs: set[str] = set()
         for grp in lcfg.forbid:
@@ -67,7 +87,7 @@ def check_forbidden_libraries(ctx: RuleContext) -> Iterator[CheckIssue]:
                 pkgs.update(ctx.config.library_groups[grp])
             else:
                 pkgs.add(grp)
-        forbidden_by_layer[lnum] = pkgs
+        forbidden_by_layer[lnum] = sorted(filter(None, map(str.strip, pkgs)), key=lambda p: (-len(p), p))
 
     # Track resolved internal import lines so we don't flag repo-internal modules as external libs
     internal_imp_lines: set[tuple[str, int]] = {
@@ -82,55 +102,46 @@ def check_forbidden_libraries(ctx: RuleContext) -> Iterator[CheckIssue]:
         if sub_id is None or sub_id not in ctx.config.subsystems:
             continue
         sub_cfg = ctx.config.subsystems[sub_id]
-        forbid_pkgs = forbidden_by_layer.get(sub_cfg.layer, set()) if sub_cfg.layer is not None else set()
-        if not forbid_pkgs:
+        forbid = forbidden_by_layer.get(sub_cfg.layer, []) if sub_cfg.layer is not None else []
+        if not forbid:
             continue
 
-        for imp in facts.get("imports", ()):
-            line_no = int(imp.get("line", 0))
-            is_type_only = bool(imp.get("is_type_only", False))
-            if lang == "python":
-                if int(imp.get("level", 0)) > 0:
-                    continue
-                mod = str(imp.get("module") or "")
-                if not mod:
-                    continue
-                root_pkg = mod.split(".", 1)[0]
-                if (rel_path, line_no) in internal_imp_lines:
-                    continue
-            else:
-                mod = str(imp.get("module") or "")
-                if not mod or mod.startswith((".", "/")):
-                    continue
-                if (rel_path, line_no) in internal_imp_lines:
-                    continue
-                if mod.startswith("@"):
-                    parts = mod.split("/")
-                    root_pkg = "/".join(parts[:2]) if len(parts) >= 2 else mod
-                else:
-                    root_pkg = mod.split("/", 1)[0]
-
-            if root_pkg in forbid_pkgs:
-                sev = "warning" if is_type_only else "error"
-                dst_label = f"ext:{root_pkg}"
-                dkey = (rel_path, dst_label, sev)
-                if dkey in seen_k5_lib:
-                    continue
-                seen_k5_lib.add(dkey)
-                note = "（仅类型导入，降为警告）" if is_type_only else ""
-                yield CheckIssue(
-                    rule="K5",
-                    code="layer_violation",
-                    severity=sev,
-                    src=rel_path,
-                    dst=dst_label,
-                    message=(
-                        f"子系统 {sub_id}(L{sub_cfg.layer}) 禁止导入外部库 '{root_pkg}'{note}"
-                    ),
-                    path=rel_path,
-                    line=line_no,
-                    confidence="确定",
-                )
+        if facts.get("from_program"):
+            refs = [
+                (str(ext["name"]), int(ext["line"]), ext.get("role") == "import_type")
+                for ext in facts.get("externals", ())
+            ]
+        else:
+            refs = [
+                (mod, ln, bool(imp.get("is_type_only", False)))
+                for imp in facts.get("imports", ())
+                if (mod := str(imp.get("module") or ""))
+                and (rel_path, (ln := int(imp.get("line", 0)))) not in internal_imp_lines
+                and (int(imp.get("level", 0)) == 0 if lang == "python" else not mod.startswith((".", "/")))
+            ]
+        matches = {name: _match_forbid(name, forbid, lang) for name in {ref[0] for ref in refs}}
+        for raw_name, line_no, is_type_only in refs:
+            if (matched := matches[raw_name]) is None:
+                continue
+            is_test = ctx.is_tool_test(rel_path, line_no)
+            sev = "info" if is_test else ("warning" if is_type_only else "error")
+            dst_label = f"ext:{matched}"
+            dkey = (rel_path, dst_label, sev)
+            if dkey in seen_k5_lib:
+                continue
+            seen_k5_lib.add(dkey)
+            note = TEST_NOTE if is_test else ("（仅类型导入，降为警告）" if is_type_only else "")
+            yield CheckIssue(
+                rule="K5",
+                code="layer_violation",
+                severity=sev,
+                src=rel_path,
+                dst=dst_label,
+                message=f"子系统 {sub_id}(L{sub_cfg.layer}) 禁止导入外部库 '{matched}'{note}",
+                path=rel_path,
+                line=line_no,
+                confidence="确定",
+            )
 
 
 def _write_sinks(ctx: RuleContext) -> tuple[set[str], set[str]]:
@@ -316,13 +327,16 @@ def _runtime_file_graph(ctx: RuleContext) -> dict[str, dict[str, _Load]]:
         if e["kind"] not in ("import", "reexport") or e["confidence"] != "确定":
             continue
         src = str(e["src"])
+        if ctx.lang_of(str(e["path"])) in COMPILER_CHECKED_LANGS:
+            continue
         # 函数内导入的 src 是符号而不是文件，在这里被排除。
         if src not in ctx.nodes or ctx.nodes[src].kind != "file" or e["dst"] not in ctx.nodes:
             continue
         inits: list[str] = []
         module = ctx.nodes[e["dst"]].path
-        if ctx.facts_by_path[src][0] == "python":
-            written = [f for f in ctx.facts_by_path[src][1].get("imports", ()) if f["line"] == e["line"]]
+        lang_f, fact_d = ctx.facts_by_path.get(src, ("", {}))
+        if lang_f == "python" and not fact_d.get("from_program"):
+            written = [f for f in fact_d.get("imports", ()) if f["line"] == e["line"]]
             if written and all(f["is_script_only"] for f in written):
                 continue
             module, inits = _python_loads(ctx, e, written)
@@ -426,6 +440,8 @@ def check_private_import(ctx: RuleContext) -> Iterator[CheckIssue]:
     seen_k8: set[tuple[str, str]] = set()
     for e, src_sub, dst_sub in ctx.cross_subsystem_edges(IMPORT_KINDS):
         dst = e["dst"]
+        if ctx.lang_of(str(e["path"])) in COMPILER_CHECKED_LANGS:
+            continue
         if "::" in dst:
             sym_name = dst.split("::", 1)[1].rsplit(".", 1)[-1]
             if _is_private_symbol_name(sym_name):

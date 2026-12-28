@@ -101,7 +101,14 @@ def run_check(
     with ctx_mgr as ctx:
         all_issues = evaluate_rules(ctx.conn, ctx.config, root)
         file_paths = [str(row["path"]) for row in ctx.conn.execute("SELECT path FROM files")]
-        rule_gaps = find_rule_gaps(ctx.config, file_paths)
+        tool_langs = {
+            r["path"]: r["lang"]
+            for r in ctx.conn.execute(
+                "SELECT path, json_extract(facts_json, '$.lang') AS lang FROM file_facts"
+                " WHERE json_extract(facts_json, '$.facts.from_program')"
+            )
+        }
+        rule_gaps = find_rule_gaps(ctx.config, file_paths, tool_langs=tool_langs)
 
         external_gates_run: list[str] = []
         if with_external_gates:
@@ -136,10 +143,14 @@ def run_check(
         active_baseline = load_baseline(bl_path)
         baseline_written = 0
         baseline_pruned = 0
-        if write_baseline_flag:
+        if write_baseline_flag and not ctx.tool_failures:
             active_baseline = current_baselinable | {t for t in active_baseline if t[0] in not_run}
             baseline_written, baseline_pruned = write_baseline(bl_path, active_baseline)
-        baseline_fixed = sum(t[0] not in not_run for t in active_baseline - current_baselinable)
+        baseline_fixed = (
+            0
+            if ctx.tool_failures
+            else sum(t[0] not in not_run for t in active_baseline - current_baselinable)
+        )
 
         issues = [
             replace(
@@ -211,6 +222,7 @@ def run_check(
             split_cmp=split_cmp,
             split_suggestion=split_suggestion,
             external_gates_run=tuple(external_gates_run),
+            tool_errors=ctx.tool_failures,
             stale_warning=ctx.stale_warning,
             stale_count=ctx.stale_count,
         )

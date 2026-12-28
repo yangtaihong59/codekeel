@@ -56,6 +56,9 @@ from codekeel.index.shared_cache import (
     make_snapshot_cache_key,
     resolve_worktree_index_db_path,
 )
+from codekeel.program.graph import program_to_graph
+from codekeel.program.registry import BUILTIN, prepare_tools
+from codekeel.program.runner import ToolRun
 from codekeel.resolve.cpp import resolve_cpp_repo
 from codekeel.resolve.python import resolve_python_repo
 from codekeel.resolve.typescript import resolve_typescript_repo
@@ -67,6 +70,7 @@ def _facts_version(
     cfg: CodeKeelConfig,
     *,
     compiler_files: Sequence[tuple[str, Path]] = (),
+    tool_runs: Sequence[ToolRun] = (),
 ) -> str:
     # Configured HTTP clients and mounted compiler indexes affect the extracted/merged graph,
     # so changing either invalidates cached index state cleanly.
@@ -76,6 +80,7 @@ def _facts_version(
     if compiler_files:
         digests = [f"{kind}:{p.name}:{_sha256_file(p)[:12]}" for kind, p in compiler_files]
         parts.append("comp=" + ",".join(digests))
+    parts += [f"{run.lang}={run.tool}:{run.key}" for run in tool_runs]
     return ":".join(parts)
 
 
@@ -225,12 +230,20 @@ class IndexBuilder:
         self._scip_paths = tuple(scip_paths)
         self._clangd_paths = tuple(clangd_paths)
         self._compile_commands = compile_commands
+        self._tool_runs: list[ToolRun] = []
         self._no_cache = bool(no_cache)
         self._shared_cache = shared_cache
 
     def _scan_files(self) -> dict[str, str]:
-        rel_paths = discover_source_files(self.repo_root, include_typescript=True, include_cpp=True)
-        return {rel: _sha256_file(self.repo_root / rel) for rel in rel_paths}
+        cfg = load_config(self.repo_root, self.config_path, discovered_files=[])
+        self._tool_runs = prepare_tools(self.repo_root, cfg, self.db_path.parent)
+        by_tool = {lg for lg, ch in cfg.tools.items() if ch.use != BUILTIN}
+        raw = discover_source_files(
+            self.repo_root, include_typescript="typescript" not in by_tool, include_cpp="cpp" not in by_tool
+        )
+        rel_paths = {p for p in raw if "python" not in by_tool or not p.endswith(".py")}
+        rel_paths.update(p for run in self._tool_runs for p in run.files)
+        return {rel: _sha256_file(self.repo_root / rel) for rel in sorted(rel_paths)}
 
     def _load_config(self, rel_paths: list[str]) -> CodeKeelConfig:
         return load_config(self.repo_root, self.config_path, discovered_files=rel_paths)
@@ -274,7 +287,9 @@ class IndexBuilder:
             clangd_paths=self._clangd_paths,
             compile_commands=self._compile_commands,
         )
-        outdated = meta.get("facts_version") != _facts_version(cfg, compiler_files=compiler_files)
+        outdated = meta.get("facts_version") != _facts_version(
+            cfg, compiler_files=compiler_files, tool_runs=self._tool_runs
+        )
         modified = tuple(
             sorted(
                 p
@@ -444,7 +459,9 @@ class IndexBuilder:
         ts_parse_fn = self._ts_extractor if self._ts_extractor is not None else extract_typescript_file
         cpp_parse_fn = self._cpp_extractor if self._cpp_extractor is not None else extract_cpp_file
 
-        has_ts_files = any(is_typescript_path(p) for p in current_hashes)
+        program_files = {rel for run in self._tool_runs for rel in run.files}
+
+        has_ts_files = any(is_typescript_path(p) for p in current_hashes if p not in program_files)
         if has_ts_files and not HAS_TREE_SITTER and self._ts_extractor is None:
             msg = (
                 "CodeKeel warning: TypeScript files detected, but optional dependency "
@@ -455,7 +472,7 @@ class IndexBuilder:
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
             sys.stderr.write(msg + "\n")
 
-        has_cpp_files = any(is_cpp_path(p) for p in current_hashes)
+        has_cpp_files = any(is_cpp_path(p) for p in current_hashes if p not in program_files)
         if has_cpp_files and not HAS_TREE_SITTER_CPP and self._cpp_extractor is None:
             msg = (
                 "CodeKeel warning: C/C++ files detected, but optional dependency "
@@ -473,7 +490,7 @@ class IndexBuilder:
             clangd_paths=self._clangd_paths,
             compile_commands=self._compile_commands,
         )
-        facts_version = _facts_version(cfg, compiler_files=compiler_files)
+        facts_version = _facts_version(cfg, compiler_files=compiler_files, tool_runs=self._tool_runs)
         version_row = conn.execute("SELECT value FROM meta WHERE key = 'facts_version'").fetchone()
         # An existing index stamped with an older extractor version must re-extract cleanly;
         # a brand-new index (`version_row is None`, e.g. in a fresh worktree) can still hit shared cache.
@@ -523,6 +540,8 @@ class IndexBuilder:
         shared_keys_by_path: dict[str, tuple[str, str, str]] = {}
         if not force and cache.enabled and self._has_default_extractors():
             for rel_path, sha in current_hashes.items():
+                if rel_path in program_files:
+                    continue
                 local_hit = cached_facts.get(rel_path)
                 if local_hit is not None and local_hit[0] == sha:
                     continue
@@ -552,6 +571,8 @@ class IndexBuilder:
         shared_hits = 0
 
         for rel_path, sha in current_hashes.items():
+            if rel_path in program_files:
+                continue
             is_ts = is_typescript_path(rel_path)
             is_cpp = is_cpp_path(rel_path)
             lang = "typescript" if is_ts else ("cpp" if is_cpp else "python")
@@ -662,6 +683,23 @@ class IndexBuilder:
             cpp_class_by_qual = cpp_resolved.class_by_qual
             cpp_class_by_short = cpp_resolved.class_by_short
 
+        prog_nodes_by_id: dict[str, NodeRecord] = {}
+        for run in self._tool_runs:
+            pg = program_to_graph(
+                run.program(), lang=run.lang, tool=run.tool,
+                repo_root=self.repo_root, config=cfg, file_hashes=current_hashes,
+            )
+            for n in pg.nodes:
+                merged_nodes_by_id.setdefault(n.id, n)
+                prog_nodes_by_id[n.id] = n
+            merged_edges += pg.edges
+            merged_unresolved += pg.unresolved
+            merged_notes += pg.notes
+            merged_files += pg.files
+            all_parsed_docs |= pg.parsed_docs
+            updated_facts_json |= pg.file_facts_json
+            files_parsed += len(pg.files)
+
         # 2c. Merge compiler-grade SCIP / clangd symbol & reference indexes (`confidence='确定'`)
         compiler_merge = merge_compiler_indexes(
             self.repo_root,
@@ -679,11 +717,12 @@ class IndexBuilder:
 
         # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
         py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
+        http_nodes_by_id = {**py_nodes_by_id, **prog_nodes_by_id} if prog_nodes_by_id else py_nodes_by_id
         http_resolved = resolve_http_interfaces(
             self.repo_root,
             cfg,
             {rel: py_facts_by_path[rel].http for rel in sorted(py_facts_by_path) if py_facts_by_path[rel].http},
-            py_nodes_by_id,
+            http_nodes_by_id,
             py_resolved.edges,
             ts_facts_by_path,
             ts_nodes_by_id,
@@ -716,7 +755,15 @@ class IndexBuilder:
         merged_notes.extend(wsf_resolved.notes)
 
         final_nodes = list(merged_nodes_by_id.values())
-        merged_files.sort(key=lambda f: f.path)
+        # 失败的工具会改掉自己的键，下次查询必定重试，不必等用户改文件。
+        facts_version = _facts_version(cfg, compiler_files=compiler_files, tool_runs=self._tool_runs)
+        # 多语言后缀重叠（如 c 与 cpp 共用 .h）时按路径去重，优先保留已覆盖成功的记录。
+        dedup_files: dict[str, FileRecord] = {}
+        for rec in merged_files:
+            prev = dedup_files.get(rec.path)
+            if prev is None or (prev.parse_error is not None and rec.parse_error is None):
+                dedup_files[rec.path] = rec
+        merged_files = sorted(dedup_files.values(), key=lambda f: f.path)
 
         with conn:
             if deleted_paths:
@@ -824,5 +871,7 @@ class IndexBuilder:
             db_path=self.db_path,
             cache_stats=stats,
         )
-        snapshot_meta = (snapshot_key, len(current_hashes), facts_version, cfg.config_sha) if snapshot_key else None
+        # 工具失败的结果不进共享快照，否则工具修好以后别的工作树还会取到它。
+        storable = snapshot_key and not any(run.failed for run in self._tool_runs)
+        snapshot_meta = (snapshot_key, len(current_hashes), facts_version, cfg.config_sha) if storable else None
         return result, snapshot_meta

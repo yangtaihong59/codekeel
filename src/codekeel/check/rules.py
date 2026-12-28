@@ -22,7 +22,12 @@ from codekeel.check.dependency_rules import (
     check_private_import,
     check_write_in_read,
 )
-from codekeel.check.model import CheckIssue, RuleContext, RuleGap
+from codekeel.check.model import (
+    COMPILER_CHECKED_LANGS,
+    CheckIssue,
+    RuleContext,
+    RuleGap,
+)
 from codekeel.check.planned_rules import (
     check_already_exists,
     check_planned_layer_direction,
@@ -71,7 +76,9 @@ def evaluate_rules(
     ]
 
 
-def find_rule_gaps(config: CodeKeelConfig, file_paths: list[str]) -> list[RuleGap]:
+def find_rule_gaps(
+    config: CodeKeelConfig, file_paths: list[str], *, tool_langs: dict[str, str] | None = None
+) -> list[RuleGap]:
     """列出 K1–K8 中没有生效或只部分生效的规则。
 
     与 `_WITHOUT_YAML` 和各规则跳过“未指定”的条件对应，改动任一处时要一起核对。
@@ -103,6 +110,21 @@ def find_rule_gaps(config: CodeKeelConfig, file_paths: list[str]) -> list[RuleGa
             gaps.append(RuleGap("K6", "partial", f"{total} 个子系统中有 {without_role} 个未指定角色"))
 
     inactive = {gap.rule for gap in gaps if gap.status == "inactive"}
+    if tool_langs:
+        has_tool_store = any(
+            (s := config.subsystems.get(config.path_to_subsystem(p) or "")) and s.role == "存储"
+            for p in tool_langs
+        )
+        if has_query and "K6" not in inactive and has_tool_store:
+            gaps.append(RuleGap("K6", "partial", "由外部工具分析的存储代码只核对注释里声明的 Effects: write"))
+        if checked := sorted(COMPILER_CHECKED_LANGS & set(tool_langs.values())):
+            only_chk = set(tool_langs.values()) <= COMPILER_CHECKED_LANGS
+            status = "inactive" if len(tool_langs) == len(file_paths) and only_chk else "partial"
+            reason = f"{'、'.join(checked)} 的包内互相引用合法，私有性由编译器保证，不检查"
+            gaps += [RuleGap(rule, status, reason) for rule in ("K7", "K8")]
+            if status == "inactive":
+                inactive |= {"K7", "K8"}
+
     unowned = sum(config.path_to_subsystem(path) is None for path in file_paths)
     if unowned:
         gaps += [

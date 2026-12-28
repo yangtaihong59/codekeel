@@ -37,12 +37,14 @@ from codekeel.check.rules import (
 )
 from codekeel.config import (
     IGNORED_DIRS,
+    SCHEMA_V2,
     CodeKeelConfig,
     ConfigError,
     is_cpp_path,
     is_typescript_path,
     load_config,
     normalize_rel_path,
+    parse_config_dict,
 )
 from codekeel.index.builder import IndexBuilder
 from codekeel.index.schema import LOCK_TIMEOUT_S, open_index_db
@@ -53,7 +55,9 @@ from codekeel.output import (
     TruncatableSection,
     fit_to_budget,
 )
+from codekeel.program.registry import external_extensions
 from codekeel.view.cards import IndexContext, QueryError, QueryResult, open_fresh_index
+from codekeel.view.coverage import tool_failures_banner
 from codekeel.view.impact import is_test_file
 
 VALID_FAIL_ON: frozenset[str] = frozenset({"new", "new-errors", "all", "none"})
@@ -226,6 +230,21 @@ def _extract_declared_config_paths(raw_yaml_bytes: bytes) -> tuple[set[str], tup
     return exact, tuple(prefixes)
 
 
+def _external_tool_extensions(raw_yaml_bytes: bytes) -> tuple[str, ...]:
+    try:
+        config = parse_config_dict(yaml.safe_load(raw_yaml_bytes) or {"schema": SCHEMA_V2})
+    except (yaml.YAMLError, ConfigError):
+        return ()  # 配置写错时由随后的 K1 检查报告
+    return external_extensions(config)
+
+
+def _require_tools_ok(rev_label: str, failures: Sequence[dict[str, Any]]) -> None:
+    """任何一侧没分析成都不能对比：缺的那一侧会让旧问题看起来像新增或已消除。"""
+    if failures:
+        first = failures[0]
+        raise QueryError(f"无法对比：{rev_label} 的 {first['lang']} 代码没有分析成（{first['reason']}）")
+
+
 def _materialize_git_tree(
     repo_root: Path,
     commit_sha: str,
@@ -259,19 +278,24 @@ def _materialize_git_tree(
 
     declared_exact: set[str] = set()
     declared_dirs: set[str] = set()
+    raw_cfg = b""
     if cfg_oid is not None:
         show_cfg = _run_git(repo_root, ["cat-file", "blob", cfg_oid], text=False)
         if show_cfg.returncode == 0 and show_cfg.stdout:
-            declared_exact, declared_prefixes = _extract_declared_config_paths(show_cfg.stdout)
+            raw_cfg = show_cfg.stdout
+            declared_exact, declared_prefixes = _extract_declared_config_paths(raw_cfg)
             # Ensure directories declared in codekeel.yaml exist if they have any blob in git
             for _, rp in all_blobs:
                 for pref in declared_prefixes:
                     if rp.startswith(pref):
                         declared_dirs.add(pref.rstrip("/"))
 
+    # 外部工具还要读构建清单等文件（如各级 Cargo.toml），名单随工具而变，因此整棵树都取出来。
+    tool_exts = _external_tool_extensions(raw_cfg)
+    needs_all = any(rel_path.endswith(tool_exts) for _, rel_path in all_blobs)
     selected: list[tuple[str, str]] = []
     for oid, rel_path in all_blobs:
-        if _should_materialize_path(rel_path, explicit_config_rel) or rel_path in declared_exact:
+        if needs_all or _should_materialize_path(rel_path, explicit_config_rel) or rel_path in declared_exact:
             selected.append((oid, rel_path))
 
     for d in sorted(declared_dirs):
@@ -399,6 +423,7 @@ def _open_git_rev_context(
                 str(r["path"]) for r in conn.execute("SELECT path FROM files ORDER BY path").fetchall()
             ]
             cfg = load_config(snap_root, snap_cfg_path, discovered_files=indexed_files)
+            _require_tools_ok(commit_sha[:8], tool_failures_banner(conn)[0])
             yield (
                 IndexContext(
                     repo_root=snap_root,
@@ -961,6 +986,7 @@ def run_baseline_diff(
                     compile_commands=compile_commands,
                 ) as head_ctx:
                     head_cache_stats = head_ctx.cache_stats
+                    _require_tools_ok("工作区", head_ctx.tool_failures)
                     head_eval = _evaluate_context(
                         head_ctx,
                         rev_label="WORKTREE",

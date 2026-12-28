@@ -57,6 +57,10 @@ cpp = [
     "tree-sitter>=0.23",
     "tree-sitter-cpp>=0.23",
 ]
+# 仅使用 tools.cpp: clang 时按需安装；libclang 体积约 61 MB 且依赖平台轮子与系统头文件，不打入 all。
+clang = [
+    "libclang>=18.1",
+]
 all = [
     "tree-sitter>=0.23",
     "tree-sitter-typescript>=0.23",

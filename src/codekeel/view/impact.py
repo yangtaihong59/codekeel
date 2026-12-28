@@ -13,6 +13,7 @@ from typing import Any
 from codekeel.config import CodeKeelConfig
 from codekeel.index.rollup import NodeLookup
 from codekeel.index.schema import NodeRecord, row_to_node
+from codekeel.view import coverage
 
 _PORT_SIG_RE = re.compile(r"\b(Protocol|ABC)\b")
 _CALL_SEPARATOR_RE = re.compile(r"\.|->|::")
@@ -21,6 +22,7 @@ _MAX_SQL_CONDITIONS = 200
 _DIRECT_SIG_EDGE_KINDS: frozenset[str] = frozenset(
     {"call", "import", "import_type", "reexport", "inherit", "implement", "register", "consume"}
 )
+_VALUE_USER_EDGE_KINDS = frozenset({"use_type", "read"})
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,7 @@ class ImpactReport:
     advice: str
     has_invariant: bool
     invariant_caveat: str
+    uncovered_files: tuple[dict[str, str], ...] = ()
 
     @property
     def signature_test_file_count(self) -> int:
@@ -89,6 +92,7 @@ class ImpactReport:
                 "count": self.unresolved_count,
                 "locations": list(self.unresolved_locations),
             },
+            "uncovered_files": list(self.uncovered_files),
             "severity": self.severity,
             "advice": self.advice,
             "has_invariant": self.has_invariant,
@@ -117,6 +121,7 @@ def find_unresolved_calls(
     target_names: set[str],
     *,
     from_ids: set[str] = frozenset(),
+    langs: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """List unresolved calls that may reach `target_ids`, plus every one made inside `from_ids`.
 
@@ -124,6 +129,10 @@ def find_unresolved_calls(
     and sends the reader to `trace`, so the two must never disagree. Production code comes first
     because a missed production call is what breaks a change.
     """
+    skip_paths: set[str] = set()
+    if langs is not None:
+        q = "SELECT id, lang FROM nodes WHERE kind = 'file'"
+        skip_paths = {p for p, lg in conn.execute(q) if lg and lg not in langs}
     # Let SQLite drop most rows: a large C++ repository has hundreds of thousands of them. The
     # patterns may let extra rows through (`_` is a wildcard), so each row is still checked below.
     conditions = ["src = ?"] * len(from_ids) + ["called_name LIKE ?"] * len(target_names)
@@ -138,6 +147,8 @@ def find_unresolved_calls(
         params,
     ).fetchall():
         called_name = row["called_name"] or ""
+        if row["src"] not in from_ids and row["path"] in skip_paths:
+            continue
         if row["src"] not in from_ids and _CALL_SEPARATOR_RE.split(called_name)[-1] not in target_names:
             try:
                 candidates = json.loads(row["candidates"]) if row["candidates"] else []
@@ -242,10 +253,11 @@ def _classify_severity(
     sig_file_count: int,
     sig_subsystem_count: int,
     unresolved_count: int,
+    uncovered_count: int = 0,
 ) -> tuple[str, str]:
     if sig_file_count > 10 or sig_subsystem_count >= 3:
         return "大", "先加兼容接口，再分批迁移"
-    if sig_file_count <= 3 and sig_subsystem_count <= 1 and unresolved_count == 0:
+    if sig_file_count <= 3 and sig_subsystem_count <= 1 and unresolved_count == 0 and uncovered_count == 0:
         return "小", "一次改完"
     return "中", "改前核对全部调用点"
 
@@ -295,11 +307,13 @@ def compute_impact(
 
     # Rule 1: direct callers, importers, or inheritors
     if target.kind == "subsystem":
+        sub_kinds = _DIRECT_SIG_EDGE_KINDS | _VALUE_USER_EDGE_KINDS
         for edge in _edges_into(conn, descendants):
-            if edge["src"] not in descendants and edge["kind"] in (_DIRECT_SIG_EDGE_KINDS | {"use_type", "read"}):
+            if edge["src"] not in descendants and edge["kind"] in sub_kinds:
                 add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "direct")
     else:
-        direct_kinds = _DIRECT_SIG_EDGE_KINDS | ({"read"} if target.kind == "const" else set())
+        skip = {"use_type"} if target.kind in ("class", "type", "port", "interface") else set()
+        direct_kinds = (_DIRECT_SIG_EDGE_KINDS | _VALUE_USER_EDGE_KINDS) - skip
         for edge in _edges_into(conn, {target.id}):
             if edge["src"] != target.id and edge["kind"] in direct_kinds:
                 add_site(edge["src"], edge["path"], edge["line"], edge["kind"], "direct")
@@ -332,7 +346,11 @@ def compute_impact(
     sig_subsystems = tuple(sorted({s.subsystem for s in sorted_sites if s.subsystem}))
 
     # 3. `无法判定` — unresolved calls that may reach the target
-    unresolved_matches = find_unresolved_calls(conn, *possible_callee_scope(lookup, target))
+    langs = coverage.target_languages(conn, target)
+    unresolved_matches = find_unresolved_calls(conn, *possible_callee_scope(lookup, target), langs=langs)
+    uncovered_files = coverage.relevant_unanalyzed_files(conn, target, internal_files, is_test_file)
+    q_err = "SELECT 1 FROM files WHERE path = ? AND parse_error LIKE '未覆盖%'"
+    own_err = bool(target.path and conn.execute(q_err, (target.path,)).fetchone())
 
     # 4. Invariant check (Section 5.5 caveat)
     has_invariant = (
@@ -341,7 +359,9 @@ def compute_impact(
         ).fetchone()
         is not None
     )
-    severity, advice = _classify_severity(len(sig_files), len(sig_subsystems), len(unresolved_matches))
+    severity, advice = _classify_severity(
+        len(sig_files), len(sig_subsystems), len(unresolved_matches), len(uncovered_files) + int(own_err)
+    )
     return ImpactReport(
         target_id=target.id,
         internal_files=internal_files,
@@ -359,6 +379,7 @@ def compute_impact(
             if has_invariant
             else ""
         ),
+        uncovered_files=uncovered_files,
     )
 
 

@@ -34,6 +34,7 @@ from codekeel.output import (
     TruncatableSection,
     fit_to_budget,
 )
+from codekeel.view import coverage
 from codekeel.view.cards import IndexContext, QueryError, QueryResult, load_all_nodes
 from codekeel.view.impact import (
     find_unresolved_calls,
@@ -973,8 +974,9 @@ def impact_query(
         ids, names = possible_callee_scope(lookup, tnode)
         unresolved_target_ids |= ids
         unresolved_target_names |= names
+    target_langs = {nodes[f].lang for f in target_files if f in nodes} or None
     unresolved_calls = (
-        find_unresolved_calls(ctx.conn, unresolved_target_ids, unresolved_target_names)
+        find_unresolved_calls(ctx.conn, unresolved_target_ids, unresolved_target_names, langs=target_langs)
         if (unresolved_target_ids or unresolved_target_names)
         else []
     )
@@ -987,6 +989,13 @@ def impact_query(
             tlist,
         ).fetchall():
             parse_errors.append({"path": str(r["path"]), "error": str(r["parse_error"])})
+    listed = {pe["path"] for pe in parse_errors}
+    for tnode in target_nodes:
+        for item in coverage.relevant_unanalyzed_files(ctx.conn, tnode, target_files, is_test_file):
+            if item["path"] not in listed:
+                listed.add(item["path"])
+                parse_errors.append(item)
+    error_lines, error_label = coverage.format_trace_errors(parse_errors)
 
     # Module boundaries for all affected subsystems
     modules_info = [_module_boundary_info(sid, ctx.config) for sid in sorted(affected_subsystems)]
@@ -1012,7 +1021,7 @@ def impact_query(
     if impacted_prod_files > 10 or len(impacted_subs) >= 3 or bridges_out:
         severity = "大"
         advice = "跨多个模块或含跨语言桥接，先核验边界契约并跑全关联回归测试"
-    elif impacted_prod_files <= 3 and len(impacted_subs) <= 1 and not unresolved_calls:
+    elif impacted_prod_files <= 3 and len(impacted_subs) <= 1 and not unresolved_calls and error_label != "未分析":
         severity = "小"
         advice = "局部影响，改后运行关联回归测试即可"
     else:
@@ -1085,7 +1094,7 @@ def impact_query(
     for alert in lessons_selection.over_limit_modules:
         lesson_lines.append(f"  [收敛提醒] {alert['recommendation']}")
     blind_lines = [
-        *(f"  解析失败：{pe['path']} ({pe['error']})" for pe in parse_errors),
+        *error_lines,
         *(f"  {format_unresolved_site(u)}  ({u['reason']})" for u in unresolved_calls[:8]),
     ]
 
@@ -1180,7 +1189,7 @@ def impact_query(
         sections.append(
             TruncatableSection(
                 key="blind_spots",
-                header=f"盲区（无法判定 {len(unresolved_calls)}，解析失败 {len(parse_errors)}）",
+                header=f"盲区（无法判定 {len(unresolved_calls)}，{error_label} {len(parse_errors)}）",
                 items=blind_lines,
                 follow_up="codekeel impact --json",
                 priority=2,

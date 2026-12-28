@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from codekeel.check.model import DEPENDENCY_KINDS, CheckIssue, RuleContext
+from codekeel.check.model import DEPENDENCY_KINDS, TEST_NOTE, CheckIssue, RuleContext
 from codekeel.config import SCHEMA_V2, VALID_ROLES, normalize_rel_path
 from codekeel.lessons import load_and_validate_lessons
 
@@ -264,8 +264,10 @@ def check_may_use(ctx: RuleContext) -> Iterator[CheckIssue]:
             continue
         if dst_sub not in sub_cfg.may_use:
             conf = str(e["confidence"])
-            is_type_only = e["kind"] in ("import_type", "use_type")
-            sev = "error" if (conf == "确定" and not is_type_only) else "warning"
+            is_test = ctx.is_tool_test(str(e["path"]), int(e["line"]))
+            is_err = conf == "确定" and not ctx.is_type_only(e)
+            sev = "info" if is_test else ("error" if is_err else "warning")
+            note = TEST_NOTE if is_test else ""
             key = (src_sub, dst_sub, sev)
             if key in seen_may_use:
                 continue
@@ -276,7 +278,7 @@ def check_may_use(ctx: RuleContext) -> Iterator[CheckIssue]:
                 severity=sev,
                 src=src_sub,
                 dst=dst_sub,
-                message=f"子系统 {src_sub} 实际依赖 {dst_sub}，但未在 may_use 中声明（{e['path']}:{e['line']}）",
+                message=f"子系统 {src_sub} 实际依赖 {dst_sub}，但未在 may_use 中声明（{e['path']}:{e['line']}）{note}",
                 path=str(e["path"]),
                 line=int(e["line"]),
                 confidence=conf,

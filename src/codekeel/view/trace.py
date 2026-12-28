@@ -13,8 +13,8 @@ from codekeel.output import (
     SOURCE_DATA_NOTICE,
     TruncatableSection,
     fit_to_budget,
-    sanitize_source_text,
 )
+from codekeel.view import coverage
 from codekeel.view.cards import IndexContext, QueryResult, load_all_nodes
 from codekeel.view.impact import (
     find_unresolved_calls,
@@ -154,12 +154,17 @@ def _collect_blind_spots(
     """
     target_ids: set[str] = set()
     target_names: set[str] = set()
+    in_langs: set[str] | None = set()
     lookup = NodeLookup(conn)
     for node_id in expanded_in & nodes.keys():
         ids, names = possible_callee_scope(lookup, nodes[node_id])
         target_ids |= ids
         target_names |= names
-    unresolved_list = find_unresolved_calls(conn, target_ids, target_names, from_ids=traversed_out)
+        nl = coverage.target_languages(conn, nodes[node_id])
+        in_langs = None if (in_langs is None or nl is None) else (in_langs | nl)
+    unresolved_list = find_unresolved_calls(
+        conn, target_ids, target_names, from_ids=traversed_out, langs=in_langs if expanded_in else None
+    )
 
     traversed_paths = sorted({nodes[nid].path for nid in all_traversed if nid in nodes and nodes[nid].path})
     parse_errors: list[dict[str, str]] = []
@@ -170,6 +175,12 @@ def _collect_blind_spots(
             traversed_paths,
         ).fetchall():
             parse_errors.append({"path": r["path"], "error": r["parse_error"]})
+    if expanded_in:
+        by_path = {pe["path"]: pe for pe in parse_errors}
+        for node_id in expanded_in & nodes.keys():
+            for u in coverage.relevant_unanalyzed_files(conn, nodes[node_id], is_test=is_test_file):
+                by_path.setdefault(u["path"], u)
+        parse_errors = sorted(by_path.values(), key=lambda pe: (is_test_file(pe["path"]), pe["path"]))
 
     return unresolved_list, parse_errors
 
@@ -217,17 +228,22 @@ def trace_query(
     nodes = load_all_nodes(ctx.conn)
     parents, levels = build_parent_map(ctx.conn)
 
-    placeholders = ",".join("?" for _ in TRACE_EDGE_KINDS)
+    by_tool = coverage.by_tool(ctx.conn, target.path)
+    query_kinds = (*TRACE_EDGE_KINDS, "use_type", "read") if by_tool else TRACE_EDGE_KINDS
+    placeholders = ",".join("?" for _ in query_kinds)
     rows = ctx.conn.execute(
         f"SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE kind IN ({placeholders})",
-        TRACE_EDGE_KINDS,
+        query_kinds,
     ).fetchall()
 
     in_edges: dict[str, list[sqlite3.Row]] = {}
     out_edges: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
-        in_edges.setdefault(r["dst"], []).append(r)
-        out_edges.setdefault(r["src"], []).append(r)
+        kind, dst_node = r["kind"], nodes.get(r["dst"])
+        if kind in TRACE_EDGE_KINDS or (dst_node and dst_node.kind in ("function", "method", "const")):
+            in_edges.setdefault(r["dst"], []).append(r)
+            if kind in TRACE_EDGE_KINDS or (kind != "read" and dst_node and dst_node.kind != "const"):
+                out_edges.setdefault(r["src"], []).append(r)
 
     in_hops: list[TraceHop] = []
     out_hops: list[TraceHop] = []
@@ -275,8 +291,12 @@ def trace_query(
     )
 
     empty_line = "  无"
+    in_empty_line = empty_line
     if target.kind == "subsystem":
         empty_line = f"  子系统本身没有调用链；它的连接见 codekeel orient {target.id}"
+        in_empty_line = empty_line
+    elif by_tool and (parse_errors or unresolved_list):
+        in_empty_line = "  已分析文件中无入向调用（见下方盲区，不能排除调用）"
 
     sections: list[TruncatableSection] = []
     if direction in ("both", "in"):
@@ -287,7 +307,7 @@ def trace_query(
                 items=[_format_hop_line(h) for h in in_hops],
                 follow_up=f"codekeel trace {target.id} --in --depth 1",
                 priority=3,
-                empty_line=empty_line,
+                empty_line=in_empty_line,
                 item_unit="条入向边",
             )
         )
@@ -304,16 +324,14 @@ def trace_query(
             )
         )
 
-    blind_lines: list[str] = []
-    for pe in parse_errors:
-        blind_lines.append(f"  解析失败：{pe['path']} ({sanitize_source_text(pe['error'])})")
+    blind_lines, pe_header = coverage.format_trace_errors(parse_errors)
     for u in unresolved_list:
         blind_lines.append(f"  {format_unresolved_site(u)}  ({u['reason']})")
     if blind_lines:
         sections.append(
             TruncatableSection(
                 key="blind_spots",
-                header=f"盲区（无法判定 {len(unresolved_list)}，解析失败 {len(parse_errors)}）",
+                header=f"盲区（无法判定 {len(unresolved_list)}，{pe_header} {len(parse_errors)}）",
                 items=blind_lines,
                 follow_up=full_blind_spot_command(target.id, direction, clamped_depth),
                 priority=1,

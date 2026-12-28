@@ -159,6 +159,27 @@ class AcceptedAdvice:
 
 
 @dataclass(frozen=True)
+class ToolConfig:
+    """`codekeel.yaml` 里一种语言选用的分析工具及附加设置。"""
+
+    use: str
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+DEFAULT_TOOL_NAMES: dict[str, str] = {
+    "rust": "rust-analyzer",
+    "python": "builtin",
+    "cpp": "builtin",
+    "typescript": "builtin",
+}
+
+
+def default_tools() -> dict[str, ToolConfig]:
+    """未写 `tools:` 段时的默认工具映射。"""
+    return {lang: ToolConfig(use=tool) for lang, tool in DEFAULT_TOOL_NAMES.items()}
+
+
+@dataclass(frozen=True)
 class CodeKeelConfig:
     schema: str = SCHEMA_V2
     thesis: str = ""
@@ -172,6 +193,7 @@ class CodeKeelConfig:
     openapi: str | None = None
     wsf_bridge: bool | None = None
     adapters: AdaptersConfig = field(default_factory=AdaptersConfig)
+    tools: dict[str, ToolConfig] = field(default_factory=default_tools)
     test_mappings: tuple[TestMappingConfig, ...] = ()
     verification_rules: tuple[VerificationRuleConfig, ...] = ()
     lessons_path: str | None = None
@@ -251,6 +273,71 @@ def _parse_adapters(raw: Any) -> AdaptersConfig:
         dependency_cruiser=dependency_cruiser,
         dependency_cruiser_config=dependency_cruiser_config,
     )
+
+
+def normalize_extensions(raw: Any, field_name: str = "extensions") -> tuple[str, ...]:
+    """校验并规范化文件后缀列表，统一补齐前导点号。"""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise TypeError(f"字段 '{field_name}' 必须是非空字符串列表")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise TypeError(f"字段 '{field_name}' 中的后缀必须是字符串，收到 {item!r}")
+        cleaned = item.strip()
+        if not cleaned or cleaned == "." or "/" in cleaned or "\\" in cleaned:
+            raise ValueError(f"字段 '{field_name}' 包含非法后缀 {item!r}")
+        if not cleaned.startswith("."):
+            cleaned = "." + cleaned
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    if not normalized:
+        raise ValueError(f"字段 '{field_name}' 不能为空列表")
+    return tuple(normalized)
+
+
+def _parse_tools(raw: Any) -> dict[str, ToolConfig]:
+    """解析 `tools:` 段并在默认映射上覆盖；工具名存在性留到选型阶段校验以保持底层无反向依赖。"""
+    tools = default_tools()
+    if raw is None:
+        return tools
+    if not isinstance(raw, dict):
+        raise ConfigError("'tools' must be a mapping")
+
+    for raw_lang, spec in raw.items():
+        if not isinstance(raw_lang, str) or not raw_lang.strip():
+            raise ConfigError(f"Tool language key must be a non-empty string, got {raw_lang!r}")
+        lang = raw_lang.strip().lower()
+        if any(bad in lang for bad in ("/", "\\", "..")) or any(ch.isspace() for ch in lang):
+            raise ConfigError(f"Tool language key contains invalid characters: {raw_lang!r}")
+
+        if isinstance(spec, str):
+            use = spec.strip()
+            if not use:
+                raise ConfigError(f"tools.{lang} must be a non-empty tool name")
+            options: dict[str, Any] = {}
+        elif isinstance(spec, dict):
+            raw_use = spec.get("use")
+            if not isinstance(raw_use, str) or not raw_use.strip():
+                raise ConfigError(f"tools.{lang} mapping must define a non-empty 'use' tool name")
+            use = raw_use.strip()
+            options = {str(k): v for k, v in spec.items() if k != "use"}
+            if "extensions" in options and options["extensions"] is not None:
+                try:
+                    options["extensions"] = list(
+                        normalize_extensions(options["extensions"], f"tools.{lang}.extensions")
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ConfigError(str(exc)) from exc
+        else:
+            raise ConfigError(
+                f"tools.{lang} must be a tool name string or a mapping with 'use', got {type(spec).__name__}"
+            )
+
+        tools[lang] = ToolConfig(use=use, options=options)
+
+    return tools
 
 
 def _parse_test_mappings(raw: Any) -> tuple[TestMappingConfig, ...]:
@@ -472,6 +559,7 @@ def parse_config_dict(
         openapi=openapi,
         wsf_bridge=wsf_bridge,
         adapters=_parse_adapters(data.get("adapters")),
+        tools=_parse_tools(data.get("tools")),
         test_mappings=_parse_test_mappings(data.get("test_mappings")),
         verification_rules=_parse_verification_rules(data.get("verification_rules")),
         lessons_path=lessons_path,
@@ -485,6 +573,13 @@ TS_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".mts", ".cts")
 CPP_HEADER_EXTENSIONS: tuple[str, ...] = (".h", ".hpp", ".hh", ".hxx", ".ipp", ".inl")
 CPP_SOURCE_EXTENSIONS: tuple[str, ...] = (".c", ".cc", ".cpp", ".cxx")
 CPP_EXTENSIONS: tuple[str, ...] = CPP_HEADER_EXTENSIONS + CPP_SOURCE_EXTENSIONS
+RUST_EXTENSIONS: tuple[str, ...] = (".rs",)
+KNOWN_LANGUAGE_EXTENSIONS: dict[str, tuple[str, ...]] = {
+    "python": (".py",),
+    "typescript": TS_EXTENSIONS,
+    "cpp": CPP_EXTENSIONS,
+    "rust": RUST_EXTENSIONS,
+}
 
 
 def is_typescript_path(rel_path: str) -> bool:
@@ -502,13 +597,17 @@ def is_cpp_path(rel_path: str) -> bool:
     return rel_path.endswith(CPP_EXTENSIONS)
 
 
-def discover_source_files(
-    repo_root: Path,
-    *,
-    include_typescript: bool = True,
-    include_cpp: bool = True,
+def discover_files_by_extensions(
+    repo_root: Path, extensions: Sequence[str], *, for_tool: bool = False
 ) -> list[str]:
-    """Return sorted repo-relative POSIX paths for all non-ignored Python, TS, and C/C++ files."""
+    """按后缀列出未忽略的源文件。
+
+    `for_tool`：交给外部工具的文件。`src/build/` 可能是源码模块，只跳过仓库根的 `build/`；
+    另外跳过 Cargo 的 `target/` 和其他带 `CACHEDIR.TAG` 的缓存目录。
+    """
+    suffixes = tuple(extensions)
+    if not suffixes:
+        return []
     root = repo_root.resolve()
     results: list[str] = []
 
@@ -523,18 +622,36 @@ def discover_source_files(
                 if root not in resolved.parents and resolved != root:
                     continue
             if entry.is_dir():
-                if name in IGNORED_DIRS or name.endswith(".egg-info") or (entry / "pyvenv.cfg").is_file():
+                nested_build = for_tool and name == "build" and current != root
+                if (
+                    (name in IGNORED_DIRS and not nested_build)
+                    or name.endswith(".egg-info")
+                    or (entry / "pyvenv.cfg").is_file()
+                    or (for_tool and (name == "target" or (entry / "CACHEDIR.TAG").is_file()))
+                    or (nested_build and (entry / "CMakeCache.txt").is_file())
+                ):
                     continue
                 _walk(entry)
-            elif entry.is_file() and (
-                name.endswith(".py")
-                or (include_typescript and name.endswith(TS_EXTENSIONS))
-                or (include_cpp and name.endswith(CPP_EXTENSIONS))
-            ):
+            elif entry.is_file() and name.endswith(suffixes):
                 results.append(entry.relative_to(root).as_posix())
 
     _walk(root)
     return results
+
+
+def discover_source_files(
+    repo_root: Path,
+    *,
+    include_typescript: bool = True,
+    include_cpp: bool = True,
+) -> list[str]:
+    """Return sorted repo-relative POSIX paths for all non-ignored Python, TS, and C/C++ files."""
+    suffixes: list[str] = [".py"]
+    if include_typescript:
+        suffixes.extend(TS_EXTENSIONS)
+    if include_cpp:
+        suffixes.extend(CPP_EXTENSIONS)
+    return discover_files_by_extensions(repo_root, suffixes)
 
 
 def discover_python_files(repo_root: Path) -> list[str]:

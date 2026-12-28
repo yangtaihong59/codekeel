@@ -129,11 +129,65 @@ codekeel lessons list --module extract  # 按模块前缀筛选教训
 | `A7` | 上界 | 多层直线转交链 | Ousterhout Pass-Through Chain；Fowler Middle Man | 生产调用图上连续 `>= 3` 跳（含 `>= 2` 个非边界单进单出、零实质分支的中间跳板），极大链去重归并 | 中间节点承担跨线程调度、权限拦截或协议边界转换 |
 | `A8` | 上界 | 只服务一处的碎片文件 | Ousterhout Classitis / Over-Fragmentation | 非边界非入口超小逻辑文件（有效代码 `<= 40` 行、公开符号 `<= 2` 个）仅被同子系统唯一上游依赖，且合并后 `<= 320` 行（低于 `A5` 阈值 `400` 行防震荡） | 承载独立演进概念、隔离重依赖，或即将被同子系统其他文件复用 |
 
+## 分析工具
+
+“定义在哪里、谁用到了谁”由分析工具回答，CodeKeel 在它的结果上做分层检查、影响面与架构建议。Python、TypeScript 与 C/C++ 默认用自带的 `builtin`，Rust 默认用官方的 `rust-analyzer`。每种语言用哪个工具由 `codekeel.yaml` 的 `tools:` 段决定，换工具只改一行：
+
+```yaml
+tools:
+  rust: rust-analyzer
+  python: pyright        # 默认 builtin；改为 pyright 即改用 scip-python
+  cpp: clang             # 默认 builtin；改为 clang 即改用 libclang + compile_commands.json
+  typescript: builtin
+  go:                    # 任意带 SCIP 索引器的语言可零代码接入
+    use: scip
+    command: [scip-go, --output, "{output}"]
+    extensions: [.go]
+```
+
+| 工具名 | 语言 | 需要安装 | 分析不到的部分 |
+| --- | --- | --- | --- |
+| `rust-analyzer` | Rust（默认） | `cargo`；`rustup component add rust-analyzer rust-src` | `build.rs` 和过程宏生成的代码、当前平台或默认 feature 之外的 `#[cfg]` 代码 |
+| `pyright` | Python | Node.js；`npm install -g @sourcegraph/scip-python`（实测 0.6.8） | 没有类型信息的动态调用、当前平台之外的分支 |
+| `clang` | C/C++ | `pip install -e ".[clang]"`；项目的 `compile_commands.json` | 不在 `compile_commands.json` 里的源文件、未启用的 `#ifdef` 分支、模板里要到实例化才知道的调用 |
+| `scip` | 任意有 SCIP 索引器的语言 | 该语言的索引器，如 `scip-go` | 取决于索引器 |
+| `builtin` | Python、TypeScript、C/C++（默认） | Python 无需安装；TypeScript 需 `.[ts]`，C/C++ 需 `.[cpp]` | 需要类型推断才能确定的调用；C/C++ 不展开宏 |
+
+分析不到的部分都会标出来：整个文件没分析的记为“未分析”，单处调用定不下来的记为“无法判定”。已知的例外：已分析的函数内部，被 `#[cfg]` 关掉的代码段有时标不出来，只在那里用到的函数会显示为没有调用方（下表“漏标”一列，约千分之零点五）。
+
+接入其他工具有两种方式：该语言有 SCIP 索引器时只写上面这样的配置，不用写代码；没有时写一个小的 Python 包。步骤与接口见 [ADAPTERS.md](ADAPTERS.md)。接好后运行 `codekeel adapter-check <语言>`，逐项检查结果是否符合约定。
+
+### 使用外部工具的注意事项
+
+- **只读**：不运行被分析项目的代码。`rust-analyzer` 的 `build.rs` 与过程宏固定关闭，不能打开。
+- **工具失败时**：`codekeel check` 报“没有检查成”并返回退出码 `1`，不会当作通过，也不会改写基线。
+- **Rust 工作区**：只分析根 workspace 和默认 feature；没有接入 workspace 的目录（如 `fuzz/`）记为未分析。其他 feature 用 `tools.rust.features` 指定。
+- **C/C++ 编译数据库**：默认在仓库根和 `build/` 下找 `compile_commands.json`，也可用 `tools.cpp.compile_commands` 指定。提示缺少内置头文件时，按提示安装，或设置 `tools.cpp.resource_dir`。
+- **从 `builtin` 换到 `clang`**：节点编号通常不变。例外是用宏写命名空间的项目（如 `fmt` 的 `FMT_BEGIN_NAMESPACE`）：`builtin` 看不到这层命名空间，换过去后编号会多出前缀，`codekeel.yaml` 里写到的名字要跟着改，`codekeel check` 会逐个指出。
+- **`diff --base`**：旧版本的 Rust 代码也要完整分析一遍，第一次会慢，之后用共享缓存。任何一侧没有分析成时直接报“无法对比”。`compile_commands.json` 没有提交进 Git 的 C/C++ 项目选用 `clang` 时不能对比。
+- **`advise` 与 `impact`**：`A6-A8` 不检查外部工具分析的文件；`impact` 不推荐 `cargo test` 命令，Rust 的单元测试写在源文件里，需要自己选。
+- **平台**：以上工具只在 Linux 上实测过，macOS 和 Windows 尚未验证。
+
+### 实测耗时与准确度
+
+在 AMD Ryzen 9 9950X、30 GB 内存的 Linux 容器里实测（Python 3.12，Rust 1.101.0）。大型 Rust 仓库首次分析要 1 分多钟、接近 6 GB 内存；改动任何一个 Rust 文件都会重新分析全部 Rust 代码；没有改动时直接用缓存。
+
+| Rust 仓库 | 首次 | 无改动再查 | 内存峰值 | 漏标（有人用却显示没有） | 抽查 300 条依赖，连错的 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ripgrep` | 5.9 s | 0.2 s | 1.2 GB | 9 / 1,872 | 0 / 300 |
+| `gitui` | 5.8 s | 0.2 s | 1.9 GB | 0 / 2,085 | 0 / 300 |
+| `axum` | 13.3 s | 0.2 s | 2.8 GB | 3 / 1,195 | 0 / 300 |
+| `helix` | 14.5 s | 0.3 s | 2.0 GB | 5 / 3,893 | 0 / 300 |
+| `zellij` | 80.5 s | 1.7 s | 5.7 GB | 7 / 19,454 | 0 / 300 |
+| `ruff`（约 88 万行） | 66.8 s | 2.5 s | 5.8 GB | 2 / 25,629 | 0 / 300 |
+
+Python `pyright`（`scip-python 0.6.8`）在同一台机器上冷运行约 3 到 10 秒（如 `click` 3.0 s、`rich` 8.3 s、CodeKeel 自身 10.0 s），慢于 `builtin`（0.6 到 1.2 s），60 条随机边源码核对 60/60 正确；C++ `clang` 在 `fmt` 上 60 条随机边源码核对 60/60 正确。
+
 ## 连接可信度四档标记
 
 | 标记 | 来源 | 复核方式 |
 | --- | --- | --- |
-| `确定` | 定义、导入、本类直接调用、明确跨界注册或挂载的 `SCIP` / `clangd` 索引 | 可直接作为边界裁决依据 |
+| `确定` | 定义、导入、本类直接调用、明确跨界注册、挂载的 `SCIP` / `clangd` 索引，或外部分析工具给出的结果 | 可直接作为边界裁决依据 |
 | `推断` | 类型注解、成员字段类型或构造赋值 | 重构前抽查关键分支 |
 | `声明` | 函数备注中的 `Dispatches:` 标签 | 依赖 `K4` 校验目标存在性 |
 | `无法判定` | 多态分派、无类型接收者或运行期动态拼接名称 | 看到无调用方时先查盲区列表，再结合 LSP 或文本搜索复核 |
@@ -164,6 +218,7 @@ codekeel check --with-external-gates              # 联合运行 Tach 与 depend
 codekeel --scip index.scip orient <目标>          # 挂载 SCIP 索引查询
 codekeel --compile-commands build/compile_commands.json check
 codekeel notes --todo --limit 20                  # 按跨子系统调用方列出待补备注符号
+codekeel adapter-check rust                       # 检查某语言的分析工具能否正常工作
 codekeel cache status                             # 查看跨工作树共享缓存命中与体积
 codekeel cache clean                              # 清理共享缓存
 ```
@@ -235,6 +290,7 @@ src/codekeel/
 ├── adapters/        # 开源引擎适配层（rustworkx、SCIP/clangd、Tach/dependency-cruiser）
 ├── extract/         # 单文件只读静态提取（Python AST、TypeScript、C/C++、HTTP 桥、备注标签）
 ├── resolve/         # 全仓跨文件边解析、可信度分级与无法判定盲区记录
+├── program/         # 外部分析工具：统一格式、适配器（rust-analyzer、Pyright、Clang、SCIP）与连图
 ├── index/           # SQLite 增量索引、跨工作树共享缓存、五级折叠与模块深度统计
 ├── check/           # K1-K8 规则、待建预检、原生基线 diff、基线锁与 A1-A8 诊断
 ├── view/            # L0-L4 卡片、PageRank 定位、调用链追踪与 impact 影响面

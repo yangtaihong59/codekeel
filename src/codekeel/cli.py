@@ -26,6 +26,8 @@ from codekeel.output import (
     fit_json_to_budget,
     is_regular_file_stream,
 )
+from codekeel.program.adapter import ToolError
+from codekeel.program.verify import check_adapter, render_report
 from codekeel.repos import RepoLookupError, RepoRegistry, RepoSecurityError
 from codekeel.serve import run_serve
 from codekeel.service import CodeKeelQueryService
@@ -371,6 +373,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = subparsers.add_parser("mcp", help="启动 stdio JSON-RPC 2.0 MCP 服务")
     _add_common_options(p_mcp, is_subparser=True)
 
+    # adapter-check
+    p_adapter = subparsers.add_parser("adapter-check", help="运行指定语言的适配器并按契约校验其 Program 输出")
+    _add_common_options(p_adapter, is_subparser=True)
+    p_adapter.add_argument("lang", help="目标语言名称（如 rust、python、go 或第三方适配器语言）")
+
     return parser
 
 
@@ -446,6 +453,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 readonly_index=bool(args.readonly_index),
             )
             return EXIT_OK
+
+        if args.command == "adapter-check":
+            report = check_adapter(args.repo, args.lang, config_path=args.config)
+            if args.json:
+                emit_output(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                emit_output(render_report(report))
+            return EXIT_OK if report.ok else EXIT_CHECK_FAILED
 
         service = _make_service(args)
         if args.command == "orient":
@@ -573,7 +588,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OutputLimitExceededError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return EXIT_OUTPUT_LIMIT
-    except (QueryError, ConfigError, RepoSecurityError, RepoLookupError, FileNotFoundError, OSError, ValueError) as exc:
+    except (
+        QueryError,
+        ConfigError,
+        ToolError,
+        RepoSecurityError,
+        RepoLookupError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return EXIT_ERROR
 

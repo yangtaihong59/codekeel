@@ -39,6 +39,7 @@ class CheckReport:
     stale_count: int
     split_suggestion: SplitSuggestion | None = None
     external_gates_run: tuple[str, ...] = ()
+    tool_errors: tuple[dict[str, Any], ...] = ()
 
     @property
     def new_errors(self) -> list[CheckIssue]:
@@ -58,7 +59,7 @@ class CheckReport:
 
     @property
     def exit_code(self) -> int:
-        return 1 if self.new_errors else 0
+        return 1 if (self.new_errors or self.tool_errors) else 0
 
 
 def _issue_line(issue: CheckIssue) -> str:
@@ -130,7 +131,9 @@ def render_check_report(report: CheckReport) -> QueryResult:
             *_split_suggestion_section(report.split_suggestion),
         ],
         suffix_lines=[
-            "下一步  修复新增错误后重新运行 codekeel check" if report.exit_code else "结论  已生效的规则未发现新增错误"
+            "下一步  先按上方工具提示修复环境或配置，再重新运行 codekeel check"
+            if report.tool_errors
+            else ("下一步  修复新增错误后重新运行 codekeel check" if report.exit_code else "结论  已生效的规则未发现新增错误")
         ],
     )
     data: dict[str, Any] = {
@@ -159,6 +162,7 @@ def render_check_report(report: CheckReport) -> QueryResult:
         "split_comparison": report.split_cmp.to_dict() if report.split_cmp is not None else None,
         "split_suggestion": report.split_suggestion.to_dict() if report.split_suggestion is not None else None,
         "external_gates_run": list(report.external_gates_run),
+        "tool_errors": list(report.tool_errors),
         "provenance": SOURCE_DATA_NOTICE,
         "stale_count": report.stale_count,
         "stale_warning": report.stale_warning,
@@ -178,10 +182,11 @@ def render_check_report(report: CheckReport) -> QueryResult:
 
 def _prefix_lines(report: CheckReport) -> list[str]:
     lines = [report.stale_warning] if report.stale_warning else []
+    label = "没有检查成（工具运行失败）" if report.tool_errors else f"检查{'失败' if report.exit_code else '通过'}"
     lines += [
         SOURCE_DATA_NOTICE,
         (
-            f"CodeKeel 检查{'失败' if report.exit_code else '通过'}："
+            f"CodeKeel {label}："
             f"新增错误 {len(report.new_errors)} | 基线存量 {len(report.baselined_errors)} | "
             f"警告 {len(report.warnings)} | 提示 {len(report.infos)}"
         ),

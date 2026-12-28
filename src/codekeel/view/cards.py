@@ -37,6 +37,7 @@ from codekeel.output import (
     sanitize_source_text,
     truncate_utf8,
 )
+from codekeel.view import coverage
 from codekeel.view.impact import (
     ImpactReport,
     compute_impact,
@@ -53,6 +54,13 @@ _CALLER_KIND_RANK: dict[str, int] = {
     "register": 3,
     "consume": 4,
     "use_type": 5,
+}
+_IMPORT_EDGE_KINDS = frozenset({"import", "import_type", "reexport"})
+_TYPE_CALLER_KINDS = frozenset({"call", "implement", "inherit", "register", "use_type"})
+_FN_CALLER_KINDS = frozenset({"call", "register"})
+_DEFAULT_CALLER_KINDS = {
+    "class": _TYPE_CALLER_KINDS, "type": _TYPE_CALLER_KINDS, "port": _TYPE_CALLER_KINDS,
+    "const": frozenset({"read"}), "function": _FN_CALLER_KINDS, "method": _FN_CALLER_KINDS,
 }
 _FLOW_EDGE_KINDS: frozenset[str] = frozenset(
     {"call", "register", "provide", "consume", "implement"}
@@ -85,6 +93,7 @@ class IndexContext:
     stale_count: int
     stale_warning: str | None
     db_path: Path
+    tool_failures: tuple[dict[str, Any], ...] = ()
     cache_stats: CacheStats | None = None
 
 
@@ -203,6 +212,9 @@ def open_fresh_index(
             config = load_config(root, config_path, discovered_files=indexed_files)
         except Exception as exc:
             raise QueryError(f"加载配置失败：{exc}") from exc
+        tool_failures, banner = coverage.tool_failures_banner(conn)
+        if banner:
+            stale_warning = f"{banner}\n{stale_warning}" if stale_warning else banner
         yield IndexContext(
             repo_root=root,
             conn=conn,
@@ -210,6 +222,7 @@ def open_fresh_index(
             stale_count=stale_count,
             stale_warning=stale_warning,
             db_path=builder.db_path,
+            tool_failures=tool_failures,
             cache_stats=cache_stats,
         )
     finally:
@@ -801,7 +814,7 @@ def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) 
 
     ext_use_sites: dict[str, set[tuple[str, str, int]]] = {s.id: set() for s in public_symbols}
     all_use_sites: dict[str, set[tuple[str, str, int]]] = {s.id: set() for s in public_symbols}
-    use_kinds = {"call", "import", "inherit", "implement", "use_type", "register", "consume", "read"}
+    use_kinds = {"call", "import", "inherit", "implement", "use_type", "register", "consume", "read", "import_type"}
 
     for e in all_edges:
         if e["kind"] not in use_kinds:
@@ -854,7 +867,11 @@ def render_l2(ctx: IndexContext, sub_id: str, *, namesakes: Sequence[str] = ()) 
     used_by = [e for e in sub_rolled.cross_edges if e.dst == sub_id]
     uses = [e for e in sub_rolled.cross_edges if e.src == sub_id]
 
-    used_by_str = " | ".join(f"{e.src} {e.width}" for e in used_by) if used_by else "无"
+    ext_un = () if used_by else coverage.relevant_unanalyzed_files(conn, sub_node, sub_file_set)
+    used_by_str = (
+        " | ".join(f"{e.src} {e.width}" for e in used_by) if used_by
+        else (f"已分析文件中无（{coverage.unanalyzed_note(ext_un, '使用方')}）" if ext_un else "无")
+    )
     uses_str = " | ".join(f"{e.dst} {e.width}" for e in uses) if uses else "无"
 
     # Internal file-to-file connections (L2 rollup internal_only)
@@ -1170,7 +1187,7 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
                         "via": e["via"],
                     }
                 )
-            elif e["kind"] in ("import", "reexport"):
+            elif e["kind"] in _IMPORT_EDGE_KINDS:
                 incoming_imports.append(
                     {
                         "src": e["src"],
@@ -1298,7 +1315,10 @@ def render_l3(ctx: IndexContext, file_path: str) -> QueryResult:
             items=incoming_lines,
             follow_up=f"codekeel trace {first_sym} --in",
             priority=3,
-            empty_line="  无",
+            empty_line=(
+                f"  已分析文件中无进文件调用（{coverage.unanalyzed_note(file_impact.uncovered_files)}）"
+                if file_impact.uncovered_files else "  无"
+            ),
             max_items=12,
             item_unit="条进文件调用",
         ),
@@ -1419,15 +1439,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             if cleaned and cleaned not in effects:
                 effects.append(cleaned)
 
-    # Incoming callers (cross-subsystem first, up to 8 displayed)
-    if node.kind in ("class", "type", "port"):
-        caller_kinds = {"call", "implement", "inherit", "register", "consume", "use_type"}
-    elif node.kind == "const":
-        caller_kinds = {"read", "import", "reexport"}
-    elif node.kind in ("http", "wsf_type", "wsf_script"):
-        caller_kinds = {"provide", "consume"}
-    else:
-        caller_kinds = {"call", "register", "consume"}
+    # 收录指向本符号的所有使用边（含传函数当值、读常量等）；除常量外，纯导入边只在文件无其它引用时补入。
     in_rows = conn.execute(
         "SELECT src, dst, kind, confidence, path, line, via FROM edges WHERE dst = ?",
         (node.id,),
@@ -1440,22 +1452,21 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             continue
         src_node = lookup.get(r["src"])
         src_sub = lookup.ancestor(r["src"], 1) if src_node is not None else "unassigned"
-        is_cross_sub = src_sub != sub_id
         entry = {
             "src": r["src"],
             "src_name": _short_symbol_label(r["src"]),
             "src_subsystem": src_sub,
-            "cross_subsystem": is_cross_sub,
+            "cross_subsystem": src_sub != sub_id,
             "kind": r["kind"],
             "confidence": r["confidence"],
             "path": r["path"] or (src_node.path if src_node else ""),
             "line": int(r["line"]),
             "via": r["via"],
         }
-        if r["kind"] in caller_kinds:
-            callers_raw.append(entry)
-        elif r["kind"] in ("import", "reexport"):
+        if r["kind"] in _IMPORT_EDGE_KINDS and node.kind != "const":
             import_only_raw.append(entry)
+        else:
+            callers_raw.append(entry)
 
     # Include import/reexport references from files that have no direct call edge
     # (e.g., callback passing or package re-exports) so callers are never invisible.
@@ -1491,10 +1502,11 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             f"测试 {len(test_callers)} 处，{len(test_caller_files)} 个文件）"
         )
 
+    default_kinds = _DEFAULT_CALLER_KINDS.get(node.kind, frozenset())
     caller_lines: list[str] = []
     for c in listed_callers:
         via_suffix = f" [via {c['via']}]" if c["via"] else ""
-        kind_suffix = f" ({c['kind']})" if c["kind"] in ("import", "reexport", "provide", "consume") else ""
+        kind_suffix = "" if c["kind"] in default_kinds else f" ({c['kind']})"
         caller_lines.append(
             f"  {c['path']}:{c['line']}  {c['src_name']}  {c['confidence']}{kind_suffix}{via_suffix}"
         )
@@ -1630,10 +1642,12 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
         if impact.unresolved_count > 0
         else ""
     )
+    uncov_note = coverage.unanalyzed_note(impact.uncovered_files)
+    uncovered_clause = f"；{uncov_note}" if listed_callers and uncov_note else ""
     sig_impact_line = (
         f"  改签名    {len(impact.signature_sites)} 个调用点，"
         f"{_signature_file_counts(impact)}，"
-        f"{len(impact.signature_subsystems)} 个子系统{unres_clause}"
+        f"{len(impact.signature_subsystems)} 个子系统{unres_clause}{uncovered_clause}"
     )
     severity_line = f"  评级      {impact.severity}（{impact.advice}）"
     impact_lines = ["影响面", internal_line, sig_impact_line, severity_line]
@@ -1668,10 +1682,9 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
             items=caller_lines,
             follow_up=f"codekeel trace {node.id} --in",
             priority=4,
-            empty_line=(
-                f"  无生产调用方；查看测试调用方：codekeel trace {node.id} --in"
-                if test_callers
-                else "  无"
+            empty_line=coverage.empty_callers_line(
+                node.id, bool(test_callers),
+                impact.unresolved_count if coverage.by_tool(conn, node.path) else 0, impact.uncovered_files,
             ),
             max_items=8,
             item_unit="个调用方",
@@ -1756,6 +1769,7 @@ def render_l4(ctx: IndexContext, node_id: str) -> QueryResult:
                 for r in out_unres
             ],
             "incoming_unresolved_count": impact.unresolved_count,
+            "uncovered_files": list(impact.uncovered_files),
         },
         "provenance": SOURCE_DATA_NOTICE,
         "stale_count": ctx.stale_count,
@@ -1799,9 +1813,10 @@ def render_compact_preview(ctx: IndexContext, node: NodeRecord) -> list[str]:
             else ""
         )
         unres_str = f"；无法判定 {impact.unresolved_count}" if impact.unresolved_count > 0 else ""
+        uncov_str = f"；同语言 {len(impact.uncovered_files)} 个文件未分析" if impact.uncovered_files else ""
         lines.append(
             f"  影响  评级 {impact.severity}；改签名 {_signature_file_counts(impact)}/{len(impact.signature_subsystems)} 个子系统"
-            f"；相关测试 {len(impact.related_test_files)} 个{test_str}{unres_str}"
+            f"；相关测试 {len(impact.related_test_files)} 个{test_str}{unres_str}{uncov_str}"
         )
     elif node.kind == "file":
         lines.append(f"  文件  {node.path}:1-{node.line_end}  {format_summary(node.summary, max_bytes=100)}")

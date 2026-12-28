@@ -161,8 +161,9 @@ codekeel lessons check
 
 ## 工具分工与实测边界
 
-CodeKeel 聚焦跨语言依赖缝合（Python、TypeScript、C/C++）、业务分层门禁、图论破环拆分与改码前影响面，不替代编译器语言服务或单语言导入墙：
+CodeKeel 聚焦跨语言依赖缝合（Python、TypeScript、C/C++）、Rust 分析、业务分层门禁、图论破环拆分与改码前影响面，不替代编译器语言服务或单语言导入墙：
 
+- **每种语言用哪个分析工具可以自己选**：Rust 由官方 `rust-analyzer` 分析（需先运行 `rustup component add rust-analyzer rust-src`）；Python 可改用 `Pyright`，C/C++ 可改用 `Clang`，在 `codekeel.yaml` 的 `tools:` 段改一行即可，也能接入自己的工具，见[分析工具](docs/REFERENCE.md#分析工具)。
 - **符号级精确跳转与重命名**：优先使用编译器 LSP 或 `Serena`，也可通过 `--scip` 或 `--compile-commands` 将 `SCIP` 与 `clangd` 索引挂载进 CodeKeel，把跨文件边升级为 `确定`。
 - **单语言包级导入白名单**：已有 `Tach`（Python）或 `dependency-cruiser`（JS/TS）配置时，运行 `codekeel check --with-external-gates` 汇总到同一份检查报告。
 - **配对评测与动态盲区**：在 20 个真实历史提交任务的配对评测中（每组 40 次，详见 [docs/benchmarks/NEON_PAIRED_EVALUATION.md](docs/benchmarks/NEON_PAIRED_EVALUATION.md)），接入 CodeKeel 后首次修改前读入量中位数下降 28.7%（20 题中 19 题更少，配对检验 `p < 0.001`），验收通过率为 33/40（对照组 34/40），未达预设 30% 门槛。未挂载 `SCIP` 或 `clangd` 时，无类型接收者与动态拼接调用会如实列入 `无法判定` 盲区，不做静默猜测。
@@ -170,6 +171,7 @@ CodeKeel 聚焦跨语言依赖缝合（Python、TypeScript、C/C++）、业务�
 ## 文档导航
 
 - [docs/REFERENCE.md](docs/REFERENCE.md)：`codekeel.yaml` 与 `lessons.yaml` 完整配置、`K1-K8` 规则、`A1-A8` 上下界诊断、MCP、CI 与 Marglot 接入及本地开发验证。
+- [docs/ADAPTERS.md](docs/ADAPTERS.md)：接入其他语言或其他分析工具的步骤与接口。
 - [docs/DESIGN_V2.md](docs/DESIGN_V2.md)：五层地图数据模型、边权守恒折叠与备注标签规范。
 - [docs/benchmarks/NEON_PAIRED_EVALUATION.md](docs/benchmarks/NEON_PAIRED_EVALUATION.md)：20 题真实提交配对评测方法、原始结果与局限说明。
 - [skills/codekeel/SKILL.md](skills/codekeel/SKILL.md)：面向编码代理的默认工作流技能文件。

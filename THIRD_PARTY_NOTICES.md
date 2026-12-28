@@ -66,13 +66,14 @@ The following libraries are declared in `pyproject.toml` under
 ## 3. Optional Language Parser Dependencies (Not Bundled)
 
 The following libraries are declared under `[project.optional-dependencies]`
-(`ts`, `cpp`, `all`) and installed only when explicitly requested:
+(`ts`, `cpp`, `clang`, `all`) and installed only when explicitly requested:
 
 | Package | Version Spec | License | Copyright / Attribution | Upstream Repository |
 | --- | --- | --- | --- | --- |
 | `tree-sitter` | `>=0.23` | `MIT` | Copyright (c) 2019 Max Brunsfeld, GitHub | <https://github.com/tree-sitter/py-tree-sitter> |
 | `tree-sitter-typescript` | `>=0.23` | `MIT` | Copyright (c) 2017 Max Brunsfeld | <https://github.com/tree-sitter/tree-sitter-typescript> |
 | `tree-sitter-cpp` | `>=0.23` | `MIT` | Copyright (c) 2014 Max Brunsfeld | <https://github.com/tree-sitter/tree-sitter-cpp> |
+| `libclang` | `>=18.1` | `Apache-2.0` | Python package by Tao He; bundles libclang from the LLVM Project | <https://github.com/sighingnow/libclang> |
 
 ---
 

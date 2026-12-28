@@ -28,7 +28,11 @@ CodeKeel 从代码中提取一张**从系统到单个函数、逐级展开的连
 3. **没有备注也能用。** 备注提高质量，但不是使用前提。
 4. **先证明有用，再加功能。** 第 9 节的对比试验不通过，就不继续加规则。
 
-### 1.3 第一版不做
+### 1.3 架构决定：语言解析交给官方工具，原有解析保留为 `builtin`
+
+宏展开、类型推断、跨包解析这些事，每种语言的官方工具已经做对了，龙骨重写一遍既做不全也维护不起，因此**不再自行解析新语言**。语言层的“定义在哪里、谁用到了谁”交由各语言自己的官方工具（Rust 默认 `rust-analyzer`，Python 可选 `pyright`/`scip-python`，C/C++ 可选 `clang`/`libclang`，其他语言通过通用 `use: scip` 或 `codekeel.adapters` 第三方包接入），经由固定中间格式 `Program` 与 `Adapter` 协议接入；龙骨专注分层边界、影响面、五级地图与架构建议。原有基于 Python `ast` 与 `tree-sitter` 的解析作为名为 `builtin` 的工具保留，仍是 Python、TypeScript 与 C/C++ 的默认选项且结果不变；用户可在 `codekeel.yaml` 的 `tools:` 段按语言一行切换。
+
+### 1.4 第一版不做
 
 抽象度与主序列距离、修改热点、共变分析、盲审、多仓库界面、自动重构。工具不执行、不导入被分析的代码。
 
@@ -107,7 +111,7 @@ CREATE TABLE files (path TEXT PRIMARY KEY, sha TEXT, parse_error TEXT);
 | `reexport` | 重导出 | `index.ts`、`__init__.py` |
 | `call` | 调用函数或构造对象 | `f(x)` |
 | `inherit` / `implement` | 继承类 / 实现端口 | `class A(Port)` |
-| `use_type` | 签名中使用某类型 | `def f(b: Batch)` |
+| `use_type` | 签名中使用某类型，或外部工具记录的值引用（如函数当回调传入、常量引用） | `def f(b: Batch)`、`map(parse, xs)` |
 | `read` / `write` | 读写已登记的存储对象 | 读写主库 |
 | `register` | 通过注册表或回调连接 | `registry.add(f)` |
 | `provide` / `consume` | 提供 / 使用跨语言接口 | 后端路由 / 前端请求 |
@@ -116,7 +120,7 @@ CREATE TABLE files (path TEXT PRIMARY KEY, sha TEXT, parse_error TEXT);
 
 | 标记 | 判定条件 |
 | --- | --- |
-| `确定` | 本地定义、明确导入、`self` 上的本类方法 |
+| `确定` | 本地定义、明确导入、`self` 上的本类方法，或官方分析工具（`rust-analyzer` / `pyright` / `clang` / `scip`）直接给出的符号引用 |
 | `推断` | 由参数注解、构造赋值、字段类型或返回注解推得 |
 | `声明` | 来自备注中的 `Dispatches`，代码无法直接证明 |
 
@@ -233,6 +237,7 @@ TypeScript 仓库在 `tsdoc.json` 中登记 `@why`、`@invariant`、`@effects`�
 | `codekeel check [--since <提交>]` | 运行第 7 节的规则；加 `--since` 时，另提示函数体已改而备注未改的函数 |
 | `codekeel notes --todo` | 列出应补备注的函数 |
 | `codekeel init` | 根据目录生成待人工修改的 `codekeel.yaml` |
+| `codekeel adapter-check <语言>` | 运行该语言配置的分析工具适配器，按 9 项契约校验 `Program` 输出与仓库只读性 |
 
 CLI 和 MCP 使用同一实现。所有命令支持 `--json`。超过各层上限时，按重要性截断，写明省略数量和继续查看的命令。任何输出都不得超过 32 KiB；写入普通文件时不受此限。
 
@@ -378,6 +383,7 @@ flows:
 - **`library_groups`**：每层引用同一份分组，避免 v1 中第 2 层漏掉 `subprocess`、`httpx` 等库。
 - **`flows`**：把 L0 的主流程绑定到真实函数。工具检查相邻步骤之间是否存在调用路径，找不到就标“未证实”。
 - **`may_use`**：替代自由文本 `takes` / `gives`。实际依赖由工具提取；只有写了该字段的子系统才核对差异，老项目可逐个启用。
+- **`tools`**：可选，按语言一行指定分析工具（默认 `rust: rust-analyzer`，`python / cpp / typescript: builtin`），详见 [docs/ADAPTERS.md](ADAPTERS.md)。
 
 ### 6.1 角色
 
@@ -432,6 +438,7 @@ v1 的 `评估` 并入 `查询`，`编译` 并入 `适配`，因为它们没有�
   - 层号未指定：K5 不检查这些子系统。角色未指定：K6 无法认出查询子系统和写操作。
   - 不属于任何子系统的文件不受 K5、K6、K8 检查。
   - 配置已写全、只是没有查询子系统时，K6 没有可查的对象，不算未生效。
+  - 由外部工具分析的语言：编译器本身允许包内互相引用并保证私有性的语言（如 Rust），K7 与 K8 不重复检查并标为未生效/部分生效；外部工具分析的 `存储` 代码，K6 只核对注释中声明的 `Effects: write`（标为部分生效）。
 - 首次接入时，用 `--write-baseline` 把 K5–K8 的存量问题写入基线。之后新增即失败。
 - 不带 `--write-baseline` 的检查不改动基线，只提示有几条已修复。边改边查时问题可能只是临时消失，自动移除会让它恢复后变成新增错误。
 - `--write-baseline` 按当前结果重写基线：移除已修复的条目，也会记入现有的新增错误。没有运行的规则，其条目原样保留。
@@ -614,13 +621,14 @@ A1 在三个仓库里都没有触发：原样转交的公开函数确实很少�
 
 ```text
 codekeel/
-├── pyproject.toml            # Python >= 3.11；PyYAML；可选 [ts]
+├── pyproject.toml            # Python >= 3.11；PyYAML、rustworkx；可选 [ts] [cpp] [clang]
 ├── src/codekeel/
+│   ├── program/              # Program 事实、Adapter 协议、通用 SCIP、官方工具适配器、校验与连图
 │   ├── index/                # 存储、增量更新、逐层汇总
-│   ├── extract/              # python.py、typescript.py、notes.py、http.py
-│   ├── resolve/              # 导入、调用、重导出解析
+│   ├── extract/              # builtin 单文件提取：python.py、typescript.py、cpp.py、notes.py、http.py
+│   ├── resolve/              # builtin 导入、调用、重导出解析
 │   ├── view/                 # 五层输出、orient、trace、影响面
-│   ├── check/                # 8 条规则与基线
+│   ├── check/                # 8 条规则与基线、A1-A8 架构建议
 │   ├── cli.py
 │   ├── mcp_server.py
 │   └── marglot_plugin/       # 最后实现
