@@ -55,6 +55,7 @@ from codekeel.output import (
     TruncatableSection,
     fit_to_budget,
 )
+from codekeel.program.adapter import ToolError
 from codekeel.program.registry import external_extensions
 from codekeel.view.cards import IndexContext, QueryError, QueryResult, open_fresh_index
 from codekeel.view.coverage import tool_failures_banner
@@ -233,9 +234,9 @@ def _extract_declared_config_paths(raw_yaml_bytes: bytes) -> tuple[set[str], tup
 def _external_tool_extensions(raw_yaml_bytes: bytes) -> tuple[str, ...]:
     try:
         config = parse_config_dict(yaml.safe_load(raw_yaml_bytes) or {"schema": SCHEMA_V2})
-    except (yaml.YAMLError, ConfigError):
-        return ()  # 配置写错时由随后的 K1 检查报告
-    return external_extensions(config)
+        return external_extensions(config)
+    except (yaml.YAMLError, ConfigError, ToolError):
+        return ()  # 配置或适配器写错时由随后的 K1/工具检查报告
 
 
 def _require_tools_ok(rev_label: str, failures: Sequence[dict[str, Any]]) -> None:
@@ -290,12 +291,16 @@ def _materialize_git_tree(
                     if rp.startswith(pref):
                         declared_dirs.add(pref.rstrip("/"))
 
-    # 外部工具还要读构建清单等文件（如各级 Cargo.toml），名单随工具而变，因此整棵树都取出来。
+    # 外部工具还要读构建清单等文件（如各级 Cargo.toml），名单随工具而变，因此除忽略目录外整棵树都取出来。
     tool_exts = _external_tool_extensions(raw_cfg)
     needs_all = any(rel_path.endswith(tool_exts) for _, rel_path in all_blobs)
     selected: list[tuple[str, str]] = []
     for oid, rel_path in all_blobs:
-        if needs_all or _should_materialize_path(rel_path, explicit_config_rel) or rel_path in declared_exact:
+        if (
+            (needs_all and not _is_ignored_rel_path(rel_path))
+            or _should_materialize_path(rel_path, explicit_config_rel)
+            or rel_path in declared_exact
+        ):
             selected.append((oid, rel_path))
 
     for d in sorted(declared_dirs):
@@ -459,7 +464,14 @@ def _evaluate_context(
     if scope in ("all", "check"):
         issues = evaluate_rules(ctx.conn, ctx.config, ctx.repo_root)
         file_paths = [str(r["path"]) for r in ctx.conn.execute("SELECT path FROM files")]
-        rule_gaps = find_rule_gaps(ctx.config, file_paths)
+        tool_langs = {
+            str(r["path"]): str(r["lang"])
+            for r in ctx.conn.execute(
+                "SELECT path, json_extract(facts_json, '$.lang') AS lang FROM file_facts"
+                " WHERE json_extract(facts_json, '$.facts.from_program')"
+            )
+        }
+        rule_gaps = find_rule_gaps(ctx.config, file_paths, tool_langs=tool_langs)
         if with_external_gates:
             ext_res = run_external_gates(ctx.repo_root, ctx.config)
             issues.extend(

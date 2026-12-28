@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from codekeel.config import CodeKeelConfig
-from codekeel.extract.cpp import CppFileFacts
+from codekeel.extract.cpp import (
+    HAS_TREE_SITTER_CPP,
+    CppFileFacts,
+    CppUtScriptAliasFact,
+    CppUtScriptClassFact,
+    CppUtScriptMethodFact,
+    CppWsfTypeRegFact,
+    extract_cpp_file,
+)
 from codekeel.index.schema import EdgeRecord, NodeRecord, NoteRecord, UnresolvedRecord
 
 _WSF_TYPE_TOKEN_RE = re.compile(r"\b(WSF_[A-Z0-9_]{3,})\b")
@@ -93,6 +102,191 @@ _UTSCRIPT_INDICATORS: tuple[str, ...] = (
     "end_script",
     "on_update",
 )
+_CPP_WSF_INDICATORS: tuple[str, ...] = (
+    "WSF_",
+    "UT_DEFINE_SCRIPT_METHOD",
+    "SetClassName",
+    "AddMethod",
+    "AddStaticMethod",
+    "AddCoreType",
+    "make_unique",
+    "make_shared",
+)
+_CPP_WSF_REG_RE = re.compile(
+    r'\b(AddCoreType|Add)\s*\(\s*"(WSF_[A-Z0-9_]{3,})"\s*,\s*([^;]+?)\)',
+    re.DOTALL,
+)
+_CPP_MAKE_UNIQUE_RE = re.compile(r"\b(?:make_unique|make_shared)\s*<\s*([A-Za-z_][A-Za-z0-9_:]*)\s*>")
+_CPP_NEW_TYPE_RE = re.compile(r"\bnew\s+([A-Za-z_][A-Za-z0-9_:]*)")
+_CPP_UT_MACRO_6_RE = re.compile(
+    r"\b(UT_DEFINE_SCRIPT_METHOD(?:_NOCHECK|_NO_ARG_CHECK)?)\s*\(\s*"
+    r"([A-Za-z0-9_:]+)\s*,\s*([A-Za-z0-9_:*&\s]+?)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*"
+    r"(\d+)\s*,\s*\"([^\"]*)\"\s*,\s*\"([^\"]*)\"\s*\)",
+    re.DOTALL,
+)
+_CPP_UT_MACRO_5_RE = re.compile(
+    r"\b(UT_DEFINE_SCRIPT_METHOD(?:_NOCHECK|_NO_ARG_CHECK)?_EXT)\s*\(\s*"
+    r"([A-Za-z0-9_:*&\s]+?)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*"
+    r"(\d+)\s*,\s*\"([^\"]*)\"\s*,\s*\"([^\"]*)\"\s*\)",
+    re.DOTALL,
+)
+_CPP_SCRIPT_MAKE_RE = re.compile(
+    r'\b(?:make_unique|make_shared)\s*<\s*([A-Za-z0-9_:]*Script[A-Za-z0-9_]*Class)\s*>\s*\(\s*"([^"]+)"'
+)
+_CPP_ADD_METHOD_RE = re.compile(
+    r'\b(?:AddMethod|AddStaticMethod)\s*\(\s*(?:(?:[A-Za-z0-9_:]*::)?make_unique|new)\s*<?\s*([A-Za-z0-9_:]+)\s*>?\s*\(\s*"([^"]+)"'
+)
+_CPP_SET_CLASS_NAME_RE = re.compile(r'\bSetClassName\s*\(\s*"([^"]+)"\s*\)')
+
+
+def _line_at_offset(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def extract_cpp_wsf_facts(file_path: Path, rel_path: str, sha: str) -> CppFileFacts | None:
+    """Lightweight extraction of AFSIM WSF/UtScript bridge facts for external-tool C/C++ files."""
+    if not file_path.is_file():
+        return None
+    try:
+        raw = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not any(marker in raw for marker in _CPP_WSF_INDICATORS):
+        return None
+
+    if HAS_TREE_SITTER_CPP:
+        full = extract_cpp_file(file_path, rel_path, sha)
+        if not (full.wsf_type_regs or full.ut_script_classes or full.ut_script_aliases or full.ut_script_methods):
+            return None
+        return CppFileFacts(
+            path=rel_path,
+            sha=sha,
+            wsf_type_regs=full.wsf_type_regs,
+            ut_script_classes=full.ut_script_classes,
+            ut_script_aliases=full.ut_script_aliases,
+            ut_script_methods=full.ut_script_methods,
+        )
+
+    # Pure-Python fallback when tree-sitter-cpp is not installed (e.g. codekeel[clang]-only setups)
+    wsf_regs: list[CppWsfTypeRegFact] = []
+    ut_classes: list[CppUtScriptClassFact] = []
+    ut_aliases: list[CppUtScriptAliasFact] = []
+    ut_methods: list[CppUtScriptMethodFact] = []
+
+    for m in _CPP_WSF_REG_RE.finditer(raw):
+        reg_fn, wsf_type, arg2 = m.group(1), m.group(2), m.group(3)
+        if not _WSF_TYPE_TOKEN_RE.fullmatch(wsf_type):
+            continue
+        cm = _CPP_MAKE_UNIQUE_RE.search(arg2) or _CPP_NEW_TYPE_RE.search(arg2)
+        concrete = cm.group(1).strip() if cm else None
+        wsf_regs.append(CppWsfTypeRegFact(wsf_type, concrete, reg_fn, None, _line_at_offset(raw, m.start())))
+
+    for m in _CPP_UT_MACRO_6_RE.finditer(raw):
+        macro_name, raw_cls, obj_type, mid, cnt, ret, args = m.groups()
+        cpp_cls = raw_cls.rsplit("::", 1)[-1].strip()
+        ut_methods.append(
+            CppUtScriptMethodFact(
+                macro_name=macro_name,
+                cpp_class=cpp_cls,
+                cpp_obj_type=" ".join(obj_type.split()),
+                method_id=mid,
+                arg_count=int(cnt),
+                ret_type=ret,
+                arg_types=args,
+                scope_qualname=f"{cpp_cls}::{mid}",
+                line=_line_at_offset(raw, m.start()),
+            )
+        )
+
+    for m in _CPP_UT_MACRO_5_RE.finditer(raw):
+        macro_name, obj_type, mid, cnt, ret, args = m.groups()
+        obj_clean = " ".join(obj_type.split())
+        cpp_cls = obj_clean.rsplit("::", 1)[-1].strip()
+        ut_methods.append(
+            CppUtScriptMethodFact(
+                macro_name=macro_name,
+                cpp_class=cpp_cls,
+                cpp_obj_type=obj_clean,
+                method_id=mid,
+                arg_count=int(cnt),
+                ret_type=ret,
+                arg_types=args,
+                scope_qualname=f"{cpp_cls}::{mid}",
+                line=_line_at_offset(raw, m.start()),
+            )
+        )
+
+    for m in _CPP_SCRIPT_MAKE_RE.finditer(raw):
+        ut_classes.append(
+            CppUtScriptClassFact(
+                cpp_class=m.group(1).rsplit("::", 1)[-1],
+                script_name=m.group(2),
+                line=_line_at_offset(raw, m.start()),
+            )
+        )
+
+    # Best-effort class context for SetClassName / AddMethod in fallback mode
+    class_hdrs = [(m.start(), m.group(1)) for m in re.finditer(r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\b", raw)]
+    ctor_hdrs = [(m.start(), m.group(1)) for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)::\1\s*\(", raw)]
+    scope_markers = sorted((*class_hdrs, *ctor_hdrs))
+
+    def _enclosing_cls(pos: int) -> str | None:
+        hit = None
+        for mp, cname in scope_markers:
+            if mp <= pos:
+                hit = cname
+            else:
+                break
+        return hit
+
+    for m in _CPP_SET_CLASS_NAME_RE.finditer(raw):
+        if cls_name := _enclosing_cls(m.start()):
+            ut_classes.append(CppUtScriptClassFact(cls_name, m.group(1), _line_at_offset(raw, m.start())))
+
+    for m in _CPP_ADD_METHOD_RE.finditer(raw):
+        cls_name = _enclosing_cls(m.start())
+        cpp_mid = m.group(1).rsplit("::", 1)[-1]
+        alias = m.group(2)
+        if cls_name and alias and alias != cpp_mid:
+            ut_aliases.append(CppUtScriptAliasFact(cls_name, cpp_mid, alias, _line_at_offset(raw, m.start())))
+
+    if not (wsf_regs or ut_classes or ut_aliases or ut_methods):
+        return None
+    return CppFileFacts(
+        path=rel_path,
+        sha=sha,
+        wsf_type_regs=tuple(wsf_regs),
+        ut_script_classes=tuple(ut_classes),
+        ut_script_aliases=tuple(ut_aliases),
+        ut_script_methods=tuple(ut_methods),
+    )
+
+
+def build_cpp_wsf_node_maps(
+    cpp_nodes: Mapping[str, NodeRecord],
+) -> tuple[dict[tuple[str, str], str], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Derive `(scope_to_node_id, class_by_qual, class_by_short)` from Program-produced C/C++ nodes."""
+    scope_to_node_id: dict[tuple[str, str], str] = {}
+    qual_map: dict[str, list[str]] = {}
+    short_map: dict[str, list[str]] = {}
+    for nid, n in sorted(cpp_nodes.items()):
+        if "::" not in nid or not n.path:
+            continue
+        raw_qual = nid.split("::", 1)[1]
+        base_qual = raw_qual.split("#", 1)[0]
+        if n.kind in ("function", "method", "class", "port"):
+            for cand_qual in (raw_qual, base_qual, base_qual.replace(".", "::"), base_qual.replace("::", ".")):
+                scope_to_node_id.setdefault((n.path, cand_qual), nid)
+        if n.kind in ("class", "port"):
+            norm_qual = base_qual.replace(".", "::")
+            qual_map.setdefault(norm_qual, []).append(nid)
+            short = norm_qual.rsplit("::", 1)[-1]
+            short_map.setdefault(short, []).append(nid)
+    return (
+        scope_to_node_id,
+        {k: tuple(v) for k, v in qual_map.items()},
+        {k: tuple(v) for k, v in short_map.items()},
+    )
 
 
 @dataclass(frozen=True)
@@ -285,8 +479,39 @@ def resolve_wsf_bridge(
     # ------------------------------------------------------------------
     # 1. C++ Producers: `wsf_type:<WSF_TYPE_NAME>`
     # ------------------------------------------------------------------
+    if cpp_facts_by_path and cpp_nodes:
+        p_scope, p_qual, p_short = build_cpp_wsf_node_maps(cpp_nodes)
+        if p_scope:
+            cpp_scope_to_node_id = {**p_scope, **cpp_scope_to_node_id}
+        if p_qual:
+            merged_qual = dict(cpp_class_by_qual)
+            for k, v in p_qual.items():
+                merged_qual[k] = tuple(dict.fromkeys((*merged_qual.get(k, ()), *v)))
+            cpp_class_by_qual = merged_qual
+        if p_short:
+            merged_short = dict(cpp_class_by_short)
+            for k, v in p_short.items():
+                merged_short[k] = tuple(dict.fromkeys((*merged_short.get(k, ()), *v)))
+            cpp_class_by_short = merged_short
+
     provided_wsf_types: set[str] = set()
     seen_provide: set[tuple[str, str, int]] = set()
+
+    cpp_callables_by_file: dict[str, list[NodeRecord]] = {}
+    for n in cpp_nodes.values():
+        if n.path and n.kind in ("function", "method", "class", "port"):
+            cpp_callables_by_file.setdefault(n.path, []).append(n)
+
+    def _enclosing_cpp_node(rel: str, line: int) -> str | None:
+        cands = [
+            n
+            for n in cpp_callables_by_file.get(rel, ())
+            if n.line_start > 0 and n.line_start <= line <= max(n.line_start, n.line_end)
+        ]
+        if not cands:
+            return None
+        best = min(cands, key=lambda n: (n.line_end - n.line_start, -n.level, n.id))
+        return best.id
 
     def _resolve_concrete_class(name: str | None) -> str | None:
         if not name:
@@ -339,10 +564,10 @@ def resolve_wsf_bridge(
 
             # Emit provide edge from registering function
             reg_src = (
-                cpp_scope_to_node_id.get((rel, reg.scope_qualname))
-                if reg.scope_qualname
-                else None
-            ) or (rel if rel in cpp_nodes else None)
+                (cpp_scope_to_node_id.get((rel, reg.scope_qualname)) if reg.scope_qualname else None)
+                or _enclosing_cpp_node(rel, reg.line)
+                or (rel if rel in cpp_nodes else None)
+            )
             if reg_src is not None:
                 pkey = (reg_src, wt_id, reg.line)
                 if pkey not in seen_provide:
@@ -427,8 +652,10 @@ def resolve_wsf_bridge(
                 )
                 created_nodes.add(ws_id)
 
-            src_id = cpp_scope_to_node_id.get((rel, sm.scope_qualname)) or (
-                rel if rel in cpp_nodes else None
+            src_id = (
+                cpp_scope_to_node_id.get((rel, sm.scope_qualname))
+                or _enclosing_cpp_node(rel, sm.line)
+                or (rel if rel in cpp_nodes else None)
             )
             if src_id is not None:
                 pkey = (src_id, ws_id, sm.line)

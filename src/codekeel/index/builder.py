@@ -7,7 +7,7 @@ import json
 import sqlite3
 import sys
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -30,7 +30,11 @@ from codekeel.extract.cpp import (
     CppFileFacts,
     extract_cpp_file,
 )
-from codekeel.extract.http import resolve_http_interfaces
+from codekeel.extract.http import (
+    HttpFacts,
+    extract_http_facts_from_file,
+    resolve_http_interfaces,
+)
 from codekeel.extract.python import FACTS_VERSION, FileFacts, extract_python_file
 from codekeel.extract.typescript import (
     HAS_TREE_SITTER,
@@ -38,7 +42,10 @@ from codekeel.extract.typescript import (
     TSFileFacts,
     extract_typescript_file,
 )
-from codekeel.extract.wsf_bridge import resolve_wsf_bridge
+from codekeel.extract.wsf_bridge import (
+    extract_cpp_wsf_facts,
+    resolve_wsf_bridge,
+)
 from codekeel.index.schema import (
     LOCK_TIMEOUT_S,
     SCHEMA_VERSION,
@@ -54,11 +61,11 @@ from codekeel.index.shared_cache import (
     SharedFactCache,
     make_fact_cache_key,
     make_snapshot_cache_key,
+    resolve_tool_cache_dir,
     resolve_worktree_index_db_path,
 )
 from codekeel.program.graph import program_to_graph
-from codekeel.program.registry import BUILTIN, prepare_tools
-from codekeel.program.runner import ToolRun
+from codekeel.program.registry import BUILTIN, PreparedTool, prepare_tools
 from codekeel.resolve.cpp import resolve_cpp_repo
 from codekeel.resolve.python import resolve_python_repo
 from codekeel.resolve.typescript import resolve_typescript_repo
@@ -70,7 +77,7 @@ def _facts_version(
     cfg: CodeKeelConfig,
     *,
     compiler_files: Sequence[tuple[str, Path]] = (),
-    tool_runs: Sequence[ToolRun] = (),
+    tool_runs: Sequence[PreparedTool] = (),
 ) -> str:
     # Configured HTTP clients and mounted compiler indexes affect the extracted/merged graph,
     # so changing either invalidates cached index state cleanly.
@@ -230,13 +237,20 @@ class IndexBuilder:
         self._scip_paths = tuple(scip_paths)
         self._clangd_paths = tuple(clangd_paths)
         self._compile_commands = compile_commands
-        self._tool_runs: list[ToolRun] = []
+        self._tool_runs: list[PreparedTool] = []
         self._no_cache = bool(no_cache)
         self._shared_cache = shared_cache
 
-    def _scan_files(self) -> dict[str, str]:
+    def _scan_files(self, cache: SharedFactCache | None = None) -> dict[str, str]:
         cfg = load_config(self.repo_root, self.config_path, discovered_files=[])
-        self._tool_runs = prepare_tools(self.repo_root, cfg, self.db_path.parent)
+        tool_cache_dir = resolve_tool_cache_dir(
+            self.repo_root,
+            no_cache=self._no_cache,
+            explicit_db_path=self._explicit_db_path,
+            shared_cache=cache if cache is not None else self._shared_cache,
+            fallback_dir=self.db_path.parent,
+        )
+        self._tool_runs = prepare_tools(self.repo_root, cfg, tool_cache_dir)
         by_tool = {lg for lg, ch in cfg.tools.items() if ch.use != BUILTIN}
         raw = discover_source_files(
             self.repo_root, include_typescript="typescript" not in by_tool, include_cpp="cpp" not in by_tool
@@ -326,7 +340,7 @@ class IndexBuilder:
             version_before = conn.execute("PRAGMA data_version").fetchone()[0]
             conn.execute("BEGIN IMMEDIATE")
             rebuilt_meanwhile = conn.execute("PRAGMA data_version").fetchone()[0] != version_before
-            current_hashes = self._scan_files()
+            current_hashes = self._scan_files(cache)
             cfg = self._load_config(list(current_hashes))
             if (
                 rebuilt_meanwhile
@@ -385,7 +399,7 @@ class IndexBuilder:
         )
         conn = open_index_db(":memory:", create=True)
         try:
-            current_hashes = self._scan_files()
+            current_hashes = self._scan_files(cache)
             cfg = self._load_config(list(current_hashes))
             result, _ = self._rebuild_with_cache(
                 conn, current_hashes, cfg, force=effective_force, cache=cache
@@ -402,6 +416,99 @@ class IndexBuilder:
 
     def _has_default_extractors(self) -> bool:
         return self._extractor is None and self._ts_extractor is None and self._cpp_extractor is None
+
+    def _extract_program_py_http_facts(
+        self,
+        rel_paths: Sequence[str],
+        current_hashes: Mapping[str, str],
+        cfg: CodeKeelConfig,
+        cache: SharedFactCache,
+        *,
+        force: bool,
+    ) -> dict[str, HttpFacts]:
+        """Extract cached lightweight Python HTTP route/client facts for external-tool Python files."""
+        ext_ver = f"pyhttp{FACTS_VERSION}:http={','.join(sorted(set(cfg.http_clients)))}"
+        use_shared = not force and cache.enabled and self._has_default_extractors()
+        keys_by_path = {
+            rel: make_fact_cache_key(
+                content_sha=current_hashes.get(rel, ""),
+                rel_path=rel,
+                lang="python_http",
+                extractor_version=ext_ver,
+            )
+            for rel in rel_paths
+        }
+        cached_raw = cache.get_facts_batch(list(keys_by_path.values())) if use_shared else {}
+        http_clients = frozenset(cfg.http_clients)
+        out: dict[str, HttpFacts] = {}
+        to_store: list[tuple[str, str, str, str, str, str]] = []
+        for rel in rel_paths:
+            skey = keys_by_path[rel]
+            raw = cached_raw.get(skey)
+            if raw is not None:
+                try:
+                    obj = json.loads(raw)
+                    payload = obj.get("http") if isinstance(obj, dict) else None
+                    if isinstance(payload, dict):
+                        out[rel] = HttpFacts.from_dict(payload)
+                    continue
+                except (TypeError, KeyError, ValueError, json.JSONDecodeError):
+                    pass
+            hf = extract_http_facts_from_file(self.repo_root / rel, http_clients)
+            if hf is not None:
+                out[rel] = hf
+            if cache.enabled and self._has_default_extractors():
+                serialized = json.dumps({"http": hf}, ensure_ascii=True, default=vars)
+                to_store.append((skey, current_hashes.get(rel, ""), rel, "python_http", ext_ver, serialized))
+        if to_store:
+            cache.put_facts_batch(to_store)
+        return out
+
+    def _extract_program_cpp_wsf_facts(
+        self,
+        rel_paths: Sequence[str],
+        current_hashes: Mapping[str, str],
+        cache: SharedFactCache,
+        *,
+        force: bool,
+    ) -> dict[str, CppFileFacts]:
+        """Extract cached lightweight AFSIM WSF/UtScript bridge facts for external-tool C/C++ files."""
+        ext_ver = f"cppwsf{CPP_FACTS_VERSION}"
+        use_shared = not force and cache.enabled and self._has_default_extractors()
+        keys_by_path = {
+            rel: make_fact_cache_key(
+                content_sha=current_hashes.get(rel, ""),
+                rel_path=rel,
+                lang="cpp_wsf",
+                extractor_version=ext_ver,
+            )
+            for rel in rel_paths
+        }
+        cached_raw = cache.get_facts_batch(list(keys_by_path.values())) if use_shared else {}
+        out: dict[str, CppFileFacts] = {}
+        to_store: list[tuple[str, str, str, str, str, str]] = []
+        for rel in rel_paths:
+            skey = keys_by_path[rel]
+            raw = cached_raw.get(skey)
+            if raw is not None:
+                try:
+                    obj = json.loads(raw)
+                    payload = obj.get("wsf") if isinstance(obj, dict) else None
+                    if isinstance(payload, dict):
+                        out[rel] = CppFileFacts.from_dict(payload)
+                    continue
+                except (TypeError, KeyError, ValueError, json.JSONDecodeError):
+                    pass
+            sha = current_hashes.get(rel, "")
+            cf = extract_cpp_wsf_facts(self.repo_root / rel, rel, sha)
+            if cf is not None:
+                out[rel] = cf
+            if cache.enabled and self._has_default_extractors():
+                serialized = json.dumps({"wsf": cf.to_dict() if cf is not None else None}, ensure_ascii=True)
+                to_store.append((skey, sha, rel, "cpp_wsf", ext_ver, serialized))
+        if to_store:
+            cache.put_facts_batch(to_store)
+        return out
 
     def _stored_result(
         self,
@@ -718,12 +825,31 @@ class IndexBuilder:
         # 3. Resolve Cross-Language HTTP interface nodes & provide/consume links
         py_nodes_by_id = {n.id: n for n in py_resolved.nodes}
         http_nodes_by_id = {**py_nodes_by_id, **prog_nodes_by_id} if prog_nodes_by_id else py_nodes_by_id
+        py_http_by_path: dict[str, HttpFacts] = {
+            rel: py_facts_by_path[rel].http
+            for rel in sorted(py_facts_by_path)
+            if py_facts_by_path[rel].http is not None
+        }
+        prog_py_paths = sorted(p for p in program_files if p.endswith(".py") and p not in py_facts_by_path)
+        if prog_py_paths:
+            py_http_by_path.update(
+                self._extract_program_py_http_facts(prog_py_paths, current_hashes, cfg, cache, force=force)
+            )
+        http_py_edges = (
+            tuple(
+                e
+                for e in merged_edges
+                if e.kind == "import" and e.src in http_nodes_by_id and http_nodes_by_id[e.src].kind == "file"
+            )
+            if prog_nodes_by_id
+            else py_resolved.edges
+        )
         http_resolved = resolve_http_interfaces(
             self.repo_root,
             cfg,
-            {rel: py_facts_by_path[rel].http for rel in sorted(py_facts_by_path) if py_facts_by_path[rel].http},
+            py_http_by_path,
             http_nodes_by_id,
-            py_resolved.edges,
+            http_py_edges,
             ts_facts_by_path,
             ts_nodes_by_id,
             all_parsed_docs,
@@ -736,13 +862,26 @@ class IndexBuilder:
         merged_notes.extend(http_resolved.notes)
 
         # 4. Resolve AFSIM WSF Type (`wsf_type:`) & UtScript (`wsf_script:`) cross-framework bridges
+        wsf_py_paths = sorted(set(py_facts_by_path) | set(prog_py_paths))
+        wsf_py_nodes = {
+            **py_nodes_by_id,
+            **{nid: n for nid, n in prog_nodes_by_id.items() if n.lang == "python"},
+        }
+        wsf_cpp_facts = dict(cpp_facts_by_path)
+        wsf_cpp_nodes = dict(cpp_nodes_by_id)
+        prog_cpp_paths = sorted(p for p in program_files if is_cpp_path(p) and p not in cpp_facts_by_path)
+        if prog_cpp_paths and cfg.wsf_bridge is not False:
+            wsf_cpp_facts.update(
+                self._extract_program_cpp_wsf_facts(prog_cpp_paths, current_hashes, cache, force=force)
+            )
+            wsf_cpp_nodes.update({nid: n for nid, n in prog_nodes_by_id.items() if n.lang in ("cpp", "c")})
         wsf_resolved = resolve_wsf_bridge(
             self.repo_root,
             cfg,
-            sorted(py_facts_by_path),
-            py_nodes_by_id,
-            cpp_facts_by_path,
-            cpp_nodes_by_id,
+            wsf_py_paths,
+            wsf_py_nodes,
+            wsf_cpp_facts,
+            wsf_cpp_nodes,
             cpp_scope_to_node_id,
             cpp_class_by_qual,
             cpp_class_by_short,

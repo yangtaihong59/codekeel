@@ -199,6 +199,125 @@ def _parse_py_ast_cached(path: str, repo_root: Path, text_cache: dict[str, str],
     return ast_cache[path]
 
 
+_PY_EFFECT_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "open",
+        "write_text",
+        "write_bytes",
+        "unlink",
+        "mkdir",
+        "rmdir",
+        "rmtree",
+        "execute",
+        "executemany",
+        "commit",
+        "run",
+        "Popen",
+        "check_call",
+        "check_output",
+    }
+)
+
+
+def _ast_expr_dotted(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        parent = _ast_expr_dotted(expr.value)
+        return f"{parent}.{expr.attr}" if parent else expr.attr
+    if isinstance(expr, ast.Subscript):
+        return _ast_expr_dotted(expr.value)
+    if isinstance(expr, ast.Call):
+        return _ast_expr_dotted(expr.func)
+    return ""
+
+
+def _py_fn_has_detected_effects(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            callee = _ast_expr_dotted(node.func)
+            leaf = callee.rsplit(".", 1)[-1] if callee else ""
+            if leaf in _PY_EFFECT_CALL_NAMES:
+                return ("effect",)
+    return ()
+
+
+def _synthesize_py_symbols_from_ast(tree: ast.Module) -> list[dict[str, Any]]:
+    """Synthesize A6/A7/A8 symbol metadata directly from Python AST for `from_program` files."""
+    out: list[dict[str, Any]] = []
+
+    def _walk(stmts: list[ast.stmt], parent_qual: str | None, in_class: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                qual = f"{parent_qual}.{stmt.name}" if parent_qual else stmt.name
+                bases = [b for b in (_ast_expr_dotted(base) for base in stmt.bases) if b]
+                decs = [d for d in (_ast_expr_dotted(dec) for dec in stmt.decorator_list) if d]
+                base_shorts = {_short_name(b) for b in bases}
+                has_abc_meta = any(
+                    kw.arg == "metaclass" and _short_name(_ast_expr_dotted(kw.value)) == "ABCMeta"
+                    for kw in stmt.keywords
+                )
+                has_abs_method = False
+                for ch in stmt.body:
+                    if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        ch_decs = {_decorator_leaf(_ast_expr_dotted(d)) for d in ch.decorator_list}
+                        if "abstractmethod" in ch_decs:
+                            has_abs_method = True
+                            break
+                is_abs_or_proto = bool(
+                    base_shorts & {"Protocol", "ABC", "ABCMeta"} or has_abc_meta or has_abs_method
+                )
+                out.append(
+                    {
+                        "qualname": qual,
+                        "parent_qualname": parent_qual,
+                        "name": stmt.name,
+                        "kind": "class",
+                        "bases": bases,
+                        "decorators": decs,
+                        "is_abstract_or_protocol": is_abs_or_proto,
+                        "detected_effects": (),
+                    }
+                )
+                _walk(stmt.body, qual, True)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{parent_qual}.{stmt.name}" if parent_qual else stmt.name
+                decs = [d for d in (_ast_expr_dotted(dec) for dec in stmt.decorator_list) if d]
+                out.append(
+                    {
+                        "qualname": qual,
+                        "parent_qualname": parent_qual,
+                        "name": stmt.name,
+                        "kind": "method" if in_class else "function",
+                        "bases": [],
+                        "decorators": decs,
+                        "is_abstract_or_protocol": False,
+                        "detected_effects": _py_fn_has_detected_effects(stmt),
+                    }
+                )
+                _walk(stmt.body, qual, False)
+
+    _walk(tree.body, None, False)
+    return out
+
+
+def _symbols_for_file(
+    path: str,
+    lang: str,
+    facts: dict[str, Any],
+    rules: RuleContext,
+    text_cache: dict[str, str],
+    ast_cache: dict[str, ast.Module | None],
+) -> list[dict[str, Any]]:
+    """Return builtin `facts['symbols']`, or AST-synthesized symbols for Python `from_program` files."""
+    if not facts.get("from_program"):
+        return list(facts.get("symbols") or ())
+    if lang != "python":
+        return []
+    tree = _parse_py_ast_cached(path, rules.repo_root, text_cache, ast_cache)
+    return _synthesize_py_symbols_from_ast(tree) if tree is not None else []
+
+
 # ---------------------------------------------------------------------------
 # A6: 单一实现的内部抽象 (Single-Implementation Internal Abstraction)
 # ---------------------------------------------------------------------------
@@ -323,8 +442,10 @@ def find_single_impl_abstractions(
     """A6：非边界子系统中全仓仅 1 个生产实现、且无测试替身的内部抽象接口/抽象基类。"""
     symbols_by_path: dict[str, list[dict[str, Any]]] = {}
     sym_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    text_cache: dict[str, str] = {}
+    ast_cache: dict[str, ast.Module | None] = {}
     for path, (lang, facts) in rules.facts_by_path.items():
-        syms = list(facts.get("symbols") or ())
+        syms = _symbols_for_file(path, lang, facts, rules, text_cache, ast_cache)
         symbols_by_path[path] = syms
         for s in syms:
             qual = s.get("qualname")
@@ -380,8 +501,6 @@ def find_single_impl_abstractions(
         if methods:
             concrete_class_methods[nid] = (node.path, node.name, methods)
 
-    text_cache: dict[str, str] = {}
-
     def _collect_concrete_descendants(root_abs: str) -> set[str]:
         found: set[str] = set()
         stack = list(direct_subs.get(root_abs, ()))
@@ -433,7 +552,9 @@ def find_single_impl_abstractions(
                 if is_test_file(cpath):
                     full_match = req_methods.issubset(cmethods)
                     is_named_double = bool(_TEST_DOUBLE_NAME_RE.search(cname))
-                    if (full_match and (len(req_methods) >= 2 or cpath in mod_ref_files or is_named_double)) or (
+                    if (
+                        full_match and (len(req_methods) >= 2 or cpath in mod_ref_files or is_named_double)
+                    ) or (
                         is_named_double and len(req_methods) >= 3 and len(req_methods & cmethods) >= 2
                     ):
                         test_impls.add(cid)
@@ -554,6 +675,7 @@ def _is_py_simple_passthrough_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -
     if hasattr(ast, "TryStar"):
         branch_or_complex = (*branch_or_complex, ast.TryStar)
 
+    container_packing = (ast.Dict, ast.List, ast.Tuple, ast.Set)
     call_count = 0
     for stmt in stmts:
         # 禁止对属性或下标写状态（如 self.x = ...、d[k] = ...、x += ...）
@@ -562,8 +684,12 @@ def _is_py_simple_passthrough_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -
         if isinstance(stmt, ast.Assign):
             if any(not isinstance(t, ast.Name) for t in stmt.targets):
                 return False
+            if any(isinstance(sub, container_packing) for sub in ast.walk(stmt.value)):
+                return False
         elif isinstance(stmt, ast.AnnAssign):
             if not isinstance(stmt.target, ast.Name):
+                return False
+            if stmt.value is not None and any(isinstance(sub, container_packing) for sub in ast.walk(stmt.value)):
                 return False
         elif not isinstance(stmt, (ast.Return, ast.Expr)):
             return False
@@ -573,6 +699,11 @@ def _is_py_simple_passthrough_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -
                 return False
             if isinstance(node, ast.Call):
                 call_count += 1
+                # 与 A1 透传口径对齐：若向被调方构造新的结构化容器参数（如 context={"channel": ...}），
+                # 属于协议/参数打包适配，不视为纯传话筒跳板。
+                for arg_expr in (*node.args, *(kw.value for kw in node.keywords)):
+                    if any(isinstance(sub, container_packing) for sub in ast.walk(arg_expr)):
+                        return False
 
     if not (1 <= call_count <= MAX_MIDDLEMAN_CALLS):
         return False
@@ -652,12 +783,19 @@ def find_passthrough_chains(
             prod_out.setdefault(src, set()).add(dst)
 
     # 索引每个符号的元信息（装饰器、副作用、静态调用总数）
+    text_cache: dict[str, str] = {}
+    ast_cache: dict[str, ast.Module | None] = {}
+    py_fn_index_cache: dict[str, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     sym_meta: dict[str, tuple[str, dict[str, Any]]] = {}
     raw_call_counts: dict[str, int] = {}
+    unsupported_program_paths: set[str] = set()
     for path, (lang, facts) in rules.facts_by_path.items():
         if is_test_file(path) or is_cpp_path(path):
             continue
-        for s in facts.get("symbols") or ():
+        if facts.get("from_program") and lang != "python":
+            unsupported_program_paths.add(path)
+            continue
+        for s in _symbols_for_file(path, lang, facts, rules, text_cache, ast_cache):
             qual = s.get("qualname")
             if qual:
                 sym_meta[f"{path}::{qual}"] = (lang, s)
@@ -667,10 +805,6 @@ def find_passthrough_chains(
                 cid = f"{path}::{scope}"
                 raw_call_counts[cid] = raw_call_counts.get(cid, 0) + 1
 
-    text_cache: dict[str, str] = {}
-    ast_cache: dict[str, ast.Module | None] = {}
-    py_fn_index_cache: dict[str, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]] = {}
-
     # 2. 筛选符合“单进单出 + 非边界角色 + 低复杂度纯转交”条件的中间跳板集合 M
     middlemen: set[str] = set()
     pred_of: dict[str, str] = {}
@@ -679,7 +813,7 @@ def find_passthrough_chains(
     for nid, node in rules.nodes.items():
         if node.is_planned or node.kind not in ("function", "method"):
             continue
-        if is_test_file(node.path) or is_cpp_path(node.path):
+        if is_test_file(node.path) or is_cpp_path(node.path) or node.path in unsupported_program_paths:
             continue
         if node.name in _LIFECYCLE_OR_DUNDER:
             continue
@@ -843,13 +977,17 @@ def _count_effective_code_lines(path: str, lang: str, repo_root: Path, text_cach
 def _is_pure_contract_or_declarative_file(
     path: str,
     rules: RuleContext,
+    text_cache: dict[str, str],
+    ast_cache: dict[str, ast.Module | None],
 ) -> bool:
     """Exclude pure data/exception/enum/constant/type-definition files from A8 fragmentation."""
     lang_facts = rules.facts_by_path.get(path)
     if lang_facts is None:
         return True
     lang, facts = lang_facts
-    top_syms = [s for s in (facts.get("symbols") or ()) if s.get("parent_qualname") is None]
+    top_syms = [
+        s for s in _symbols_for_file(path, lang, facts, rules, text_cache, ast_cache) if s.get("parent_qualname") is None
+    ]
     if not top_syms:
         return True
 
@@ -898,6 +1036,7 @@ def find_single_use_fragments(
             top_public_by_file.setdefault(n.path, []).append(n.name)
 
     text_cache: dict[str, str] = {}
+    ast_cache: dict[str, ast.Module | None] = {}
     candidates: list[tuple[int, int, str, UpperBoundFinding]] = []
 
     for path in sorted(rules.file_paths):
@@ -924,7 +1063,7 @@ def find_single_use_fragments(
             continue
 
         # 排除纯异常/枚举/DTO/常量定义文件，聚焦行为碎片
-        if _is_pure_contract_or_declarative_file(path, rules):
+        if _is_pure_contract_or_declarative_file(path, rules, text_cache, ast_cache):
             continue
 
         pub_syms = top_public_by_file.get(path, [])

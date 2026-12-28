@@ -31,8 +31,10 @@ CACHE_SCHEMA_VERSION = "codekeel.shared_cache.v1"
 CACHE_ENV_VAR = "CODEKEEL_CACHE_DIR"
 SHARED_DB_FILENAME = "shared_facts.db"
 SNAPSHOTS_DIRNAME = "snapshots"
+TOOLS_DIRNAME = "tools"
 WORKTREES_DIRNAME = "worktrees"
 MAX_SNAPSHOTS = 8
+MAX_TOOL_CACHE_ENTRIES_PER_LANG = 12
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024  # Skip full-DB snapshot copy for giant (>64 MiB) indexes; per-file fact cache still applies.
 CACHE_BUSY_TIMEOUT_MS = 60_000
 _WRITE_RETRIES = 6
@@ -284,6 +286,36 @@ def resolve_worktree_index_db_path(
         wt_hash = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
         return cdir / WORKTREES_DIRNAME / wt_hash / "index.db"
     return default_db_path(root)
+
+
+def resolve_tool_cache_dir(
+    repo_root: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    no_cache: bool = False,
+    explicit_db_path: str | Path | None = None,
+    shared_cache: SharedFactCache | None = None,
+    fallback_dir: Path | None = None,
+) -> Path | None:
+    """Resolve the cross-worktree shared cache root for external tool `Program` caches.
+
+    Returns None when `--no-cache` is enabled so external tools bypass persistent disk caches.
+    """
+    if no_cache:
+        return None
+    if shared_cache is not None:
+        if not shared_cache.enabled:
+            return None
+        if shared_cache.cache_dir is not None:
+            return shared_cache.cache_dir
+        return fallback_dir
+    loc = resolve_shared_cache_location(
+        repo_root,
+        env=env,
+        no_cache=no_cache,
+        explicit_db_path=explicit_db_path,
+    )
+    return loc.cache_dir if loc.cache_dir is not None else fallback_dir
 
 
 def make_fact_cache_key(
@@ -728,14 +760,19 @@ class SharedFactCache:
             "exists": False,
             "fact_entries": 0,
             "snapshot_entries": 0,
+            "program_entries": 0,
             "total_bytes": 0,
             "last_run": None,
         }
-        if loc.db_path is None or not loc.db_path.is_file():
+        has_db = loc.db_path is not None and loc.db_path.is_file()
+        tools_dir = loc.cache_dir / TOOLS_DIRNAME if loc.cache_dir is not None else None
+        has_tools = tools_dir is not None and tools_dir.is_dir()
+        if not has_db and not has_tools:
             return status
 
         status["exists"] = True
         total_bytes = 0
+        program_entries = 0
         if loc.cache_dir is not None and loc.cache_dir.is_dir():
             for child in loc.cache_dir.rglob("*"):
                 if child.is_file():
@@ -743,30 +780,37 @@ class SharedFactCache:
                         total_bytes += child.stat().st_size
                     except OSError:
                         pass
+            if has_tools and tools_dir is not None:
+                for child in tools_dir.rglob("*.json"):
+                    if child.is_file() and child.name != "versions.json":
+                        program_entries += 1
         status["total_bytes"] = total_bytes
+        status["program_entries"] = program_entries
 
-        try:
-            conn = sqlite3.connect(f"file:{loc.db_path}?mode=ro", uri=True, timeout=5.0)
-            conn.row_factory = sqlite3.Row
+        if has_db and loc.db_path is not None:
             try:
-                status["fact_entries"] = int(conn.execute("SELECT COUNT(*) FROM fact_entries").fetchone()[0])
-                status["snapshot_entries"] = int(
-                    conn.execute("SELECT COUNT(*) FROM snapshot_entries").fetchone()[0]
-                )
-                row = conn.execute("SELECT value FROM cache_meta WHERE key = 'last_run_stats'").fetchone()
-                if row is not None:
-                    status["last_run"] = json.loads(str(row["value"]))
-            finally:
-                conn.close()
-        except (OSError, sqlite3.Error, json.JSONDecodeError):
-            pass
+                conn = sqlite3.connect(f"file:{loc.db_path}?mode=ro", uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    status["fact_entries"] = int(conn.execute("SELECT COUNT(*) FROM fact_entries").fetchone()[0])
+                    status["snapshot_entries"] = int(
+                        conn.execute("SELECT COUNT(*) FROM snapshot_entries").fetchone()[0]
+                    )
+                    row = conn.execute("SELECT value FROM cache_meta WHERE key = 'last_run_stats'").fetchone()
+                    if row is not None:
+                        status["last_run"] = json.loads(str(row["value"]))
+                finally:
+                    conn.close()
+            except (OSError, sqlite3.Error, json.JSONDecodeError):
+                pass
         return status
 
     def clean(self) -> dict[str, Any]:
-        """Clear cached fact entries, snapshot DB files, and worktree caches safely."""
+        """Clear cached fact entries, snapshot DB files, external tool Program caches, and worktree caches safely."""
         before = self.get_status()
         loc = self.location
         removed_files = 0
+        removed_program_files = 0
         freed_bytes = 0
 
         self.close()
@@ -780,6 +824,19 @@ class SharedFactCache:
                             freed_bytes += item.stat().st_size
                             item.unlink()
                             removed_files += 1
+                        except OSError:
+                            pass
+
+            tools_dir = loc.cache_dir / TOOLS_DIRNAME
+            if tools_dir.is_dir():
+                for item in list(tools_dir.rglob("*.json")):
+                    if item.is_file():
+                        try:
+                            freed_bytes += item.stat().st_size
+                            is_prog = item.name != "versions.json"
+                            item.unlink()
+                            if is_prog:
+                                removed_program_files += 1
                         except OSError:
                             pass
 
@@ -806,5 +863,6 @@ class SharedFactCache:
             "removed_fact_entries": int(before["fact_entries"]),
             "removed_snapshot_entries": int(before["snapshot_entries"]),
             "removed_snapshot_files": removed_files,
+            "removed_program_files": removed_program_files,
             "freed_bytes": freed_bytes,
         }

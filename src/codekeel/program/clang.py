@@ -403,9 +403,11 @@ class ClangAdapter:
     def inputs(self, request: Request) -> Iterable[str]:
         root = request.repo_root.resolve()
         found = cc.find_compile_commands(root, explicit=request.options.get("compile_commands"))
-        if found and found.is_relative_to(root):
+        if found is None:
+            return ()
+        if found.is_relative_to(root):
             return (normalize_rel_path(found.relative_to(root).as_posix()),)
-        return ()
+        return (str(found),)
 
     def analyze(self, request: Request) -> Program:
         ver, root = self.version(request), request.repo_root.resolve()

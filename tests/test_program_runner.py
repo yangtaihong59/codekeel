@@ -13,7 +13,7 @@ from program_helpers import StubAdapter, make_exec, write_file, write_tree
 from codekeel.program.adapter import Request, ToolError
 from codekeel.program.process import find_tool, run_command
 from codekeel.program.program import Blind, Definition, Program, Reference
-from codekeel.program.runner import ToolRun
+from codekeel.program.runner import ToolRun, program_cache_file
 
 
 def _sample_program(req: Request) -> Program:
@@ -97,7 +97,7 @@ def test_tool_run_caching_roundtrip_and_invalidation(tmp_path: Path) -> None:
     assert adapter.analyze_calls == 1 and p1.tool == "fake-tool"
     assert p1.references[0].source == "def:src/main.rs" and p1.test_regions == {"src/main.rs": [(4, 8)]}
     assert adapter.last_work_dir is not None and not adapter.last_work_dir.exists()
-    cache_file = cache / "tools/rust.json"
+    cache_file = program_cache_file(cache, "rust", r1.key)
     assert cache_file.is_file()
     r2 = ToolRun(adapter, repo, ["src/main.rs"], {}, cache)
     assert r2.key == r1.key and r2.program() == p1 and adapter.analyze_calls == 1
@@ -112,7 +112,7 @@ def test_tool_run_caching_roundtrip_and_invalidation(tmp_path: Path) -> None:
         run = ToolRun(adapter, repo, ["src/main.rs"], opts, cache)
         assert run.key != prev_key and run.program() and adapter.analyze_calls == expected_calls
         prev_key = run.key
-    cache_file.write_text("{corrupt", encoding="utf-8")
+    program_cache_file(cache, "rust", prev_key).write_text("{corrupt", encoding="utf-8")
     ToolRun(adapter, repo, ["src/main.rs"], opts, cache).program()
     assert adapter.analyze_calls == 6
 
@@ -142,12 +142,14 @@ def test_tool_run_failures_mark_uncovered_and_never_cache(tmp_path: Path) -> Non
     r_ver = ToolRun(StubAdapter(fail_version=ToolError("rust-analyzer 未安装")), repo, files, {}, cache)
     p_ver = r_ver.program()
     assert "未安装" in r_ver.error and set(p_ver.uncovered) == set(files)
-    assert not (cache / "tools/rust.json").exists() and not (repo / ".codekeel").exists()
+    assert not list((cache / "tools/rust").glob("*.json")) and not (repo / ".codekeel").exists()
     flaky = StubAdapter(result=_sample_program, fail_analyze=ToolError("rust-analyzer 崩溃：oom"))
     r_bad = ToolRun(flaky, repo, files, {}, cache)
     key_before, p_bad = r_bad.key, r_bad.program()
     assert r_bad.key == f"failed:{key_before}" and set(p_bad.uncovered) == set(files)
-    assert "\n" not in p_bad.warnings[0] and not (cache / "tools/rust.json").exists()
+    assert "\n" not in p_bad.warnings[0] and not list((cache / "tools/rust").glob("*.json"))
     flaky.fail_analyze = None
-    p_good = ToolRun(flaky, repo, files, {}, cache).program()
-    assert p_good.uncovered == {} and len(p_good.definitions) == 1 and (cache / "tools/rust.json").is_file()
+    r_good = ToolRun(flaky, repo, files, {}, cache)
+    p_good = r_good.program()
+    assert p_good.uncovered == {} and len(p_good.definitions) == 1
+    assert program_cache_file(cache, "rust", r_good.key).is_file()

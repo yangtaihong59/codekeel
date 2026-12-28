@@ -11,6 +11,7 @@ from program_helpers import TWO_LAYERS, mount_adapters, sub, write_tree, write_y
 
 from codekeel.index.builder import IndexBuilder
 from codekeel.program.adapter import Request, ToolError
+from codekeel.program.clang import ClangAdapter
 from codekeel.program.program import Definition, Program, Reference
 from codekeel.program.rust_analyzer import RustAnalyzerAdapter
 from codekeel.service import CodeKeelQueryService
@@ -119,3 +120,46 @@ def test_every_cargo_manifest_is_an_input(tmp_path: Path) -> None:
     write_tree(tmp_path, {"Cargo.toml": "", "Cargo.lock": "", "crates/a/Cargo.toml": "", "target/x/Cargo.toml": ""})
     got = RustAnalyzerAdapter().inputs(Request(tmp_path, (), tmp_path, {}))
     assert sorted(got) == ["Cargo.lock", "Cargo.toml", "crates/a/Cargo.toml"]
+
+
+def test_shared_program_cache_hits_across_worktrees_and_diff_base(
+    repo: Path, tool: _LineTool, tmp_path: Path
+) -> None:
+    write_tree(repo, {"low/helper.py": "def v():\n    return 1\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "add py")
+
+    # 1. Initial build in main checkout writes Program cache into shared git-common-dir cache
+    IndexBuilder(repo).build()
+    assert tool.runs == 1
+    status = CodeKeelQueryService(repo).cache_status().data
+    assert status["program_entries"] >= 1
+
+    # 2. Linked worktree modifies ONLY an unrelated Python file (Rust untouched, full snapshot misses)
+    wt = tmp_path / "wt_py_only"
+    _git(repo, "worktree", "add", "-q", str(wt), "-b", "wt_py_only")
+    write_tree(wt, {"low/helper.py": "def v():\n    return 2\n"})
+    IndexBuilder(wt).build()
+    assert tool.runs == 1  # Hit shared Program cache across worktrees!
+
+    # 3. diff --base HEAD~1 (base commit never built before, identical Rust files!) still hits shared cache
+    CodeKeelQueryService(wt).diff(base="HEAD~1", scope="check")
+    assert tool.runs == 1
+
+    # 4. cache clean clears program cache files and reports them
+    cleaned = CodeKeelQueryService(repo).cache_clean().data
+    assert cleaned["removed_program_files"] >= 1
+    assert CodeKeelQueryService(repo).cache_status().data["program_entries"] == 0
+
+
+def test_clang_adapter_inputs_includes_out_of_tree_compile_commands(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    ext_build = tmp_path / "external_build"
+    repo.mkdir()
+    ext_build.mkdir()
+    ext_cc = ext_build / "compile_commands.json"
+    ext_cc.write_text("[]", encoding="utf-8")
+
+    req = Request(repo, ("src/a.cpp",), tmp_path / "work", {"compile_commands": str(ext_cc)})
+    inputs = list(ClangAdapter().inputs(req))
+    assert inputs == [str(ext_cc.resolve())]

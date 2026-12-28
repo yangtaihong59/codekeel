@@ -22,7 +22,12 @@ from codekeel.program.adapter import Request, ToolError
 from codekeel.program.clang import TuResult, _safe_text, _TuReader, merge_tu_results
 from codekeel.program.process import find_tool, run_command
 from codekeel.program.program import Definition, Program, Reference
-from codekeel.program.runner import ToolRun, _load_program, _write_json
+from codekeel.program.runner import (
+    ToolRun,
+    _load_program,
+    _write_json,
+    program_cache_file,
+)
 from codekeel.program.verify import _snapshot, verify_program
 from codekeel.repos import RepoRegistry, api_check
 from codekeel.service import CodeKeelQueryService
@@ -131,7 +136,7 @@ def test_damaged_cache_and_corrupt_versions_heal(tmp_path: Path) -> None:
     opts = {"command": str(fake_bin)}
     run = ToolRun(adapter, repo, ["src/a.toy"], opts, cache)
     run.program()
-    cache_file = cache / "tools/toy.json"
+    cache_file = program_cache_file(cache, "toy", run.key)
     orig = json.loads(cache_file.read_text("utf-8"))
 
     for bad in (
