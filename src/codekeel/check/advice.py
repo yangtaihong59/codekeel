@@ -1,7 +1,8 @@
-"""`codekeel advise`：按架构经典给出的五条建议（A1–A5，DESIGN 8.5 + v3 挂载引擎增强）。只提醒，从不让检查失败。
+"""`codekeel advise`：按架构经典给出的八条建议（A1–A8，含防耦合下界与反过度抽象上界）。只提醒，从不让检查失败。
 
-底层由挂载的 `rustworkx` 图内核（最小反馈弧集 MFAS、支配树封装绕过、LCOM4 连通分量、Stoer-Wagner 最小割）
-以及 Code Maat 复杂度×变更热点过滤驱动；每条建议仍写明事实、原则与出处、何时可不听、可选做法。
+下界（A2–A5）由挂载的 `rustworkx` 图内核（最小反馈弧集 MFAS、支配树封装绕过、LCOM4 连通分量、
+Stoer-Wagner 最小割）以及 Code Maat 复杂度×变更热点驱动；上界（A1 与 A6–A8）检出同层空转洋葱皮
+与零复用碎片并自动豁免六边形边界角色及单测替身，每条建议均写明事实、原则与出处、何时可不听、可选做法。
 """
 
 from __future__ import annotations
@@ -26,6 +27,14 @@ from codekeel.adapters.graph_engine import (
 )
 from codekeel.check.git_log import BULK_COMMIT_FILES, ChangeHistory, read_change_history
 from codekeel.check.model import DEPENDENCY_KINDS, RuleContext
+from codekeel.check.upper_bound_advice import (
+    HYSTERESIS_MERGE_MAX_LOC,
+    MAX_FRAGMENT_CODE_LOC,
+    MAX_FRAGMENT_PUBLIC_SYMBOLS,
+    MIN_CHAIN_HOPS,
+    MIN_CHAIN_MIDDLEMEN,
+    find_upper_bound_findings,
+)
 from codekeel.config import AcceptedAdvice, CodeKeelConfig, is_cpp_path
 from codekeel.index.depth import find_passthrough_functions
 from codekeel.output import (
@@ -129,6 +138,27 @@ RULES: dict[str, AdviceRule] = {
         source="Hitz & Montazeri《LCOM4》/ Emerge 内聚度分析（rustworkx 连通分量 + 最小割）",
         ignore_when="文件是有意汇总独立纯函数的工具集合，或集中登记各类处理器的注册表",
         options="按连通孤岛把互不协作的职责拆分为独立模块；运行 `codekeel check --suggest-split <目标>` 查看最小割拆分方案",
+    ),
+    "A6": AdviceRule(
+        title="单一实现的内部抽象",
+        principle="抽象层需要多态替换收益来抵消跳转与维护成本；非边界内部抽象若全仓仅有唯一具体实现且无测试替身，只会增加空转间接层",
+        source="Martin YAGNI 原则；Fowler《Refactoring》：Speculative Generality",
+        ignore_when="近期即将接入第二种实现，或用于隔离外部慢依赖以便离线打桩测试",
+        options="在真正出现第二种实现前直接使用具体类，减少无多态收益的间接跳转；若属边界扩展点，可将子系统角色标为端口或契约",
+    ),
+    "A7": AdviceRule(
+        title="多层直线转交链",
+        principle="跨函数或跨文件连续多层单进单出原样转交没有隐藏复杂度，反而让每次改参数或字段都必须连穿多层同步修改",
+        source="Ousterhout《A Philosophy of Software Design》：Pass-Through Chain；Fowler《Refactoring》：Middle Man",
+        ignore_when="中间节点承担了跨线程调度、权限拦截或协议边界转换",
+        options="合并冗余中间跳板让调用方直连实际实现；或把跨切面共同逻辑收拢进中间层使其变深",
+    ),
+    "A8": AdviceRule(
+        title="只服务一处的碎片文件",
+        principle="只服务同子系统内唯一上游的超小逻辑文件会增加跳转与维护碎片，却未形成可复用的深模块；合并后仍远低于 A5 拆分阈值时应优先内联",
+        source="Ousterhout《A Philosophy of Software Design》：Classitis / Over-Fragmentation",
+        ignore_when="该文件承载独立演进的领域概念、刻意隔离重外部依赖，或即将被同子系统其他文件复用",
+        options="将逻辑内联回唯一上游文件以消除零复用碎片；若上游文件接近膨胀线则会由防震荡守卫自动豁免",
     ),
 }
 
@@ -698,7 +728,7 @@ def collect_advice_in_context(
     history_rev: str = "HEAD",
     subsystem: str | None = None,
 ) -> tuple[list[Advice], list[AcceptedAdvice], list[AcceptedAdvice], ChangeHistory | None, list[dict[str, Any]], list[str]]:
-    """Run A1-A5 rules on an already-open index context, optionally reading git log from `git_repo_root` at `history_rev`."""
+    """Run A1-A8 rules on an already-open index context, optionally reading git log from `git_repo_root` at `history_rev`."""
     if subsystem is not None and subsystem not in config.subsystems:
         raise QueryError(f"没有子系统 {subsystem}；用 `codekeel zoom --level 1` 查看全部子系统")
     rules = RuleContext.load(conn, config, repo_root)
@@ -710,15 +740,23 @@ def collect_advice_in_context(
     if history is not None:
         found += [*find_scattered_changes(rules, history), *find_unstable_foundations(rules, history)]
     found += [*find_low_cohesion_modules(rules)]
+    found += [
+        Advice(f.rule, f.about, f.facts, metadata=f.metadata)
+        for f in find_upper_bound_findings(
+            rules,
+            thin_roles=THIN_BY_DESIGN,
+            min_lcom4_loc=MIN_LCOM4_LOC,
+        )
+    ]
     bypasses = find_encapsulation_bypasses(rules)
     limits = _limits(rules, history)
 
     if subsystem is not None:
         found = [a for a in found if subsystem in {rules.subsystem_of(item) for item in a.about}]
         bypasses = [b for b in bypasses if b["subsystem"] == subsystem]
-    accepted_map = {(a.rule, a.about): a for a in config.accepted_advice}
-    current = {(a.rule, a.about) for a in found}
-    active = [a for a in found if (a.rule, a.about) not in accepted_map]
+    accepted_map = {(a.rule, tuple(sorted(a.about))): a for a in config.accepted_advice}
+    current = {(a.rule, tuple(sorted(a.about))) for a in found}
+    active = [a for a in found if (a.rule, tuple(sorted(a.about))) not in accepted_map]
     accepted = [accepted_map[key] for key in accepted_map if key in current]
     outdated = (
         []
@@ -738,7 +776,7 @@ def run_advice(
     subsystem: str | None = None,
     include_cache_stats: bool = False,
 ) -> QueryResult:
-    """跑完五条建议（A1–A5）并组成报告；`subsystem` 只留下涉及该子系统的条目。"""
+    """跑完八条建议（A1–A8）并组成报告；`subsystem` 只留下涉及该子系统的条目。"""
     with open_fresh_index(
         repo_root,
         config_path=config_path,
@@ -779,7 +817,7 @@ def _limits(rules: RuleContext, history: ChangeHistory | None) -> list[str]:
     if rules.config.auto_partitioned:
         limits.append("没有 codekeel.yaml，子系统按目录划分；A2、A3 的结论取决于这种划分")
     if any(is_cpp_path(path) for path in rules.file_paths):
-        limits.append("A1 不检查 C/C++ 文件")
+        limits.append("A1、A6–A8 不检查 C/C++ 文件")
     return limits
 
 
@@ -789,6 +827,12 @@ TRIGGERS: dict[str, str] = {
     "A3": f"不同子系统的两个文件一起改过至少 {MIN_TOGETHER} 次，且占各自改动次数的 {MIN_TOGETHER_SHARE:.0%} 以上",
     "A4": f"至少 {MIN_DEPENDENTS} 个生产文件依赖、至少改过 {MIN_CHANGES} 次，且非纯声明式常量/类型表",
     "A5": f"生产文件或类至少 {MIN_LCOM4_LOC} 行且 {MIN_LCOM4_CALLABLES} 个函数/方法，内部图裂成 >= {MIN_LCOM4_ISLANDS} 个孤岛",
+    "A6": "非边界子系统内行为抽象（ABC/Protocol/abstract class/方法接口）全仓仅 1 个生产实现且无测试替身",
+    "A7": f"生产调用图上连续 >= {MIN_CHAIN_HOPS} 跳（>= {MIN_CHAIN_MIDDLEMEN} 个非边界单进单出低复杂度中间跳板）的直线转交链",
+    "A8": (
+        f"非边界非入口超小逻辑文件（有效代码 <= {MAX_FRAGMENT_CODE_LOC} 行、公开符号 <= {MAX_FRAGMENT_PUBLIC_SYMBOLS} 个）"
+        f"仅被同子系统唯一上游依赖，且合并后 <= {HYSTERESIS_MERGE_MAX_LOC} 行（低于 A5 阈值 {MIN_LCOM4_LOC} 行）"
+    ),
 }
 
 

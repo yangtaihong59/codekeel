@@ -783,10 +783,17 @@ def _classify_advice_items(
                 )
             continue
 
-        # Structural advice: A1, A2, A5
+        # Structural advice: A1, A2, A5, A6, A7, A8
         involved_files: set[str] = set()
         involved_subs: set[str] = set()
-        for item in adv.about:
+        extra_refs: list[str] = []
+        if isinstance(adv.metadata.get("implementation"), str):
+            extra_refs.append(adv.metadata["implementation"])
+        if isinstance(adv.metadata.get("sole_caller"), str):
+            extra_refs.append(adv.metadata["sole_caller"])
+        if isinstance(adv.metadata.get("files"), list):
+            extra_refs.extend(str(f) for f in adv.metadata["files"] if isinstance(f, str))
+        for item in (*adv.about, *extra_refs):
             fp = item.split("::", 1)[0]
             if (head_eval.config and item in head_eval.config.subsystems) or (
                 base_eval.config and item in base_eval.config.subsystems

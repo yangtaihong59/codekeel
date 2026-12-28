@@ -115,7 +115,7 @@
           '  </select>'
         : '',
       '  <button type="button" class="ck-status-pill ck-check-pill" title="查看 K1-K8 检查结果">检查中…</button>',
-      '  <button type="button" class="ck-status-pill ck-advice-pill" title="架构防腐建议 (A1–A5)：MFAS 破环、Code Maat 热点、LCOM4 内聚；只供参考">架构防腐建议…</button>',
+      '  <button type="button" class="ck-status-pill ck-advice-pill" title="架构防腐建议 (A1–A8)：防耦合下界（MFAS/Code Maat/LCOM4）与反过度抽象上界（A1/A6–A8）；只供参考">架构防腐建议…</button>',
       '</div>',
       '<div class="ck-body">',
       '  <section class="ck-main-pane">',
@@ -693,7 +693,7 @@
     function renderAdvicePanel() {
       const data = state.adviceData;
       if (!data) {
-        cardPaneEl.innerHTML = '<div class="ck-empty">正在计算架构防腐建议（A1–A5）…</div>';
+        cardPaneEl.innerHTML = '<div class="ck-empty">正在计算架构防腐建议（A1–A8）…</div>';
         return;
       }
       if (!data.ok) {
@@ -787,8 +787,8 @@
       ];
       cardPaneEl.innerHTML = [
         '<div class="ck-card-header">',
-        `  <div class="ck-card-title">架构防腐建议 A1–A5（${escHtml(state.repo)}）</div>`,
-        `  <div class="ck-card-sub">${data.advice.length} 条 · rustworkx MFAS / Code Maat / Emerge LCOM4 · 只供参考</div>`,
+        `  <div class="ck-card-title">架构防腐建议 A1–A8（${escHtml(state.repo)}）</div>`,
+        `  <div class="ck-card-sub">${data.advice.length} 条 · 下界（MFAS/Code Maat/LCOM4）+ 上界（A1/A6–A8） · 只供参考</div>`,
         '</div>',
         groups.join('') || '<div class="ck-empty">没有新的架构防腐提醒。</div>',
         bypassHtml,

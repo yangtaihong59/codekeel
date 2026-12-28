@@ -276,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # advise
     p_advise = subparsers.add_parser(
-        "advise", help="按架构经典给出建议：模块太浅、互相依赖、总是一起改、被依赖多却常变；只提醒，不算失败"
+        "advise", help="按架构经典给出建议（A1–A8，含防耦合下界与反过度抽象上界）；只提醒，不算失败"
     )
     _add_common_options(p_advise, is_subparser=True)
     p_advise.add_argument("--subsystem", default=None, help="只看涉及该子系统的建议")

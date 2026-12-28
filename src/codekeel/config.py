@@ -130,7 +130,7 @@ class FlowConfig:
     steps: tuple[str, ...]
 
 
-ADVICE_RULES: tuple[str, ...] = ("A1", "A2", "A3", "A4", "A5")
+ADVICE_RULES: tuple[str, ...] = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8")
 
 
 @dataclass(frozen=True)

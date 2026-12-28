@@ -1,6 +1,6 @@
 # CodeKeel 参考手册
 
-本文记录 `codekeel.yaml` 与 `lessons.yaml` 配置结构、`K1-K8` 规则、`A1-A5` 诊断、命令行参数、MCP 服务、CI 接入与开发验证方法。完整设计规范见 [docs/DESIGN_V2.md](DESIGN_V2.md)。
+本文记录 `codekeel.yaml` 与 `lessons.yaml` 配置结构、`K1-K8` 规则、`A1-A8` 诊断、命令行参数、MCP 服务、CI 接入与开发验证方法。完整设计规范见 [docs/DESIGN_V2.md](DESIGN_V2.md)。
 
 ## codekeel.yaml 配置参考
 
@@ -114,17 +114,20 @@ codekeel lessons list --module extract  # 按模块前缀筛选教训
 | `K7` | 文件级循环导入 | 生效 | 检出顶层运行时导入闭环，列出最短环路与导入行号 |
 | `K8` | 跨子系统私有符号引用 | 生效 | 拦截跨子系统导入或调用下划线开头的内部私有符号 |
 
-## A1-A5 架构防腐诊断与支配树分析
+## A1-A8 架构防腐诊断与支配树分析
 
-`codekeel advise` 退出码恒为 `0`，不阻断 `codekeel check`。除下表五类建议外，工具还会通过 `rustworkx` 运行 Lengauer-Tarjan 支配树分析，报告绕过子系统门面文件直连内部实现的封装绕过。确认属于有意设计的条目可写入 `codekeel.yaml` 的 `accepted_advice` 字段豁免。
+`codekeel advise` 退出码恒为 `0`，不阻断 `codekeel check`，遵循不对称上下界原则：下界（`K1-K8` 硬门禁与 `A2-A5` 解耦拆分诊断）守住防跨层耦合与防巨石底线；上界（`A1` 与 `A6-A8` 反过度抽象诊断）只做非阻断提醒，自动豁免六边形边界角色（`契约`、`端口`、`适配`、`接口`、`组合根`）与拥有单测替身的抽象，并通过 `A6/K5` 依赖倒置守卫与 `A8/A5` 合并上限缓冲带（`<= 320` 行，低于 `A5` 的 `400` 行）避免上下界左右互搏。除下表八类建议外，工具还会通过 `rustworkx` 运行 Lengauer-Tarjan 支配树分析，报告绕过子系统门面文件直连内部实现的封装绕过。确认属于有意设计的条目可写入 `codekeel.yaml` 的 `accepted_advice` 字段豁免。
 
-| 编号 | 名称 | 原则出处 | 底层指标 | 适合豁免的情况 |
-| --- | --- | --- | --- | --- |
-| `A1` | 模块太浅 | Ousterhout《A Philosophy of Software Design》 | 文件内原样转交参数的公开函数数量与占比，自动跳过契约、端口、适配、接口与组合根 | 有意隔离外部库或提供统一门面 |
-| `A2` | 子系统互相依赖 | Martin《Clean Architecture》无环依赖原则 | `rustworkx` 强连通分量与最小反馈弧集（MFAS），给出解除循环的最小破环边集 | 一侧只集中登记另一侧实现，或两者应合并 |
-| `A3` | 总是一起改却分在两处 | Martin 共同封闭原则；Fowler《Refactoring》 | Git 历史共变次数与占比，过滤单次超 20 文件的大批量提交 | 两处属于同一协议的两端，或巧合同期开发 |
-| `A4` | 高复杂度基础模块常变 | Martin 稳定依赖原则；Tornhill《Code Maat》 | 生产依赖文件数与近期提交次数，结合分支复杂度过滤纯常量与类型表 | 项目早期演进，或只做向后兼容追加 |
-| `A5` | 职责混杂与内部孤岛 | Hitz & Montazeri LCOM4 | `rustworkx` 内部调用与共享状态图连通分量（LCOM4）与 Stoer-Wagner 最小割 | 独立纯函数工具集，或集中式处理器注册表 |
+| 编号 | 分工 | 名称 | 原则出处 | 底层指标 | 适合豁免的情况 |
+| --- | --- | --- | --- | --- | --- |
+| `A1` | 上界 | 模块太浅 | Ousterhout《A Philosophy of Software Design》 | 文件内原样转交参数的公开函数数量与占比，自动跳过契约、端口、适配、接口与组合根 | 有意隔离外部库或提供统一门面 |
+| `A2` | 下界 | 子系统互相依赖 | Martin《Clean Architecture》无环依赖原则 | `rustworkx` 强连通分量与最小反馈弧集（MFAS），给出解除循环的最小破环边集 | 一侧只集中登记另一侧实现，或两者应合并 |
+| `A3` | 下界 | 总是一起改却分在两处 | Martin 共同封闭原则；Fowler《Refactoring》 | Git 历史共变次数与占比，过滤单次超 20 文件的大批量提交 | 两处属于同一协议的两端，或巧合同期开发 |
+| `A4` | 下界 | 高复杂度基础模块常变 | Martin 稳定依赖原则；Tornhill《Code Maat》 | 生产依赖文件数与近期提交次数，结合分支复杂度过滤纯常量与类型表 | 项目早期演进，或只做向后兼容追加 |
+| `A5` | 下界 | 职责混杂与内部孤岛 | Hitz & Montazeri LCOM4 | `rustworkx` 内部调用与共享状态图连通分量（LCOM4）与 Stoer-Wagner 最小割 | 独立纯函数工具集，或集中式处理器注册表 |
+| `A6` | 上界 | 单一实现的内部抽象 | Martin YAGNI；Fowler《Refactoring》Speculative Generality | 非边界子系统内行为抽象（`ABC`/`Protocol`/`abstract class`/方法接口）全仓仅 1 个生产实现且无测试替身，自动豁免 `K5` 跨层依赖倒置端口与纯数据载体 | 近期即将接入第二种实现，或用于隔离外部慢依赖以便离线打桩测试 |
+| `A7` | 上界 | 多层直线转交链 | Ousterhout Pass-Through Chain；Fowler Middle Man | 生产调用图上连续 `>= 3` 跳（含 `>= 2` 个非边界单进单出、零实质分支的中间跳板），极大链去重归并 | 中间节点承担跨线程调度、权限拦截或协议边界转换 |
+| `A8` | 上界 | 只服务一处的碎片文件 | Ousterhout Classitis / Over-Fragmentation | 非边界非入口超小逻辑文件（有效代码 `<= 40` 行、公开符号 `<= 2` 个）仅被同子系统唯一上游依赖，且合并后 `<= 320` 行（低于 `A5` 阈值 `400` 行防震荡） | 承载独立演进概念、隔离重依赖，或即将被同子系统其他文件复用 |
 
 ## 连接可信度四档标记
 
@@ -233,7 +236,7 @@ src/codekeel/
 ├── extract/         # 单文件只读静态提取（Python AST、TypeScript、C/C++、HTTP 桥、备注标签）
 ├── resolve/         # 全仓跨文件边解析、可信度分级与无法判定盲区记录
 ├── index/           # SQLite 增量索引、跨工作树共享缓存、五级折叠与模块深度统计
-├── check/           # K1-K8 规则、待建预检、原生基线 diff、基线锁与 A1-A5 诊断
+├── check/           # K1-K8 规则、待建预检、原生基线 diff、基线锁与 A1-A8 诊断
 ├── view/            # L0-L4 卡片、PageRank 定位、调用链追踪与 impact 影响面
 ├── web/             # 零构建双视图前端（离线 elkjs 正交导图、DSM 矩阵、诊断抽屉）
 ├── marglot_plugin/  # Marglot 宿主薄适配层

@@ -87,10 +87,10 @@ subsystems:
     may_use: [domain.core]
 ```
 
-模块成环或单文件职责膨胀时，`rustworkx` 计算最小反馈弧集（MFAS）破环边，并用 Stoer-Wagner 最小割给出跨区割边最少的拆分分区：
+模块成环、职责膨胀或出现同层过度抽象时，`codekeel advise` 结合防耦合下界（`A2-A5`：MFAS 破环边、Code Maat 热点、LCOM4 与 Stoer-Wagner 最小割）与反过度抽象上界（`A1`、`A6-A8`：单实现内部抽象、多层直线转交链、防震荡碎片文件）输出非阻断建议：
 
 ```bash
-codekeel advise                                                       # A1-A5 诊断与 MFAS 破环边
+codekeel advise                                                       # A1-A8 上下界诊断与 MFAS 破环边
 codekeel check --suggest-split src/codekeel/check/dependency_rules.py # 最小割拆分建议
 ```
 
@@ -169,7 +169,7 @@ CodeKeel 聚焦跨语言依赖缝合（Python、TypeScript、C/C++）、业务�
 
 ## 文档导航
 
-- [docs/REFERENCE.md](docs/REFERENCE.md)：`codekeel.yaml` 与 `lessons.yaml` 完整配置、`K1-K8` 规则、`A1-A5` 诊断、MCP、CI 与 Marglot 接入及本地开发验证。
+- [docs/REFERENCE.md](docs/REFERENCE.md)：`codekeel.yaml` 与 `lessons.yaml` 完整配置、`K1-K8` 规则、`A1-A8` 上下界诊断、MCP、CI 与 Marglot 接入及本地开发验证。
 - [docs/DESIGN_V2.md](docs/DESIGN_V2.md)：五层地图数据模型、边权守恒折叠与备注标签规范。
 - [docs/benchmarks/NEON_PAIRED_EVALUATION.md](docs/benchmarks/NEON_PAIRED_EVALUATION.md)：20 题真实提交配对评测方法、原始结果与局限说明。
 - [skills/codekeel/SKILL.md](skills/codekeel/SKILL.md)：面向编码代理的默认工作流技能文件。

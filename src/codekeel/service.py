@@ -270,7 +270,7 @@ class CodeKeelQueryService:
         fail_on: str | None = None,
         include_cache_stats: bool = False,
     ) -> QueryResult:
-        """按架构经典给出五条建议（A1–A5）；只提醒，不影响 check 的结果。"""
+        """按架构经典给出八条建议（A1–A8）；只提醒，不影响 check 的结果。"""
         if base is not None:
             result, _ = run_baseline_diff(
                 self.repo_root,
